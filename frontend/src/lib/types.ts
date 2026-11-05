@@ -1,0 +1,273 @@
+/** 与后端约定的数据结构。字段名严格对齐 docs/分件合并设计.md，勿改。 */
+
+export interface FileState {
+  name: string
+  status: string
+  pages: number
+  pages_done: number
+  outputs: string[]
+  stage_ms: Record<string, number>
+  error: string
+}
+
+/** 分件合并任务的统计摘要 */
+export interface ArchiveStat {
+  volumes: number
+  items: number
+  pages: number
+}
+
+export interface TaskSummary {
+  id: string
+  target: string
+  status: string
+  engine: string
+  files: FileState[]
+  pages_done: number
+  pages_total: number
+  created: number
+  finished: number
+  error: string
+  out_dir: string
+  archive?: ArchiveStat | null
+}
+
+export interface MetricsSnap {
+  pages_per_sec: number
+  total_pages: number
+  queue_depth: number
+  cpu_percent: number
+  mem_percent: number
+  engine: string
+  device: string
+  stage_avg_ms: Record<string, number>
+  series: { cpu: number[]; tput: number[] }
+}
+
+export interface SystemInfo {
+  engine_setting: string
+  engine_ready: string
+  device: string
+  onnx_providers: string[]
+  cpu_workers: number
+  default_dpi: number
+}
+
+export interface BoxLine {
+  page: number
+  x0: number
+  y0: number
+  x1: number
+  y1: number
+  text: string
+  score: number
+}
+
+/* ---------------- 分件合并 ---------------- */
+
+/** 分件表一行。start/end/pages/issues 由后端回填 */
+export interface SheetRow {
+  idx: number
+  volume_no: string
+  file_no: string
+  page_spec: string
+  title: string
+  extra: string
+  start: number
+  end: number
+  pages: number
+  issues: string[]
+}
+
+export interface IntakeFile {
+  name: string
+  pages: number
+  size: number
+  kind: string
+}
+
+export interface IntakeResult {
+  intake_id: string
+  total_pages: number
+  files: IntakeFile[]
+}
+
+export interface SheetValidation {
+  rows: SheetRow[]
+  total_pages: number
+  covered_pages: number
+  uncovered: number[][]
+  overlaps: number[][]
+  ok: boolean
+}
+
+export interface SplitOptions {
+  rows: SheetRow[]
+  dpi: number
+  jpeg_quality: number
+  layout: 'by_volume' | 'flat'
+  merge_volume: boolean
+  name_pattern: string
+  export_catalog: boolean
+}
+
+export const ISSUE_LABELS: Record<string, string> = {
+  start_lt_1: '起始页小于 1',
+  start_gt_total: '超出总页数',
+  end_gt_total: '终止页超出总页数',
+  end_lt_start: '终止页小于起始页',
+  overlap: '与其它件重叠',
+  dup_file_no: '档号重复',
+  empty_title: '题名为空',
+  page_spec_unparsed: '页号无法解析',
+}
+
+export const TARGET_LABELS: Record<string, string> = {
+  split_merge: '分件合并',
+  direct_merge: '直接合并',
+  image2pdf: '图像 → 双层 PDF（OCR）',
+  pdf2png: 'PDF → PNG',
+  pdf2jpg: 'PDF → JPG',
+  pdf2tiff: 'PDF → TIFF',
+  tiff2png: 'TIFF → PNG',
+  png2tiff: 'PNG → TIFF',
+}
+
+export const STATUS_LABELS: Record<string, string> = {
+  queued: '排队中',
+  running: '进行中',
+  done: '已完成',
+  error: '失败',
+  cancelled: '已取消',
+  pending: '等待',
+}
+
+/* ---------------- 批量合并面板（docs/操作流对齐-云鼎兰台.md §3） ---------------- */
+
+/** POST /api/scan 的单文件 */
+export interface ScanFile {
+  path: string
+  name: string
+  rel: string
+  pages: number
+  size: number
+  kind: string
+}
+
+/** POST /api/scan 按目录聚合（直接合并用） */
+export interface ScanFolder {
+  path: string
+  name: string
+  files: number
+  pages: number
+  rel: string
+}
+
+export interface ScanResult {
+  folder: string
+  files: ScanFile[]
+  total_pages: number
+  folders: ScanFolder[]
+}
+
+/** POST /api/tasks/preview 的分组（dry-run，不写盘） */
+export interface PreviewGroup {
+  name: string
+  volume_no: string
+  file_no: string
+  pages: number
+  files: number
+  out_path: string
+  /** new | skip | overwrite */
+  status: string
+  issues: string[]
+}
+
+export interface PreviewResult {
+  groups: PreviewGroup[]
+  total_groups: number
+  total_pages: number
+  skipped: number
+  warnings: string[]
+  /** 输出根（预览按它算 out_path；未显式指定时为服务端默认输出目录） */
+  out_root?: string
+  output_dir_explicit?: boolean
+}
+
+/** 分件表列位置（1 基；0 = 自动识别表头） */
+export interface SheetColumns {
+  volume_no: number
+  file_no: number
+  page_spec: number
+  title: number
+  extra: number
+}
+
+/** 产物格式（§6.0）：searchable=双层PDF，pdf=仅图像，tif=多页TIF（后两者不做 OCR） */
+export type OutputFormat = 'searchable' | 'pdf' | 'tif'
+
+export const OUTPUT_FORMAT_LABELS: Record<OutputFormat, string> = {
+  searchable: '双层PDF（可搜索）',
+  pdf: '普通PDF（仅图像）',
+  tif: '多页TIF',
+}
+
+/** 产物扩展名：tif → .tif，其余 → .pdf */
+export function outputExt(format: OutputFormat): string {
+  return format === 'tif' ? '.tif' : '.pdf'
+}
+
+/** 直接合并 / 分件合并共用的合并选项 */
+export interface MergeOptions {
+  /** 自动转正：按 EXIF 方向标签 + 文字方向把侧躺/倒置的图转正（默认开） */
+  auto_rotate?: boolean
+  /** 人工兜底：整批先顺时针再转这个角度（0/90/180/270），在自动转正之前生效 */
+  rotate_deg?: number
+  keep_structure: boolean
+  prefix_folders: boolean
+  connect_char: string
+  skip_existing: boolean
+  overwrite: boolean
+  export_meta: boolean
+  output_format: OutputFormat
+  dpi: number
+  jpeg_quality: number
+}
+
+/** 分件合并 options（在 SplitOptions 基础上扩展，§3.4） */
+export interface SplitMergeOptions extends MergeOptions {
+  rows: SheetRow[]
+  layout: 'by_volume' | 'flat'
+  merge_volume: boolean
+  name_pattern: string
+  export_catalog: boolean
+  columns: SheetColumns
+  page_sep: string
+  /** 桌面模式下的分件表 xlsx 绝对路径（Excel分件数据上传） */
+  excel?: string
+}
+
+/** 批量合并面板的表格行状态文案（§4） */
+export const MERGE_STATUS_LABELS: Record<string, string> = {
+  pending: '待处理',
+  running: '处理中',
+  done: '已完成',
+  skipped: '跳过',
+  error: '失败',
+  cancelled: '已取消',
+}
+
+/** pywebview 桌面桥（desktop/launcher.py 暴露的 js_api） */
+export interface DesktopBridge {
+  pick_folder(initial?: string): Promise<string>
+  pick_file?(fileTypes?: string[]): Promise<string>
+  open_path?(path: string): Promise<boolean>
+  app_info?(): Promise<Record<string, string>>
+}
+
+declare global {
+  interface Window {
+    pywebview?: { api?: DesktopBridge }
+  }
+}
+

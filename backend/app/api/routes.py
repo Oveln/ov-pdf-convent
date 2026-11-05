@@ -1,0 +1,611 @@
+"""REST API。"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+import pymupdf as fitz
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, Response
+from PIL import Image
+
+from .. import settings
+from ..intake import intakes
+from ..metrics import metrics
+from ..pipeline import TARGETS, pipeline
+
+router = APIRouter(prefix="/api")
+
+_SAFE = re.compile(r"[^A-Za-z0-9_\-\u4e00-\u9fff.() ]")
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _safe_name(name: str) -> str:
+    return _SAFE.sub("_", Path(name).name) or "file.bin"
+
+
+def _xlsx_response(path: Path, filename: str) -> Response:
+    data = path.read_bytes()
+    path.unlink(missing_ok=True)
+    return Response(
+        content=data,
+        media_type=XLSX_MIME,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+    )
+
+
+def _tmp_path(filename: str) -> Path:
+    d = settings.DATA_DIR / "tmp"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{int(time.time() * 1000)}_{_safe_name(filename)}"
+
+
+async def _save_upload(uf: UploadFile, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with open(dest, "wb") as fh:
+        while chunk := await uf.read(1 << 20):
+            fh.write(chunk)
+
+
+@router.get("/system")
+def system():
+    try:
+        import onnxruntime as ort
+
+        ort_providers = ort.get_available_providers()
+    except Exception:
+        ort_providers = []
+    return {
+        "engine_setting": settings.ENGINE,
+        "engine_ready": metrics.engine,
+        "device": metrics.device,
+        "onnx_providers": ort_providers,
+        "cpu_workers": settings.CPU_WORKERS,
+        "default_dpi": settings.DEFAULT_DPI,
+    }
+
+
+@router.get("/metrics")
+def get_metrics():
+    return metrics.snapshot()
+
+
+@router.get("/config")
+def get_config():
+    return {"output_dir": str(settings.get_output_dir())}
+
+
+@router.post("/config")
+def set_config(payload: dict):
+    p = (payload or {}).get("output_dir")
+    if not p or not str(p).strip():
+        raise HTTPException(400, "output_dir 不能为空")
+    try:
+        d = settings.set_output_dir(str(p))
+    except Exception as e:
+        raise HTTPException(400, f"目录不可用: {e}") from e
+    return {"output_dir": str(d)}
+
+
+def _open_in_explorer(path: Path) -> None:
+    if sys.platform == "win32":
+        os.startfile(str(path))  # noqa: S606
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
+
+
+@router.post("/tasks/{tid}/open_folder")
+def open_task_folder(tid: str):
+    t = pipeline.tasks.get(tid)
+    if not t or not t.out_dir:
+        raise HTTPException(404, "任务不存在或还没有输出目录")
+    d = Path(t.out_dir)
+    if not d.exists():
+        raise HTTPException(404, "输出目录不存在")
+    _open_in_explorer(d)
+    return {"ok": True, "path": str(d)}
+
+
+@router.post("/open_output")
+def open_output_dir():
+    d = settings.get_output_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    _open_in_explorer(d)
+    return {"ok": True, "path": str(d)}
+
+
+@router.post("/scan")
+def scan_folder_endpoint(payload: dict):
+    """扫本机目录成页流（不上传、不复制）。契约见 docs/操作流对齐-云鼎兰台.md §3.1。"""
+    from ..core import fs as fsmod
+
+    body = payload or {}
+    folder = str(body.get("folder") or "").strip()
+    if not folder:
+        raise HTTPException(400, "folder 不能为空")
+    try:
+        return fsmod.scan_folder(folder, bool(body.get("recursive", True)))
+    except FileNotFoundError as e:
+        raise HTTPException(400, str(e)) from e
+    except NotADirectoryError as e:
+        raise HTTPException(400, str(e)) from e
+    except OSError as e:
+        raise HTTPException(400, f"目录不可读: {e}") from e
+
+
+@router.post("/scan/export")
+def scan_export(payload: dict):
+    """把扫描结果导成「文件名 → 页数」清单 xlsx（前端面板的「导出清单」）。
+
+    请求体：``{"files": [{name, kind, pages, size, start?, end?}], "filename": "页流清单.xlsx"}``
+    起止页缺省时按顺序累加页数补齐。
+    """
+    from ..core import report
+
+    body = payload or {}
+    files = body.get("files") or []
+    if not files:
+        raise HTTPException(400, "没有可导出的文件")
+    rows = []
+    acc = 0
+    for f in files:
+        pages = int(f.get("pages") or 0)
+        start = f.get("start")
+        end = f.get("end")
+        if start is None:
+            start = acc + 1
+        if end is None:
+            end = start + pages - 1 if pages > 0 else start
+        acc = max(acc, int(end))
+        rows.append({
+            "name": f.get("name") or "",
+            "kind": f.get("kind") or "",
+            "pages": pages,
+            "start": start,
+            "end": end,
+            "size": int(f.get("size") or 0),
+            "status": f.get("status") or "",
+        })
+    filename = _safe_name(str(body.get("filename") or "页流清单.xlsx"))
+    if not filename.lower().endswith(".xlsx"):
+        filename += ".xlsx"
+    out = _tmp_path(filename)
+    report.write_files_xlsx(rows, out, title="页流清单")
+    return _xlsx_response(out, filename)
+
+
+def _scan_entries(folder: str, recursive: bool) -> tuple[list[tuple[str, Path]], str]:
+    """目录 → ``(任务内文件名, 绝对路径)`` 列表；同名文件自动加序号。"""
+    from ..core import fs as fsmod
+
+    scan = fsmod.scan_folder(folder, recursive)
+    if not scan["files"]:
+        raise HTTPException(400, "目录里没有可处理的图像/PDF")
+    seen: dict[str, int] = {}
+    entries: list[tuple[str, Path]] = []
+    for item in scan["files"]:
+        name = item["name"]
+        if name in seen:
+            seen[name] += 1
+            name = f"{Path(name).stem}_{seen[name]}{Path(name).suffix}"
+        else:
+            seen[name] = 1
+        entries.append((name, Path(item["path"])))
+    return entries, str(scan["folder"])
+
+
+@router.post("/tasks")
+async def create_task(
+    files: list[UploadFile] | None = File(None),
+    intake_id: str | None = Form(None),
+    source_folder: str | None = Form(None),
+    recursive: bool = Form(True),
+    target: str = Form(...),
+    options: str = Form("{}"),
+):
+    if target not in TARGETS:
+        raise HTTPException(400, f"未知 target: {target}")
+    try:
+        opts = json.loads(options or "{}")
+    except json.JSONDecodeError:
+        raise HTTPException(400, "options 不是合法 JSON")
+
+    src_folder = str(source_folder or "").strip()
+    if src_folder:
+        # 路径式输入：直接读盘，绝不复制到 data/incoming（扫描件动辄几百 MB）
+        saved, src_folder = _scan_entries(src_folder, recursive)
+    elif intake_id:
+        # 复用已上传页流：分件合并的标准路径（避免二次上传几百 MB 扫描件）
+        it = intakes.get(intake_id)
+        if it is None:
+            raise HTTPException(404, "上传批次已过期，请重新选择文件")
+        saved = it.saved()
+    else:
+        if not files:
+            raise HTTPException(400, "没有文件")
+        in_dir = settings.DATA_DIR / "incoming" / f"{int(time.time() * 1000)}"
+        saved = []
+        for uf in files:
+            name = _safe_name(uf.filename or "file.bin")
+            dest = in_dir / name
+            await _save_upload(uf, dest)
+            saved.append((name, dest))
+
+    if target == "split_merge":
+        # rows（浏览器/行内编辑）与 excel（桌面选路径）二选一；都缺 → 分件表为空。
+        # excel 路径不存在时**不**在这里拦：让任务跑起来失败并把错误写进 Task.logs。
+        has_rows = bool(opts.get("rows")) or bool(str(opts.get("excel") or "").strip())
+        if not has_rows:
+            raise HTTPException(400, "分件表为空：请先导入或填写分件表")
+
+    task = pipeline.create_task(target, opts, saved, source_folder=src_folder)
+    return {"task_id": task.id}
+
+
+@router.post("/tasks/preview")
+def preview_task(payload: dict):
+    """预览（dry-run）：算出将产出的分组，不写盘、不做 OCR。§3.5"""
+    body = payload or {}
+    target = str(body.get("target") or "")
+    if target not in TARGETS:
+        raise HTTPException(400, f"未知 target: {target}")
+    opts = body.get("options") or {}
+    if not isinstance(opts, dict):
+        raise HTTPException(400, "options 必须是对象")
+
+    src_folder = str(body.get("source_folder") or "").strip()
+    iid = str(body.get("intake_id") or "").strip()
+    if src_folder:
+        entries, src_folder = _scan_entries(src_folder, bool(body.get("recursive", True)))
+    elif iid:
+        it = intakes.get(iid)
+        if it is None:
+            raise HTTPException(404, "上传批次已过期，请重新选择文件")
+        entries = [(p.name, Path(p)) for p in it.paths]
+    else:
+        raise HTTPException(400, "预览需要 source_folder 或 intake_id")
+
+    try:
+        return pipeline.preview(target, opts, entries, source_folder=src_folder)
+    except FileNotFoundError as e:
+        raise HTTPException(400, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.get("/tasks/{tid}/log")
+def task_log(tid: str):
+    """导出任务运行日志（纯文本，每行 ``时间 级别 消息``）。§3.6"""
+    t = pipeline.tasks.get(tid)
+    if not t:
+        raise HTTPException(404, "任务不存在")
+    text = "\n".join(t.logs) + ("\n" if t.logs else "")
+    return Response(
+        content=text,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(tid + '.log')}"},
+    )
+
+
+# ---------------- 页流登记（Intake） ----------------
+
+@router.post("/intake")
+async def create_intake(files: list[UploadFile] | None = File(None)):
+    """上传扫描件得到页流：返回逐文件页数与总页数，供分件表实时校验。"""
+    if not files:
+        raise HTTPException(400, "没有文件")
+    in_dir = settings.DATA_DIR / "incoming" / f"{int(time.time() * 1000)}"
+    paths: list[Path] = []
+    for uf in files:
+        dest = in_dir / _safe_name(uf.filename or "file.bin")
+        await _save_upload(uf, dest)
+        paths.append(dest)
+    it = intakes.create(paths)
+    return it.summary()
+
+
+@router.get("/intake/{iid}")
+def get_intake(iid: str):
+    it = intakes.get(iid)
+    if it is None:
+        raise HTTPException(404, "上传批次不存在或已过期")
+    return it.summary()
+
+
+@router.delete("/intake/{iid}")
+def drop_intake(iid: str, remove_files: bool = False):
+    ok = intakes.drop(iid, remove_files=remove_files)
+    if not ok:
+        raise HTTPException(404, "上传批次不存在")
+    return {"ok": True}
+
+
+@router.post("/intake/{iid}/export")
+def export_intake(iid: str):
+    """导出页流清单：文件名 → 页数（第 k 个文件起始页 = 前面页数之和 + 1）。
+
+    页流顺序即上传顺序（前端可拖动），因此这里按 ``Intake.files()`` 的现有顺序累加，
+    不再按文件名重排。
+    """
+    from ..core import report
+
+    it = intakes.get(iid)
+    if it is None:
+        raise HTTPException(404, "上传批次不存在或已过期")
+    rows: list[dict] = []
+    cursor = 1
+    for f in it.files():
+        pages = max(0, int(f.get("pages") or 0))
+        rows.append({
+            "name": f.get("name", ""),
+            "kind": f.get("kind", ""),
+            "pages": pages,
+            "start": cursor,
+            "end": cursor + pages - 1,
+            "size": f.get("size", 0),
+        })
+        cursor += pages
+    out = _tmp_path("页流清单.xlsx")
+    report.write_files_xlsx(rows, out, title="页流清单")
+    return _xlsx_response(out, "页流清单.xlsx")
+
+
+# ---------------- 分件表 ----------------
+
+@router.post("/sheet/validate")
+def sheet_validate(payload: dict):
+    """回填起止页/页数/问题码，并给出空洞与重叠区间。"""
+    from ..core import sheet as sheetmod
+
+    body = payload or {}
+    rows = body.get("rows") or []
+    total = int(body.get("total_pages") or 0)
+    return sheetmod.resolve_rows(rows, total)
+
+
+@router.post("/sheet/parse")
+async def sheet_parse(file: UploadFile = File(...)):
+    """导入分件表 xlsx，返回规范化的行。"""
+    from ..core import sheet as sheetmod
+
+    tmp = _tmp_path(file.filename or "分件表.xlsx")
+    await _save_upload(file, tmp)
+    try:
+        rows = sheetmod.read_sheet_xlsx(tmp)
+    except Exception as e:
+        raise HTTPException(400, f"分件表解析失败: {e}") from e
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {"rows": rows}
+
+
+@router.post("/sheet/export")
+def sheet_export(payload: dict):
+    """导出分件表 / 卷内目录 xlsx。"""
+    from ..core import sheet as sheetmod
+
+    body = payload or {}
+    rows = body.get("rows") or []
+    total = int(body.get("total_pages") or 0)
+    columns = str(body.get("columns") or "sheet")
+    if columns not in ("sheet", "catalog"):
+        columns = "sheet"
+    filename = _safe_name(str(body.get("filename") or "分件表.xlsx"))
+    if not filename.lower().endswith(".xlsx"):
+        filename += ".xlsx"
+    out = _tmp_path(filename)
+    sheetmod.write_sheet_xlsx(rows, out, total_pages=total, columns=columns)
+    return _xlsx_response(out, filename)
+
+
+@router.get("/sheet/template")
+def sheet_template():
+    """下载空白分件表模板（列结构同客户既有模板）。"""
+    from ..core import sheet as sheetmod
+
+    rows = [
+        {"volume_no": "001-002-0001", "file_no": "001-002-0001-001",
+         "page_spec": "1", "title": "示例：关于××的通知", "extra": ""},
+        {"volume_no": "001-002-0001", "file_no": "001-002-0001-002",
+         "page_spec": "4-10", "title": "示例：××工作报告", "extra": ""},
+        {"volume_no": "001-002-0002", "file_no": "001-002-0002-001",
+         "page_spec": "1", "title": "示例：××会议纪要", "extra": ""},
+    ]
+    out = _tmp_path("分件表模板.xlsx")
+    sheetmod.write_sheet_xlsx(rows, out, total_pages=0, columns="sheet")
+    return _xlsx_response(out, "分件表模板.xlsx")
+
+
+@router.get("/tasks")
+def list_tasks():
+    return pipeline.list_summaries()
+
+
+@router.get("/tasks/{tid}")
+def get_task(tid: str):
+    t = pipeline.tasks.get(tid)
+    if not t:
+        raise HTTPException(404, "任务不存在")
+    return t.summary()
+
+
+#: 任务清单的状态列用中文（FileState.status 是英文枚举）
+_STATUS_CN = {
+    "done": "已完成",
+    "error": "失败",
+    "running": "进行中",
+    "queued": "排队中",
+    "cancelled": "已取消",
+    "pending": "等待",
+}
+
+
+def _file_kind(t, fs) -> str:
+    """类型列：优先取原件扩展名（分件合并的件名不是路径，退化为输出类型）。"""
+    src = t.paths.get(fs.name)
+    if src:
+        ext = Path(src).suffix.lower().lstrip(".")
+        if ext:
+            return ext
+    return str(fs.outputs[0].get("kind", "")) if fs.outputs else ""
+
+
+def _file_size(t, fs) -> int:
+    """大小列（字节）：原件还在就量原件；分件合并的「件」没有原件，改量产出 PDF。"""
+    src = t.paths.get(fs.name)
+    if src:
+        try:
+            return Path(src).stat().st_size
+        except OSError:
+            return 0
+    for o in fs.outputs:
+        try:
+            return Path(o["path"]).stat().st_size
+        except (OSError, KeyError):
+            continue
+    return 0
+
+
+@router.post("/tasks/{tid}/export")
+def export_task(tid: str):
+    """导出任务清单：逐文件给出页数、中文状态与输出文件名（输出多于一份用 ``、`` 连接）。"""
+    from ..core import report
+
+    t = pipeline.tasks.get(tid)
+    if not t:
+        raise HTTPException(404, "任务不存在")
+    rows = [
+        {
+            "name": fs.name,
+            "kind": _file_kind(t, fs),
+            "pages": fs.pages,
+            "size": _file_size(t, fs),
+            "status": _STATUS_CN.get(fs.status, fs.status),
+            "outputs": [o["name"] for o in fs.outputs],
+        }
+        for fs in t.files
+    ]
+    filename = _safe_name(f"{tid}_清单.xlsx")
+    out = _tmp_path(filename)
+    report.write_files_xlsx(rows, out, title="任务清单")
+    return _xlsx_response(out, filename)
+
+
+@router.post("/tasks/{tid}/cancel")
+def cancel_task(tid: str):
+    if not pipeline.cancel(tid):
+        raise HTTPException(404, "任务不存在")
+    return {"ok": True}
+
+
+@router.delete("/tasks/{tid}")
+def delete_task(tid: str, delete_files: bool = False):
+    """清理单条任务记录。delete_files=True 时连带删除输出目录与上传原件。"""
+    try:
+        ok = pipeline.remove(tid, delete_files=delete_files)
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
+    if not ok:
+        raise HTTPException(404, "任务不存在")
+    return {"ok": True, "removed": [tid], "delete_files": delete_files}
+
+
+@router.post("/tasks/purge")
+def purge_tasks(payload: dict | None = None):
+    """一键清理全部已结束任务（进行中的保留），返回被清掉的 id 列表。"""
+    body = payload or {}
+    delete_files = bool(body.get("delete_files", False))
+    removed = pipeline.purge_finished(delete_files=delete_files)
+    return {"ok": True, "removed": removed, "count": len(removed), "delete_files": delete_files}
+
+
+def _find_output(tid: str, name: str | None):
+    t = pipeline.tasks.get(tid)
+    if not t:
+        raise HTTPException(404, "任务不存在")
+    for f in t.files:
+        for o in f.outputs:
+            if name is None or o["name"] == name:
+                return t, f, o
+    raise HTTPException(404, "未找到输出文件")
+
+
+@router.get("/results/{tid}/{name}")
+def download(tid: str, name: str):
+    _t, _f, o = _find_output(tid, name)
+    p = Path(o["path"])
+    if not p.exists():
+        raise HTTPException(404, "文件已被清理")
+    return FileResponse(p, filename=o["name"])
+
+
+@router.get("/results/{tid}/all/all.zip")
+def download_all(tid: str):
+    """一键打包：任务全部输出打成一个 zip。"""
+    import zipfile
+
+    t = pipeline.tasks.get(tid)
+    if not t:
+        raise HTTPException(404, "任务不存在")
+    paths = [Path(o["path"]) for f in t.files for o in f.outputs if Path(o["path"]).exists()]
+    if not paths:
+        raise HTTPException(404, "没有可下载的输出")
+    # 分件合并的输出按案卷分目录，打包时保留相对路径，避免同名互相覆盖
+    root = Path(t.out_dir) if t.out_dir else paths[0].parent
+    zip_path = root / "_all.zip"
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for p in paths:
+            try:
+                arc = str(p.relative_to(root))
+            except ValueError:
+                arc = p.name
+            zf.write(p, arcname=arc)
+    return FileResponse(zip_path, filename=f"{tid}_outputs.zip")
+
+
+@router.get("/boxes/{tid}")
+def boxes(tid: str, file: str, page: int = 0):
+    t = pipeline.tasks.get(tid)
+    if not t:
+        raise HTTPException(404, "任务不存在")
+    items = [b for b in t.boxes.get(file, []) if b.get("page") == page]
+    # 页数取自任务行（分件合并里一件一行，页数即该件页数），免去每次开 PDF
+    page_count = next((f.pages for f in t.files if file in [o["name"] for o in f.outputs]), 0)
+    return {"file": file, "page": page, "page_count": page_count, "lines": items}
+
+
+@router.get("/preview/{tid}")
+def preview(tid: str, file: str | None = None, page: int = 0, dpi: int = 120):
+    t, _f, o = _find_output(tid, file)
+    p = Path(o["path"])
+    if not p.exists():
+        raise HTTPException(404, "文件已被清理")
+    try:
+        if o["kind"] == "pdf":
+            doc = fitz.open(str(p))
+            try:
+                pg = doc[max(0, min(page, doc.page_count - 1))]
+                pix = pg.get_pixmap(dpi=max(48, min(dpi, 200)), colorspace=fitz.csRGB, alpha=False)
+                return Response(pix.tobytes("png"), media_type="image/png")
+            finally:
+                doc.close()
+        if o["kind"] in ("png", "jpg", "tiff"):
+            img = Image.open(p)
+            img.thumbnail((1400, 1400))
+            buf = io.BytesIO()
+            img.save(buf, "PNG")
+            return Response(buf.getvalue(), media_type="image/png")
+        raise HTTPException(400, f"该输出类型不支持预览: {o['kind']}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, f"预览失败: {e}") from e

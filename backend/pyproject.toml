@@ -1,0 +1,28 @@
+[project]
+name = "ov-pdf-convert"
+version = "0.1.0"
+description = "TIFF / PNG / 双层 PDF 互转服务（OCR 加速，AMD GPU 友好）"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "fastapi>=0.111",
+    "uvicorn[standard]>=0.30",
+    "python-multipart>=0.0.9",
+    "pillow>=10.0",
+    "pymupdf>=1.24",
+    "numpy>=1.26",
+    "psutil>=5.9",
+    "requests>=2.31",
+    "rapidocr>=3.9.2",
+    "onnxruntime>=1.17",
+    "openpyxl>=3.1.5",
+]
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.22.3",
+    "pystray>=0.19.5",
+    "pywebview>=6.2.1",
+]

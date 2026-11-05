@@ -1,0 +1,1477 @@
+"""任务流水线：CPU 池跑编解码/组装，OCR 单锁串行保护引擎；事件广播 + 指标采集。"""
+from __future__ import annotations
+
+import re
+import shutil
+import threading
+import time
+import traceback
+import uuid
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from io import BytesIO
+from pathlib import Path
+
+from . import settings
+from .bus import bus
+from .core import orient
+from .core import raster
+from .core import render as pdfrender
+from .core import searchable
+from .metrics import metrics
+
+TARGETS = (
+    "split_merge",  # 档案分件合并（按分件表切片 → 逐件双层 PDF → 按案卷归档）
+    "direct_merge",  # 直接合并（按图像文件夹结构 → 每个末层目录一份双层 PDF）
+    "image2pdf",
+    "pdf2png",
+    "pdf2jpg",
+    "pdf2tiff",
+    "tiff2png",
+    "png2tiff",
+)
+_MERGE_STEM = "合并文档"
+_ACTIVE = ("queued", "running")
+#: 每个任务在内存里保留的日志行数上限（导出日志时取末尾这些行）
+MAX_LOGS = 2000
+#: 允许任务判为「完成」的文件状态（skipped = 跳过合并文件）
+_SKIP_OK = ("done", "skipped")
+# 本流水线自建的输出子目录名：<日期>_<时间>_<任务前缀>
+_TASK_OUT_RE = re.compile(r"^\d{8}_\d{6}_[0-9a-f]{6}$")
+
+
+def _log(t: Task, level: str, msg: str) -> None:
+    """给任务追加一行日志（``HH:MM:SS 级别 消息``），超过上限保留末尾，并广播到前端。"""
+    line = f"{time.strftime('%H:%M:%S')} {level.upper():7s} {msg}"
+    t.logs.append(line)
+    if len(t.logs) > MAX_LOGS:
+        del t.logs[: len(t.logs) - MAX_LOGS]
+    bus.publish("log", {"task_id": t.id, "level": level, "msg": msg})
+
+
+def _out_status(path: Path, options: dict) -> str:
+    """预览用：目标文件已存在时给 skip / overwrite，否则 new。"""
+    if not path.exists():
+        return "new"
+    if bool(options.get("overwrite", False)):
+        return "overwrite"
+    return "skip" if bool(options.get("skip_existing", True)) else "new"
+
+
+#: 输出格式 → (是否做 OCR, 扩展名)；缺省 searchable 保持旧行为。
+#: 见 docs/操作流对齐-云鼎兰台.md §6.0。
+_OUTPUT_FORMATS: dict[str, tuple[bool, str]] = {
+    "searchable": (True, ".pdf"),  # 双层 PDF：图像层 + 不可见文本层
+    "pdf": (False, ".pdf"),        # 普通 PDF：只有图像层（跳过 OCR）
+    "tif": (False, ".tif"),        # 多页 TIF：全黑白 G4、否则 LZW（跳过 OCR）
+}
+
+
+def _output_format(options: dict) -> tuple[str, bool, str]:
+    """规范化 ``options["output_format"]`` → ``(格式, 是否做 OCR, 扩展名)``。"""
+    fmt = str(options.get("output_format") or "searchable").strip().lower()
+    if fmt not in _OUTPUT_FORMATS:
+        fmt = "searchable"
+    needs_ocr, ext = _OUTPUT_FORMATS[fmt]
+    return fmt, needs_ocr, ext
+
+
+def _rel_dir(d: Path, root: Path | None) -> str:
+    """目录相对 ``root`` 的路径文本；不在其下返回空串（= 平铺）。"""
+    if root is None:
+        return ""
+    try:
+        rel = d.relative_to(root)
+    except ValueError:
+        return ""
+    text = str(rel)
+    return "" if text == "." else text
+
+
+def _page_count(path: Path) -> int:
+    """只数页（规划/预览用），不解码像素。"""
+    from .core import archive
+
+    return archive.page_count(path)
+
+
+def plan_direct_groups(
+    entries: list[tuple[str, Path]],
+    source_root: Path | None,
+    options: dict,
+    out_root: Path,
+) -> list[dict]:
+    """规划直接合并分组（预览与真跑共用，保证两者一致）。
+
+    落盘规则见 docs/操作流对齐-云鼎兰台.md §6.1：**保留父级相对路径，末层目录名
+    直接当文件名**（不再套一层同名文件夹）。
+
+    - 源 ``A/项目01/001-002-0001/*.png``（source_root=A）→ ``out/项目01/001-002-0001.pdf``
+    - 源 ``A/001-002-0001/*.png`` → ``out/001-002-0001.pdf``
+    - 文件直接放在 source_root 下（rel 为空）→ 名字取 source_root 目录名，落 out 根
+    - ``prefix_folders`` → 名字 = 相对路径各级目录名用 ``connect_char`` 拼接，位置不变
+    - ``keep_structure=false`` → 全部平铺到 out 根
+    """
+    from .core import archive, catalog
+
+    keep_structure = bool(options.get("keep_structure", True))
+    prefix_folders = bool(options.get("prefix_folders", False))
+    connect = str(options.get("connect_char") or "_")
+    _fmt, _needs_ocr, ext = _output_format(options)
+
+    buckets: dict[str, list[tuple[str, Path]]] = {}
+    for name, p in entries:
+        buckets.setdefault(str(p.parent), []).append((name, p))
+
+    groups: list[dict] = []
+    for dir_str, items in buckets.items():
+        d = Path(dir_str)
+        rel = _rel_dir(d, source_root)
+        parts = [x for x in rel.replace("\\", "/").split("/") if x]
+        if prefix_folders:
+            stem = connect.join(parts) if parts else d.name
+        else:
+            stem = parts[-1] if parts else d.name
+        name = catalog.safe_filename(stem or d.name or "合并文档")
+        # 父级相对路径：末层目录已被同名文件取代，只保留它上面的层级
+        parent = out_root
+        if keep_structure and len(parts) > 1:
+            parent = out_root.joinpath(*parts[:-1])
+        groups.append({
+            "name": name,
+            "dir": d,
+            "rel": rel,
+            "parent": "" if parent == out_root else str(Path(*parts[:-1])),
+            "items": items,
+            "pages": sum(archive.page_count(p) for _n, p in items),
+            "out_path": parent / f"{name}{ext}",
+        })
+    return groups
+
+
+def load_sheet_rows(options: dict) -> list[dict]:
+    """取分件表行：``options["rows"]`` 优先，为空时才读 ``options["excel"]``（xlsx 路径）。
+
+    桌面模式的分件表路径由原生对话框选，只能服务端读盘；浏览器模式与行内编辑走
+    ``rows``。``columns``（1 基列号）对 excel 读出的行同样生效；文件不存在抛
+    ``FileNotFoundError``（任务失败并在 ``Task.logs`` 留明确错误，不 500 崩）。
+
+    ``page_sep``（StopPageChar）不是 ``-`` 时，先把页号文本里的分隔符统一成 ``-``，
+    再交给 ``sheet.resolve_rows`` 解析。
+    """
+    from .core import sheet
+
+    excel = str(options.get("excel") or options.get("sheet_path") or "").strip()
+    rows = [dict(r) for r in (options.get("rows") or []) if isinstance(r, dict)]
+    if not rows and excel:
+        # 桌面模式：分件表路径由原生对话框选，只能服务端读盘；columns 列号同样生效
+        columns = options.get("columns") if isinstance(options.get("columns"), dict) else None
+        path = Path(excel)
+        if not path.is_file():
+            raise FileNotFoundError(f"分件表不存在：{path}")
+        rows = sheet.read_sheet_xlsx(path, columns=columns)
+    sep = str(options.get("page_sep") or "").strip()
+    if sep and sep not in "-–—~至到":
+        for r in rows:
+            r["page_spec"] = str(r.get("page_spec") or "").replace(sep, "-")
+    return rows
+
+
+def plan_split_groups(
+    entries: list[tuple[str, Path]],
+    options: dict,
+    out_root: Path,
+    total_pages: int,
+) -> list[dict]:
+    """规划分件合并输出（预览与真跑共用）：分件表行 → 件；扩展名随 output_format。"""
+    from .core import catalog, sheet
+
+    rows_raw = load_sheet_rows(options)
+    if not rows_raw:
+        raise ValueError("分件表为空：请先导入或填写分件表")
+    resolved = sheet.resolve_rows(rows_raw, total_pages)
+    rows = [sheet.SheetRow.from_dict(r) for r in resolved["rows"]]
+
+    pattern = str(options.get("name_pattern") or "{file_no}_{title}")
+    layout = str(options.get("layout") or "by_volume")
+    if not bool(options.get("keep_structure", True)):
+        layout = "flat"
+    prefix_folders = bool(options.get("prefix_folders", False))
+    connect = str(options.get("connect_char") or "_")
+    _fmt, _needs_ocr, ext = _output_format(options)
+
+    groups: list[dict] = []
+    for row in rows:
+        stem = catalog.render_name(pattern, row)
+        if prefix_folders and row.volume_no:
+            stem = f"{catalog.safe_filename(row.volume_no)}{connect}{stem}"
+        sub = out_root / catalog.safe_filename(row.volume_no) if (
+            layout == "by_volume" and row.volume_no
+        ) else out_root
+        groups.append({
+            "name": stem,
+            "volume_no": row.volume_no,
+            "file_no": row.file_no,
+            "title": row.title,
+            "start": row.start,
+            "end": row.end,
+            "pages": max(0, row.pages),
+            "out_path": sub / f"{stem}{ext}",
+            "issues": list(row.issues),
+        })
+    return groups
+
+
+#: 通用转换方向 → 产物扩展名（png2tiff → .tiff）；见 plan_convert_groups。
+_CONVERT_EXT: dict[str, str] = {
+    "image2pdf": ".pdf",
+    "pdf2png": ".png",
+    "pdf2jpg": ".jpg",
+    "pdf2tiff": ".tiff",
+    "tiff2png": ".png",
+    "png2tiff": ".tiff",
+}
+#: 逐页出图的方向：多页源打成一个 ``<stem>.<ext>.zip``
+_CONVERT_ZIP_DIRS = ("pdf2png", "pdf2jpg", "tiff2png")
+
+
+def _convert_out_dir(
+    out_root: Path, rel: str, options: dict
+) -> Path:
+    """通用转换的落盘目录：``out/<源相对目录>``；``keep_structure=false`` 时平铺。"""
+    if not rel or not bool(options.get("keep_structure", True)):
+        return out_root
+    parts = [x for x in rel.replace("\\", "/").split("/") if x]
+    return out_root.joinpath(*parts) if parts else out_root
+
+
+def _convert_out_path(
+    target: str, out_root: Path, rel: str, stem: str, pages: int, options: dict
+) -> Path:
+    """单个输入的产物路径（预览、跳过判定、真跑共用同一套命名）。"""
+    ext = _CONVERT_EXT.get(target, "")
+    base = _convert_out_dir(out_root, rel, options)
+    if target in _CONVERT_ZIP_DIRS and pages > 1:
+        return base / f"{stem}{ext}.zip"
+    return base / f"{stem}{ext}"
+
+
+def plan_convert_groups(
+    target: str,
+    entries: list[tuple[str, Path]],
+    options: dict,
+    out_root: Path,
+    source_root: Path | None = None,
+) -> list[dict]:
+    """规划通用转换的产物（预览与真跑共用，§6.1）。
+
+    落盘规则：``out/<源相对目录>/<原文件名>.<新扩展名>`` —— 目录与文件名都保持原样，
+    只换扩展名；``keep_structure=false`` 时全部平铺到 out 根。多页源（PDF / 多页 TIFF）
+    逐页出图时打成一个 ``<stem>.<ext>.zip``（与 ``_save_pngs`` / ``_save_jpgs`` 一致）。
+    ``image2pdf + merge`` 是整批合成一份，名字取源目录名（上传模式仍「合并文档」）。
+    """
+    if target == "image2pdf" and bool(options.get("merge")):
+        from .core import catalog
+
+        name = catalog.safe_filename(source_root.name) if source_root is not None else ""
+        name = name or _MERGE_STEM
+        pages = sum(_page_count(p) for _n, p in entries)
+        return [{
+            "name": name,
+            "stem": name,
+            "rel": "",
+            "pages": pages,
+            "files": len(entries),
+            "out_path": out_root / f"{name}.pdf",
+        }]
+
+    # stem 去重与 _run_task 同规则：键 = (有效相对目录, 原名)。
+    # keep_structure=false 时全部平铺，不同目录的同名文件必须在这里就分到 _2，
+    # 否则会互相覆盖（预览与真跑都靠这条键）。
+    keep = bool(options.get("keep_structure", True))
+    seen: dict[tuple[str, str], int] = {}
+    groups: list[dict] = []
+    for name, p in entries:
+        rel_raw = _rel_dir(p.parent, source_root)
+        rel = rel_raw if keep else ""
+        stem = p.stem
+        key = (rel, stem)
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] > 1:
+            stem = f"{stem}_{seen[key]}"
+        pages = _page_count(p)
+        groups.append({
+            "name": name,
+            "stem": stem,
+            "rel": rel,
+            "pages": pages,
+            "files": 1,
+            "out_path": _convert_out_path(target, out_root, rel, stem, pages, options),
+        })
+    return groups
+
+
+def _natural_key(s: str) -> list:
+    """文件名自然排序：1,2,10 不会变成 1,10,2。"""
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", s)]
+
+
+def _assemble_output(
+    frames: list,
+    lines: list,
+    dpi: int,
+    quality: int,
+    out_path: Path,
+    *,
+    title: str = "",
+    need_ocr: bool = True,
+    rotations: list[int] | None = None,
+) -> None:
+    """按 ``output_format`` 组装产物（docs/操作流对齐-云鼎兰台.md §6.0）。
+
+    - ``searchable``：双层 PDF（图像层 + 不可见文本层，复用 ``archive.build_item_pdf``）
+    - ``pdf``：仅图像层 PDF（``searchable.build_image_pdf``，同尺寸同编码）
+    - ``tif``：多页 TIF（``raster.save_tiff``：全黑白 G4，否则 LZW）
+    """
+    from .core import archive, raster, searchable
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    suffix = out_path.suffix.lower()
+    if need_ocr:
+        archive.build_item_pdf(frames, lines, dpi, quality, out_path, title=title,
+                               rotations=rotations)
+    elif suffix in (".tif", ".tiff"):
+        raster.save_tiff(frames, out_path, dpi)
+    else:
+        searchable.build_image_pdf(
+            frames, dpi, quality, out_path,
+            meta={"title": title or out_path.stem, "producer": "ov-pdf-convert"},
+        )
+
+
+class _StageMs(dict):
+    """逐阶段耗时小字典：写加锁、读拿快照。
+
+    任务在 6 个 worker 里跑，`/api/tasks` 每 0.5 秒就读一次 summary；直接迭代一个
+    正在被 worker 写入的 dict 会抛 `RuntimeError: dictionary changed size during
+    iteration`（1015 文件的批处理上必现）。这里把读操作改成快照即可。
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lk = threading.Lock()
+
+    def __setitem__(self, key, value) -> None:  # type: ignore[override]
+        with self._lk:
+            super().__setitem__(key, value)
+
+    def items(self):  # type: ignore[override]
+        with self._lk:
+            return list(super().items())
+
+    def get(self, key, default=None):  # type: ignore[override]
+        with self._lk:
+            return super().get(key, default)
+
+
+@dataclass
+class FileState:
+    name: str
+    status: str = "pending"  # pending|running|done|error|cancelled
+    pages: int = 0
+    pages_done: int = 0
+    stage_ms: dict = field(default_factory=_StageMs)
+    outputs: list = field(default_factory=list)  # {name, path, kind}
+    error: str = ""
+
+
+@dataclass
+class Task:
+    id: str
+    target: str
+    options: dict
+    paths: dict = field(default_factory=dict)  # filename -> src path
+    files: list = field(default_factory=list)
+    engine_name: str = ""
+    status: str = "queued"  # queued|running|done|error|cancelled
+    created: float = field(default_factory=time.time)
+    finished: float = 0.0
+    error: str = ""
+    cancelled: bool = False
+    boxes: dict = field(default_factory=dict)  # filename -> [{page,x0..y1,text,score}]
+    stems: dict = field(default_factory=dict)  # filename -> 输出去重 stem
+    out_dir: str = ""  # 结果落盘目录（用户可见的输出文件夹）
+    archive: dict | None = None  # 分件合并统计 {volumes, items, pages, skipped}
+    source_folder: str = ""  # 路径式输入的原图像文件夹（不复制、不删除）
+    rel: dict = field(default_factory=dict)  # 任务内文件名 -> 源相对目录（""=源根）
+    logs: list = field(default_factory=list)  # "HH:MM:SS 级别 消息"，上限 MAX_LOGS
+
+    def summary(self) -> dict:
+        return {
+            "id": self.id,
+            "target": self.target,
+            "status": self.status,
+            "engine": self.engine_name or metrics.engine,
+            "files": [
+                {
+                    "name": f.name,
+                    "status": f.status,
+                    "pages": f.pages,
+                    "pages_done": f.pages_done,
+                    "outputs": [o["name"] for o in f.outputs],
+                    "stage_ms": {k: round(v, 1) for k, v in f.stage_ms.items()},
+                    "error": f.error,
+                }
+                for f in self.files
+            ],
+            "pages_done": sum(f.pages_done for f in self.files),
+            "pages_total": sum(f.pages for f in self.files),
+            "created": self.created,
+            "finished": self.finished,
+            "error": self.error,
+            "out_dir": self.out_dir,
+            "archive": self.archive,
+            "logs": len(self.logs),  # 只给条数，完整日志走 /api/tasks/{tid}/log
+            "source_folder": self.source_folder,
+        }
+
+
+class Pipeline:
+    def __init__(self) -> None:
+        self.cpu = ThreadPoolExecutor(max_workers=settings.CPU_WORKERS, thread_name_prefix="cpu")
+        self.orch = ThreadPoolExecutor(max_workers=3, thread_name_prefix="orch")
+        self._engine = None
+        self._engine_lock = threading.Lock()
+        self._ocr_lock = threading.Lock()
+        self.tasks: dict[str, Task] = {}
+        self._order: list[str] = []
+
+    # ---------- 引擎 ----------
+    def engine(self):
+        with self._engine_lock:
+            if self._engine is None:
+                from .core.ocr.factory import create_engine
+
+                eng = create_engine(settings.ENGINE)
+                eng.warmup()
+                self._engine = eng
+                metrics.engine = eng.name
+                metrics.device = eng.device
+                bus.publish("engine_ready", {"engine": eng.name, "device": eng.device})
+            return self._engine
+
+    # ---------- 任务生命周期 ----------
+    def create_task(
+        self,
+        target: str,
+        options: dict,
+        saved: list[tuple[str, Path]],
+        source_folder: str = "",
+    ) -> Task:
+        """建任务。``saved`` 是 ``(任务内文件名, 绝对路径)``；路径式输入不会复制文件。
+
+        带 ``source_folder`` 时按源相对目录填 ``t.rel``（通用转换要保持目录结构）；
+        上传 / intake 模式一律 ``""``（产物落输出根，与旧行为一致）。
+        """
+        tid = uuid.uuid4().hex[:12]
+        t = Task(id=tid, target=target, options=options, source_folder=source_folder)
+        root = Path(source_folder) if source_folder else None
+        for name, p in saved:
+            t.paths[name] = str(p)
+            t.files.append(FileState(name=name))
+            t.rel[name] = _rel_dir(Path(p).parent, root)
+        self.tasks[tid] = t
+        self._order.append(tid)
+        metrics.queue_depth += 1
+        _log(t, "info", f"任务创建 target={target}，输入 {len(saved)} 个文件"
+                        + (f"，源目录 {source_folder}" if source_folder else ""))
+        bus.publish("task_update", t.summary())
+        self.orch.submit(self._run_task, t)
+        return t
+
+    def cancel(self, tid: str) -> bool:
+        t = self.tasks.get(tid)
+        if not t:
+            return False
+        t.cancelled = True
+        bus.publish("task_update", t.summary())
+        return True
+
+    def list_summaries(self) -> list[dict]:
+        return [self.tasks[tid].summary() for tid in reversed(self._order) if tid in self.tasks]
+
+    # ---------- 记录清理 ----------
+    @staticmethod
+    def is_active(t: Task) -> bool:
+        return t.status in _ACTIVE
+
+    def remove(self, tid: str, delete_files: bool = False) -> bool:
+        """清掉一条已结束任务的记录；delete_files=True 时连带清临时原件与输出目录。"""
+        t = self.tasks.get(tid)
+        if t is None:
+            return False
+        if self.is_active(t):
+            raise ValueError("任务仍在进行，不能清理")
+        self.tasks.pop(tid, None)
+        try:
+            self._order.remove(tid)
+        except ValueError:
+            pass
+        if delete_files:
+            self._delete_task_files(t)
+        return True
+
+    def purge_finished(self, delete_files: bool = False) -> list[str]:
+        """批量清理所有已结束（done / error / cancelled）任务，进行中的一律保留。"""
+        removed = [
+            tid for tid in list(self._order)
+            if (t := self.tasks.get(tid)) is not None and not self.is_active(t)
+        ]
+        for tid in removed:
+            self.remove(tid, delete_files=delete_files)
+        return removed
+
+    @staticmethod
+    def _delete_task_files(t: Task) -> None:
+        """只删本流水线自己创建的两个位置，不碰用户其他文件。"""
+        targets: set[Path] = set()
+        if t.out_dir:
+            d = Path(t.out_dir)
+            # 输出目录名不是本流水线的命名格式就跳过，避免把用户输出根目录整个删掉
+            if _TASK_OUT_RE.match(d.name):
+                targets.add(d)
+        # 路径式输入（source_folder）的原件在用户目录里，任何情况下都不删
+        if not t.source_folder:
+            for p in t.paths.values():
+                d = Path(p).parent  # data/incoming/<毫秒时间戳>，一次提交独占
+                if d.parent.name == "incoming":
+                    targets.add(d)
+        for d in targets:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def _run_task(self, t: Task) -> None:
+        t.status = "running"
+        # 路径式工作流可指定「合并后存储文件夹」；缺省仍用带时间戳的任务子目录，
+        # 保证旧行为一字不变（也保证 skip_existing 在指定目录下可跨批次生效）。
+        custom = str(t.options.get("output_dir") or "").strip()
+        if custom:
+            out_dir = Path(custom)
+        else:
+            out_dir = settings.get_output_dir() / f"{time.strftime('%Y%m%d_%H%M%S')}_{t.id[:6]}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        t.out_dir = str(out_dir)
+        # 输出 stem 去重：sample1.png 与 sample1.jpg 同批时避免同名覆盖。
+        # 去重键带 rel（源相对目录）：不同目录下的 p01.png 各自保留原名，
+        # 这样「保持源目录结构 + 原文件名」才不会被误改成 p01_2；
+        # keep_structure=false 时全部平铺，键里不再带 rel —— 否则同名文件会互相覆盖。
+        # （分件合并 / 直接合并的命名由档号与文件夹决定，不走这条）
+        if t.target not in ("split_merge", "direct_merge"):
+            keep = bool(t.options.get("keep_structure", True))
+            seen: dict[tuple[str, str], int] = {}
+            for f in t.files:
+                s = Path(t.paths[f.name]).stem
+                key = (t.rel.get(f.name, "") if keep else "", s)
+                if key in seen:
+                    seen[key] += 1
+                    t.stems[f.name] = f"{s}_{seen[key]}"
+                else:
+                    seen[key] = 1
+                    t.stems[f.name] = s
+        _log(t, "info", f"开始处理：{len(t.files)} 个输入文件，输出目录 {out_dir}")
+        bus.publish("task_update", t.summary())
+        try:
+            if t.target == "split_merge":
+                self._run_split_merge(t, out_dir)
+            elif t.target == "direct_merge":
+                self._run_direct_merge(t, out_dir)
+            elif t.target == "image2pdf" and t.options.get("merge"):
+                self._run_merged(t)
+            else:
+                futs = [self.cpu.submit(self._safe_file, t, f) for f in t.files]
+                for fu in futs:
+                    fu.result()
+        except Exception as e:  # pragma: no cover
+            t.error = f"{type(e).__name__}: {e}"
+            _log(t, "error", f"任务异常：{t.error}")
+        if t.cancelled:
+            t.status = "cancelled"
+        elif t.files and all(f.status in _SKIP_OK for f in t.files):
+            t.status = "done"
+        else:
+            t.status = "error"
+        t.finished = time.time()
+        metrics.queue_depth = max(0, metrics.queue_depth - 1)
+        done = sum(1 for f in t.files if f.status == "done")
+        skipped = sum(1 for f in t.files if f.status == "skipped")
+        _log(t, "info", f"任务结束：{t.status}（完成 {done} 跳过 {skipped} 共 {len(t.files)}）")
+        bus.publish("task_update", t.summary())
+
+    # ---------- 预览（dry-run，不写盘、不做 OCR） ----------
+    def preview(
+        self,
+        target: str,
+        options: dict,
+        entries: list[tuple[str, Path]],
+        source_folder: str = "",
+    ) -> dict:
+        """算出将会产出什么，供「预览」按钮使用；与真跑共用同一套分组函数。"""
+        opts = dict(options or {})
+        explicit = str(opts.get("output_dir") or "").strip()
+        out_root = Path(explicit) if explicit else settings.get_output_dir()
+        total_pages = sum(_page_count(p) for _n, p in entries)
+        warnings: list[str] = []
+        if not entries:
+            warnings.append("没有可处理的图像/PDF")
+
+        if target == "direct_merge":
+            planned = plan_direct_groups(
+                entries, Path(source_folder) if source_folder else None, opts, out_root
+            )
+            groups = [
+                {
+                    "name": g["name"],
+                    "volume_no": g["name"],
+                    "file_no": "",
+                    "pages": g["pages"],
+                    "files": len(g["items"]),
+                    "out_path": str(g["out_path"]),
+                    "status": _out_status(g["out_path"], opts),
+                    "issues": [],
+                }
+                for g in planned
+            ]
+        elif target == "split_merge":
+            planned = plan_split_groups(entries, opts, out_root, total_pages)
+            groups = [
+                {
+                    "name": g["name"],
+                    "volume_no": g.get("volume_no", ""),
+                    "file_no": g.get("file_no", ""),
+                    "pages": g["pages"],
+                    "files": len(g["items"]) if "items" in g else 1,
+                    "out_path": str(g["out_path"]),
+                    "status": _out_status(g["out_path"], opts),
+                    "issues": list(g.get("issues") or []),
+                }
+                for g in planned
+            ]
+        else:
+            # 通用转换：一个输入文件（或 merge 时的整批）一条
+            planned = plan_convert_groups(
+                target, entries, opts, out_root,
+                Path(source_folder) if source_folder else None,
+            )
+            groups = [
+                {
+                    "name": g["name"],
+                    "volume_no": "",
+                    "file_no": g["stem"],
+                    "pages": g["pages"],
+                    "files": int(g.get("files") or 1),
+                    "out_path": str(g["out_path"]),
+                    "status": _out_status(g["out_path"], opts),
+                    "issues": [],
+                }
+                for g in planned
+            ]
+
+        seen: dict[str, int] = {}
+        for g in groups:
+            key = g["out_path"].lower()
+            seen[key] = seen.get(key, 0) + 1
+        for path, count in seen.items():
+            if count > 1:
+                warnings.append(f"输出重名 {count} 次：{Path(path).name}（真跑会自动加 _2 后缀）")
+
+        skipped = sum(1 for g in groups if g["status"] == "skip")
+        return {
+            "groups": groups,
+            "total_groups": len(groups),
+            "total_pages": total_pages,
+            "skipped": skipped,
+            "warnings": warnings,
+            "out_root": str(out_root),
+            "output_dir_explicit": bool(explicit),
+        }
+
+    # ---------- 分件合并 ----------
+    def _run_split_merge(self, t: Task, out_dir: Path) -> None:
+        """按分件表把连续页流切成一件件，逐件生成产物，可选按案卷合并。
+
+        契约见 docs/分件合并设计.md §1.5、docs/操作流对齐-云鼎兰台.md §3.4/§6.0。
+        内存安全：用 PageStream 按需取页，一次只驻留一件的像素，200 页批量也不会
+        爆内存。``output_format`` 决定产物（双层 PDF / 仅图像 PDF / 多页 TIF），
+        非 ``searchable`` 时**完全不调用 OCR**。其余新增选项（columns / page_sep /
+        skip_existing / overwrite / export_meta / prefix_folders / connect_char /
+        keep_structure）缺省值保证旧行为。
+        """
+        # 按需导入：只有分件合并路径需要 openpyxl（sheet 模块依赖它）
+        from .core import archive, catalog, report, sheet
+
+        opts = t.options
+        dpi = int(opts.get("dpi", settings.DEFAULT_DPI))
+        quality = int(opts.get("jpeg_quality", settings.JPEG_QUALITY))
+        layout = str(opts.get("layout") or "by_volume")
+        if not bool(opts.get("keep_structure", True)):
+            layout = "flat"  # 不保持结构 = 平铺
+        merge_volume = bool(opts.get("merge_volume", False))
+        pattern = str(opts.get("name_pattern") or "{file_no}_{title}")
+        export_catalog = bool(opts.get("export_catalog", True))
+        export_meta = bool(opts.get("export_meta", False))
+        prefix_folders = bool(opts.get("prefix_folders", False))
+        connect = str(opts.get("connect_char") or "_")
+        skip_existing = bool(opts.get("skip_existing", True))
+        overwrite = bool(opts.get("overwrite", False))
+        fmt, need_ocr, ext = _output_format(opts)
+
+        rows_raw = load_sheet_rows(opts)
+        if not rows_raw:
+            raise ValueError("分件表为空：请先导入或填写分件表")
+
+        paths = [Path(t.paths[f.name]) for f in t.files if f.name in t.paths]
+        stream = archive.PageStream(paths, dpi)
+        try:
+            resolved = sheet.resolve_rows(rows_raw, stream.total)
+            rows = [sheet.SheetRow.from_dict(r) for r in resolved["rows"]]
+            _log(
+                t, "info",
+                f"分件表 {len(rows)} 行 / 页流 {stream.total} 页 / 页号模式 {resolved['mode']}",
+            )
+            _log(
+                t, "info",
+                f"输出格式 {fmt}（{'做' if need_ocr else '跳过'} OCR）→ *{ext}",
+            )
+            if not resolved.get("ok", True):
+                _log(
+                    t, "warn",
+                    f"分件表校验未通过：空洞 {resolved['uncovered']} 重叠 {resolved['overlaps']}",
+                )
+            # 任务行改为「件」：前端能逐件看进度、逐件下载
+            t.files = [
+                FileState(name=(r.file_no or f"件{i + 1:03d}"), pages=max(0, r.pages))
+                for i, r in enumerate(rows)
+            ]
+            bus.publish("task_update", t.summary())
+
+            by_volume: dict[str, list[tuple[str, Path]]] = {}
+            rows_by_volume: dict[str, list[dict]] = {}
+            orient_pages = 0
+            done_items = 0
+            done_pages = 0
+            skipped = 0
+            for idx, (row, fs) in enumerate(zip(rows, t.files), 1):
+                if t.cancelled:
+                    fs.status = "cancelled"
+                    continue
+                # 实际切片用全局扫描页号（volume 模式下 start/end 是卷内页码）
+                gs = row.g_start or row.start
+                ge = row.g_end or row.end
+                if gs < 1 or ge < gs or row.pages <= 0:
+                    fs.status = "error"
+                    fs.error = f"页号无效：{row.page_spec or '空'}"
+                    _log(t, "error", f"[{idx}/{len(rows)}] {fs.name} 页号无效：{row.page_spec or '空'}")
+                    bus.publish("task_update", t.summary())
+                    continue
+                if ge > stream.total:
+                    fs.status = "error"
+                    fs.error = f"页号超出总页数 {stream.total}"
+                    _log(t, "error", f"[{idx}/{len(rows)}] {fs.name} 页号超出总页数 {stream.total}")
+                    bus.publish("task_update", t.summary())
+                    continue
+                stem = catalog.render_name(pattern, row)
+                if prefix_folders and row.volume_no:
+                    stem = f"{catalog.safe_filename(row.volume_no)}{connect}{stem}"
+                sub = out_dir
+                if layout == "by_volume" and row.volume_no:
+                    sub = out_dir / catalog.safe_filename(row.volume_no)
+                target = sub / f"{stem}{ext}"
+                # 存在性策略：覆盖 > 跳过 > 自动 _2 后缀
+                if target.exists() and overwrite:
+                    pass
+                elif target.exists() and skip_existing:
+                    fs.status = "skipped"
+                    skipped += 1
+                    _log(t, "info", f"[{idx}/{len(rows)}] 跳过（已存在）{target.name}")
+                    bus.publish("task_update", t.summary())
+                    continue
+                elif target.exists():
+                    target = archive.unique_path(target)
+                fs.status = "running"
+                bus.publish("task_update", t.summary())
+                t0 = time.perf_counter()
+                frames: list = []
+                lines: list = []
+                boxes: list = []
+                page_degs: list[int] = []
+                try:
+                    for p in range(gs, ge + 1):
+                        if t.cancelled:
+                            break
+                        fr = stream.frame(p - 1)
+                        fr, _deg = self._orient_frame(fr, t)
+                        if _deg:
+                            orient_pages += 1
+                        frames.append(fr)
+                        page_degs.append(_deg)
+                        fs.pages_done += 1
+                        if not need_ocr:
+                            continue  # 普通 PDF / 多页 TIF：完全不调用 OCR
+                        page_lines, _ms = self._ocr_oriented(fr, _deg)
+                        lines.append(page_lines)
+                        for b in self._boxes_from_lines(page_lines, fr, _deg):
+                            b["page"] = len(frames) - 1
+                            boxes.append(b)
+                    if t.cancelled:
+                        fs.status = "cancelled"
+                        continue
+                    _assemble_output(
+                        frames, lines, dpi, quality, target,
+                        title=row.title or stem, need_ocr=need_ocr,
+                        rotations=page_degs,
+                    )
+                    fs.stage_ms["ocr" if need_ocr else "assemble"] = (
+                        (time.perf_counter() - t0) * 1000.0
+                    )
+                    fs.status = "done"
+                    fs.outputs.append({
+                        "name": target.name, "path": str(target), "kind": ext.lstrip("."),
+                    })
+                    if need_ocr:
+                        t.boxes[target.name] = boxes
+                    by_volume.setdefault(row.volume_no, []).append((row.title or stem, target))
+                    rows_by_volume.setdefault(row.volume_no, []).append({
+                        "name": row.file_no or stem,
+                        "kind": ext.lstrip("."),
+                        "pages": row.pages,
+                        "start": gs,
+                        "end": ge,
+                        "size": target.stat().st_size if target.exists() else 0,
+                        "outputs": [target.name],
+                    })
+                    done_items += 1
+                    done_pages += len(frames)
+                    _log(
+                        t, "info",
+                        f"[{idx}/{len(rows)}] {row.file_no or stem} 页 {gs}-{ge} → {target.name}",
+                    )
+                except Exception as e:
+                    fs.status = "error"
+                    fs.error = f"{type(e).__name__}: {e}"
+                    traceback.print_exc()
+                    _log(t, "error", f"[{idx}/{len(rows)}] {fs.name} 失败：{fs.error}")
+                finally:
+                    frames.clear()
+                    lines.clear()
+                bus.publish("task_update", t.summary())
+
+            if t.cancelled:
+                return
+
+            # 按案卷合并成一份（带件级书签）；单件的卷没有合并意义，跳过。
+            # TIF 产物不是 PDF，无法合并，直接说明并跳过。
+            if merge_volume and ext != ".pdf":
+                _log(t, "warn", "多页 TIF 输出不支持案卷合并，已跳过")
+            elif merge_volume:
+                for vol, items in by_volume.items():
+                    if len(items) < 2:
+                        continue
+                    sub = out_dir
+                    if layout == "by_volume" and vol:
+                        sub = out_dir / catalog.safe_filename(vol)
+                    label = catalog.safe_filename(vol or "未分卷")
+                    target = sub / f"{label}_案卷.pdf"
+                    if target.exists() and overwrite:
+                        pass
+                    elif target.exists() and skip_existing:
+                        _log(t, "info", f"跳过案卷合并（已存在）{target.name}")
+                        continue
+                    elif target.exists():
+                        target = archive.unique_path(target)
+                    try:
+                        archive.merge_volume_pdfs(items, target, title=vol)
+                        _log(t, "info", f"案卷合并 {vol or '未分卷'}（{len(items)} 件）→ {target.name}")
+                    except Exception as e:
+                        _log(t, "error", f"案卷合并失败 {vol}: {e}")
+
+            # 目录导出：卷内目录 + 分件清单（失败不影响已产出的 PDF）
+            if export_catalog:
+                try:
+                    sheet.write_sheet_xlsx(
+                        rows, out_dir / "_卷内目录.xlsx",
+                        total_pages=stream.total, columns="catalog",
+                    )
+                    sheet.write_sheet_xlsx(
+                        rows, out_dir / "_分件清单.xlsx",
+                        total_pages=stream.total, columns="sheet",
+                    )
+                    _log(t, "info", "目录导出完成：_卷内目录.xlsx / _分件清单.xlsx")
+                except Exception as e:
+                    _log(t, "error", f"目录导出失败: {e}")
+
+            # 元数据：每个案卷目录一份（参考软件「转化生成元数据(文件夹)」）
+            if export_meta:
+                for vol, meta_rows in rows_by_volume.items():
+                    sub = out_dir
+                    if layout == "by_volume" and vol:
+                        sub = out_dir / catalog.safe_filename(vol)
+                    try:
+                        report.write_files_xlsx(meta_rows, sub / "_元数据.xlsx", title="元数据")
+                        _log(t, "info", f"元数据 {vol or '未分卷'} → {sub.name}/_元数据.xlsx")
+                    except Exception as e:
+                        _log(t, "error", f"元数据导出失败 {vol}: {e}")
+
+            t.archive = {
+                "volumes": len([v for v in by_volume if v]),
+                "items": done_items,
+                "pages": done_pages,
+                "skipped": skipped,
+                "rotated": orient_pages,
+            }
+        finally:
+            stream.close()
+
+    # ---------- 直接合并 ----------
+    def _run_direct_merge(self, t: Task, out_dir: Path) -> None:
+        """直接合并：同一目录的文件合成一份双层 PDF（末层目录名 = 完全档号）。
+
+        契约见 docs/操作流对齐-云鼎兰台.md §3.3。任务行**一组一行**（name = 档号），
+        前端表格显示「序号｜档号｜页号｜状态」，逐文件信息只进 ``_元数据.xlsx`` 与日志。
+        每组单独一条 PageStream 按需取页；``skip_existing`` 命中时不发 OCR。
+        """
+        from .core import archive, report
+
+        opts = t.options
+        dpi = int(opts.get("dpi", settings.DEFAULT_DPI))
+        quality = int(opts.get("jpeg_quality", settings.JPEG_QUALITY))
+        skip_existing = bool(opts.get("skip_existing", True))
+        overwrite = bool(opts.get("overwrite", False))
+        export_meta = bool(opts.get("export_meta", False))
+        fmt, need_ocr, ext = _output_format(opts)
+
+        entries = [(f.name, Path(t.paths[f.name])) for f in t.files if f.name in t.paths]
+        if not entries:
+            raise ValueError("直接合并需要页流文件")
+        root = Path(t.source_folder) if t.source_folder else None
+        planned = plan_direct_groups(entries, root, opts, out_dir)
+        # 一组一行：档号 + 组内总页数（一文件一行会把界面炸成几十行）
+        t.files = [FileState(name=g["name"], pages=g["pages"]) for g in planned]
+        _log(
+            t, "info",
+            f"直接合并：{len(entries)} 个文件 → {len(planned)} 组"
+            f"；输出格式 {fmt}（{'做' if need_ocr else '跳过'} OCR）→ *{ext}",
+        )
+        bus.publish("task_update", t.summary())
+
+        claimed: set[str] = set()
+        orient_pages = 0
+        done = 0
+        done_pages = 0
+        skipped = 0
+        for idx, (g, fs) in enumerate(zip(planned, t.files), 1):
+            if t.cancelled:
+                fs.status = "cancelled"
+                continue
+            target = g["out_path"]
+            if str(target).lower() in claimed:  # 平铺模式下同名目录：本次运行内去重
+                target = archive.unique_path(target)
+            claimed.add(str(target).lower())
+
+            # 存在性策略：覆盖 > 跳过 > 自动 _2 后缀
+            if target.exists() and overwrite:
+                pass
+            elif target.exists() and skip_existing:
+                fs.status = "skipped"
+                skipped += 1
+                _log(t, "info", f"[{idx}/{len(planned)}] 跳过（已存在）{target.name}")
+                bus.publish("task_update", t.summary())
+                continue
+            elif target.exists():
+                target = archive.unique_path(target)
+                claimed.add(str(target).lower())
+
+            fs.status = "running"
+            bus.publish("task_update", t.summary())
+            t0 = time.perf_counter()
+            frames: list = []
+            lines: list = []
+            boxes: list = []
+            page_degs: list[int] = []
+            stream = archive.PageStream([p for _n, p in g["items"]], dpi)
+            try:
+                for p in range(1, stream.total + 1):
+                    if t.cancelled:
+                        break
+                    fr = stream.frame(p - 1)
+                    fr, _deg = self._orient_frame(fr, t)
+                    if _deg:
+                        orient_pages += 1
+                    frames.append(fr)
+                    page_degs.append(_deg)
+                    fs.pages_done = p
+                    if not need_ocr:
+                        continue  # 普通 PDF / 多页 TIF：完全不调用 OCR
+                    page_lines, _ms = self._ocr_oriented(fr, _deg)
+                    lines.append(page_lines)
+                    for b in self._boxes_from_lines(page_lines, fr, _deg):
+                        b["page"] = len(frames) - 1
+                        boxes.append(b)
+                if t.cancelled:
+                    fs.status = "cancelled"
+                    continue
+                _assemble_output(
+                    frames, lines, dpi, quality, target,
+                    title=g["name"], need_ocr=need_ocr,
+                    rotations=page_degs,
+                )
+                fs.status = "done"
+                fs.stage_ms["ocr" if need_ocr else "assemble"] = (
+                    (time.perf_counter() - t0) * 1000.0
+                )
+                fs.outputs.append({
+                    "name": target.name, "path": str(target), "kind": ext.lstrip("."),
+                })
+                if need_ocr:
+                    t.boxes[target.name] = boxes
+                done += 1
+                done_pages += len(frames)
+                _log(
+                    t, "info",
+                    f"[{idx}/{len(planned)}] {g['name']}（{len(g['items'])} 文件 / "
+                    f"{len(frames)} 页）→ {target.name}",
+                )
+            except Exception as e:
+                fs.status = "error"
+                fs.error = f"{type(e).__name__}: {e}"
+                traceback.print_exc()
+                _log(t, "error", f"[{idx}/{len(planned)}] {g['name']} 失败：{e}")
+            finally:
+                stream.close()
+                frames.clear()
+                lines.clear()
+            bus.publish("task_update", t.summary())
+
+        if t.cancelled:
+            return
+
+        if export_meta:
+            written: set[str] = set()
+            for g in planned:
+                parent = Path(g["out_path"]).parent
+                meta_path = parent / "_元数据.xlsx"
+                if str(meta_path).lower() in written:
+                    meta_path = parent / f"_{g['name']}_元数据.xlsx"
+                written.add(str(meta_path).lower())
+                rows: list[dict] = []
+                cursor = 1
+                for name, p in g["items"]:
+                    pages = _page_count(p)
+                    try:
+                        size = p.stat().st_size
+                    except OSError:
+                        size = 0
+                    rows.append({
+                        "name": name,
+                        "kind": p.suffix.lower().lstrip("."),
+                        "pages": pages,
+                        "start": cursor,
+                        "end": cursor + pages - 1,
+                        "size": size,
+                    })
+                    cursor += pages
+                try:
+                    meta_path.parent.mkdir(parents=True, exist_ok=True)
+                    report.write_files_xlsx(rows, meta_path, title="元数据")
+                except Exception as e:
+                    _log(t, "error", f"元数据导出失败 {meta_path.name}: {e}")
+            _log(t, "info", f"元数据导出 {len(planned)} 份（每个分组目录一份）")
+
+        t.archive = {
+            "volumes": len(planned),
+            "items": done,
+            "pages": done_pages,
+            "skipped": skipped,
+            "rotated": orient_pages,
+        }
+
+    def _run_merged(self, t: Task) -> None:
+        """image2pdf + merge：全部文件按文件名自然排序，合成一个多页 PDF（格式随 output_format）。"""
+        out_dir = Path(t.out_dir) if t.out_dir else settings.DATA_DIR / t.id / "out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dpi = int(t.options.get("dpi", settings.DEFAULT_DPI))
+        quality = int(t.options.get("jpeg_quality", settings.JPEG_QUALITY))
+        _fmt, need_ocr, _ext = _output_format(t.options)
+        files = sorted(t.files, key=lambda f: _natural_key(f.name))
+
+        all_frames = []
+        all_degs: list[int] = []
+        page_lines: list = []
+        boxes: list = []
+        done_ok = True
+        for f in files:
+            if t.cancelled:
+                f.status = "cancelled"
+                continue
+            f.status = "running"
+            bus.publish("task_update", t.summary())
+            try:
+                src = Path(t.paths[f.name])
+                t0 = time.perf_counter()
+                frames = raster.read_frames(src)
+                decode_ms = (time.perf_counter() - t0) * 1000.0
+                f.pages = len(frames)
+                metrics.add_pages(len(frames), "decode", decode_ms / max(len(frames), 1))
+                f.stage_ms["decode"] = decode_ms
+                degs: list[int] = []
+                for i, fr in enumerate(frames):
+                    fr2, deg = self._orient_frame(fr, t)
+                    frames[i] = fr2
+                    degs.append(deg)
+                if any(degs):
+                    f.stage_ms["orient_pages"] = float(sum(1 for d in degs if d))
+                ocr_ms = 0.0
+                if need_ocr:
+                    for i, fr in enumerate(frames):
+                        if t.cancelled:
+                            break
+                        lines, ms = self._ocr_oriented(fr, degs[i])
+                        ocr_ms += ms
+                        page_lines.append(lines)
+                        all_frames.append(fr)
+                        all_degs.append(degs[i])
+                        f.pages_done = i + 1
+                        for b in self._boxes_from_lines(lines, fr, degs[i]):
+                            b["page"] = len(all_frames) - 1
+                            boxes.append(b)
+                    f.stage_ms["ocr"] = ocr_ms
+                else:
+                    all_frames.extend(frames)
+                    all_degs.extend(degs)
+                    f.pages_done = len(frames)
+            except Exception as e:
+                f.status = "error"
+                f.error = f"{type(e).__name__}: {e}"
+                traceback.print_exc()
+                done_ok = False
+                bus.publish("log", {"task_id": t.id, "level": "error", "msg": f"{f.name}: {f.error}"})
+                continue
+            f.status = "done" if not t.cancelled else "cancelled"
+            bus.publish("task_update", t.summary())
+
+        if not all_frames or t.cancelled:
+            return
+        t.engine_name = metrics.engine
+        # 合并产物的题名/文件名：路径式输入用源目录名（§6.1），上传模式仍「合并文档」
+        name = _MERGE_STEM
+        if t.source_folder:
+            from .core import catalog
+
+            name = catalog.safe_filename(Path(t.source_folder).name) or _MERGE_STEM
+        t.boxes[f"{name}.pdf"] = boxes
+        t0 = time.perf_counter()
+        out = out_dir / f"{name}.pdf"
+        if need_ocr:
+            searchable.build_searchable_pdf(
+                all_frames, page_lines, dpi, quality, out,
+                meta={"title": name, "producer": "ov-pdf-convert"},
+                rotations=all_degs,
+            )
+        else:
+            searchable.build_image_pdf(
+                all_frames, dpi, quality, out,
+                meta={"title": name, "producer": "ov-pdf-convert"},
+            )
+        assemble_ms = (time.perf_counter() - t0) * 1000.0
+        metrics.add_pages(len(all_frames), "assemble", assemble_ms / max(len(all_frames), 1))
+        # 合并产物挂在第一个文件上展示
+        files[0].outputs.append({"name": out.name, "path": str(out), "kind": "pdf"})
+        files[0].stage_ms["assemble"] = assemble_ms
+        _ = done_ok  # 状态汇总由 _run_task 统一判定（含 error 文件）
+
+    def _safe_file(self, t: Task, f: FileState) -> None:
+        if t.cancelled:
+            f.status = "cancelled"
+            return
+        # 跳过已存在：与合并页同语义（勾了「覆盖」则优先覆盖）
+        if bool(t.options.get("skip_existing", False)) and not bool(t.options.get("overwrite", False)):
+            src = Path(t.paths[f.name])
+            out_root = Path(t.out_dir) if t.out_dir else settings.DATA_DIR / t.id / "out"
+            rel = t.rel.get(f.name, "")
+            stem = t.stems.get(f.name) or src.stem
+            try:
+                pages = _page_count(src)
+            except Exception:
+                pages = 0
+            out = _convert_out_path(t.target, out_root, rel, stem, pages, t.options)
+            if out.exists():
+                f.status = "skipped"
+                f.pages = pages
+                f.pages_done = pages
+                _log(t, "info", f"跳过（已存在）：{out.name}")
+                bus.publish("task_update", t.summary())
+                return
+        f.status = "running"
+        bus.publish("task_update", t.summary())
+        try:
+            self._dispatch(t, f)
+        except Exception as e:
+            f.status = "error"
+            f.error = f"{type(e).__name__}: {e}"
+            traceback.print_exc()
+            bus.publish("log", {"task_id": t.id, "level": "error", "msg": f"{f.name}: {f.error}"})
+            bus.publish("task_update", t.summary())
+            return
+        f.status = "cancelled" if t.cancelled else "done"
+        bus.publish("task_update", t.summary())
+
+    # ---------- 分发 ----------
+    def _dispatch(self, t: Task, f: FileState) -> None:
+        src = Path(t.paths[f.name])
+        out_dir = Path(t.out_dir) if t.out_dir else settings.DATA_DIR / t.id / "out"
+        # 通用转换保持源目录结构：out/<源相对目录>/<原名换扩展名>（§6.1）
+        out_dir = _convert_out_dir(out_dir, t.rel.get(f.name, ""), t.options)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = t.stems.get(f.name) or src.stem
+        if t.target == "image2pdf":
+            self._image2pdf(t, f, src, out_dir, stem)
+        elif t.target == "pdf2png":
+            self._pdf2images(t, f, src, out_dir, stem, "png")
+        elif t.target == "pdf2jpg":
+            self._pdf2images(t, f, src, out_dir, stem, "jpg")
+        elif t.target == "pdf2tiff":
+            self._pdf2images(t, f, src, out_dir, stem, "tiff")
+        elif t.target == "tiff2png":
+            self._frames2png(t, f, src, out_dir, stem)
+        elif t.target == "png2tiff":
+            self._frames2tiff(t, f, src, out_dir, stem)
+        else:
+            raise ValueError(f"未知转换方向: {t.target}")
+
+        # ---------- 方向 ----------
+    def _ocr_quick(self, frame):
+        """判向用的轻量 OCR：走同一把锁，但**不计**指标（避免污染吞吐统计）。"""
+        eng = self.engine()
+        with self._ocr_lock:
+            return eng.run(frame)
+
+    def _orient_frame(self, frame, t: Task | None = None):
+        """人工兜底旋转 + 判「文字方向」，返回 ``(frame_out, deg_text)``。
+
+        ``frame_out`` 只在**人工 ``rotate_deg``** 时被旋转（那是用户明确要求改产物方向）；
+        自动判向**不动帧** —— 产物页面与源文件保持一致，``deg_text`` 交给
+        :func:`_assemble_output` 去把文字层转正后映射回原图真实位置。
+        
+
+        两级判定（见 :mod:`app.core.orient`）：先看空白行/列比（纯 numpy，几毫秒），
+        可疑时再拿缩略图试转 90/270 各跑一次 OCR，取识别质量高的角度 —— 90 与 270
+        只靠投影分不出来，必须让 OCR 投票。``options["auto_rotate"]`` 默认开。
+        """
+        deg_manual = 0
+        if t is not None:
+            try:
+                deg_manual = int(t.options.get("rotate_deg") or 0) % 360
+            except (TypeError, ValueError):
+                deg_manual = 0
+            if deg_manual not in (0, 90, 180, 270):
+                deg_manual = 0
+        if deg_manual:  # 人工指定优先：先把图转到位再判
+            frame = orient.rotate_cw(frame, deg_manual)
+        if t is not None and not bool(t.options.get("auto_rotate", True)):
+            return frame, 0
+        sideways, ev = orient.looks_sideways(frame)
+        if not sideways:  # 便宜的预筛：绝大多数页在这里就结束
+            return frame, 0
+        small = orient.downscale(frame)
+        # 真判据：OCR 框是「扁而宽」（横排）还是「高而窄」（竖排）。
+        # 只看投影会把「窄栏排版」的正常页误判成侧躺（考卷里有 24 页中招）。
+        base_lines = self._ocr_quick(small)
+        if (len(base_lines) < orient.MIN_BOXES
+                or orient.vertical_ratio(base_lines) < orient.VERTICAL_BOX_RATIO):
+            return frame, 0
+        cands: list[tuple[int, float, float, int]] = []
+        for deg in (90, 270):
+            lines = self._ocr_quick(orient.rotate_cw(small, deg))
+            cands.append((deg, orient.align_score(lines),
+                          orient.text_score(lines), len(lines)))
+        usable = [c for c in cands if c[3] >= 2] or cands
+        # 正立判据：左缘更整齐（align_score 更小）；差得不够明显时退到识别分
+        if len(usable) == 2 and abs(usable[0][1] - usable[1][1]) >= orient.ALIGN_MIN_DIFF:
+            best_deg = min(usable, key=lambda c: c[1])[0]
+            best_score = max(c[2] for c in usable)
+        elif usable:
+            pick = max(usable, key=lambda c: c[2])
+            best_deg, best_score = pick[0], pick[2]
+        else:
+            best_deg, best_score = 0, 0.0
+        if not best_deg or best_score <= 0:
+            return frame, 0
+        if t is not None:
+            _log(t, "info",
+                 f"侧躺转正 {best_deg}°（竖排框 {orient.vertical_ratio(base_lines):.2f}，"
+                 f"空白列比 {ev['col_blank']} / 行比 {ev['row_blank']}，"
+                 f"左缘差 {[round(c[1], 1) for c in cands]}，识别分 {best_score:.2f}）")
+        return frame, best_deg
+
+    def _ocr_oriented(self, frame, deg: int):
+        """把图顺时针转 ``deg`` 再 OCR（只为识别，帧本身不改）。"""
+        return self._ocr_page(orient.rotate_cw(frame, deg) if deg else frame)
+
+    @staticmethod
+    def _boxes_from_lines(lines, frame, deg: int) -> list[dict]:
+        """OCR 行 → 归一化高亮框；``deg`` 非 0 时先映射回原图坐标。"""
+        W, H = frame.size
+        out: list[dict] = []
+        for ln in lines:
+            xs = [float(q[0]) for q in ln.box]
+            ys = [float(q[1]) for q in ln.box]
+            x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+            if deg:
+                x0, y0, x1, y1 = orient.unrotate_box((x0, y0, x1, y1), deg, (W, H))
+            out.append({
+                "x0": x0 / W, "y0": y0 / H, "x1": x1 / W, "y1": y1 / H,
+                "text": ln.text, "score": round(ln.score, 4),
+            })
+        return out
+
+    # ---------- 各转换路径 ----------
+    def _ocr_page(self, frame):
+        eng = self.engine()
+        with self._ocr_lock:
+            t0 = time.perf_counter()
+            lines = eng.run(frame)
+            ms = (time.perf_counter() - t0) * 1000.0
+        metrics.add_pages(1, "ocr", ms)
+        return lines, ms
+
+    def _image2pdf(self, t: Task, f: FileState, src: Path, out_dir: Path, stem: str) -> None:
+        dpi = int(t.options.get("dpi", settings.DEFAULT_DPI))
+        quality = int(t.options.get("jpeg_quality", settings.JPEG_QUALITY))
+        # 输出格式（§6.0）：searchable = 双层 PDF（做 OCR）；pdf = 仅图像层（跳过 OCR）
+        _fmt, need_ocr, _ext = _output_format(t.options)
+
+        t0 = time.perf_counter()
+        frames = raster.read_frames(src)
+        decode_ms = (time.perf_counter() - t0) * 1000.0
+        f.pages = len(frames)
+        metrics.add_pages(len(frames), "decode", decode_ms / max(len(frames), 1))
+        f.stage_ms["decode"] = decode_ms
+
+        # 方向：EXIF 已在 read_frames 处理；整页侧躺只影响「OCR 怎么读」，
+        # 产物页面保持源方向，文字层由 degs 映射回原位。
+        degs: list[int] = []
+        for i, fr in enumerate(frames):
+            fr2, deg = self._orient_frame(fr, t)
+            frames[i] = fr2
+            degs.append(deg)
+        if any(degs):
+            f.stage_ms["orient_pages"] = float(sum(1 for d in degs if d))
+
+        page_lines: list = []
+        boxes: list = []
+        ocr_ms = 0.0
+        if need_ocr:
+            for i, fr in enumerate(frames):
+                if t.cancelled:
+                    return
+                lines, ms = self._ocr_oriented(fr, degs[i])
+                ocr_ms += ms
+                page_lines.append(lines)
+                f.pages_done = i + 1
+                for b in self._boxes_from_lines(lines, fr, degs[i]):
+                    b["page"] = i
+                    boxes.append(b)
+            t.boxes[f.name] = boxes
+            f.stage_ms["ocr"] = ocr_ms
+            t.engine_name = metrics.engine
+        else:
+            f.pages_done = len(frames)
+
+        t0 = time.perf_counter()
+        out = out_dir / f"{stem}.pdf"
+        if need_ocr:
+            searchable.build_searchable_pdf(
+                frames, page_lines, dpi, quality, out,
+                meta={"title": stem, "producer": "ov-pdf-convert"},
+                rotations=degs,
+            )
+        else:
+            searchable.build_image_pdf(
+                frames, dpi, quality, out,
+                meta={"title": stem, "producer": "ov-pdf-convert"},
+            )
+        assemble_ms = (time.perf_counter() - t0) * 1000.0
+        metrics.add_pages(len(frames), "assemble", assemble_ms / max(len(frames), 1))
+        f.stage_ms["assemble"] = assemble_ms
+        f.outputs.append({"name": out.name, "path": str(out), "kind": "pdf"})
+
+    def _pdf2images(self, t: Task, f: FileState, src: Path, out_dir: Path, stem: str, kind: str) -> None:
+        dpi = int(t.options.get("dpi", settings.DEFAULT_DPI))
+        t0 = time.perf_counter()
+        frames, rstats = pdfrender.pdf_to_frames(src, dpi)
+        ms = (time.perf_counter() - t0) * 1000.0
+        f.pages = len(frames)
+        f.pages_done = len(frames)
+        metrics.add_pages(rstats["rendered"], "render", ms / max(rstats["rendered"], 1))
+        f.stage_ms["render"] = ms
+        f.stage_ms["fastpath_extracted"] = float(rstats["extracted"])
+
+        if kind == "png":
+            f.outputs.extend(self._save_pngs(frames, out_dir, stem, dpi))
+        elif kind == "jpg":
+            f.outputs.extend(self._save_jpgs(frames, out_dir, stem, dpi))
+        else:
+            f.outputs.append(self._save_tiff(frames, out_dir, stem, dpi))
+
+    def _frames2png(self, t: Task, f: FileState, src: Path, out_dir: Path, stem: str) -> None:
+        dpi = int(t.options.get("dpi", settings.DEFAULT_DPI))
+        t0 = time.perf_counter()
+        frames = raster.read_frames(src)
+        decode_ms = (time.perf_counter() - t0) * 1000.0
+        f.pages = len(frames)
+        f.pages_done = len(frames)
+        metrics.add_pages(len(frames), "decode", decode_ms / max(len(frames), 1))
+        f.stage_ms["decode"] = decode_ms
+        f.outputs.extend(self._save_pngs(frames, out_dir, stem, dpi))
+
+    def _frames2tiff(self, t: Task, f: FileState, src: Path, out_dir: Path, stem: str) -> None:
+        dpi = int(t.options.get("dpi", settings.DEFAULT_DPI))
+        t0 = time.perf_counter()
+        frames = raster.read_frames(src)
+        decode_ms = (time.perf_counter() - t0) * 1000.0
+        f.pages = len(frames)
+        f.pages_done = len(frames)
+        metrics.add_pages(len(frames), "decode", decode_ms / max(len(frames), 1))
+        f.stage_ms["decode"] = decode_ms
+        f.outputs.append(self._save_tiff(frames, out_dir, stem, dpi))
+
+    # ---------- 输出 ----------
+    def _save_pngs(self, frames, out_dir: Path, stem: str, dpi: int) -> list[dict]:
+        if len(frames) == 1:
+            out = out_dir / f"{stem}.png"
+            raster.save_png(frames[0], out, dpi)
+            return [{"name": out.name, "path": str(out), "kind": "png"}]
+        base = out_dir / f"{stem}.png.zip"
+        with zipfile.ZipFile(base, "w", zipfile.ZIP_DEFLATED) as zf:
+            for i, fr in enumerate(frames, 1):
+                zf.writestr(f"{stem}_p{i:03d}.png", raster.png_bytes(fr, dpi))
+        return [{"name": base.name, "path": str(base), "kind": "zip"}]
+
+    def _save_jpgs(self, frames, out_dir: Path, stem: str, dpi: int) -> list[dict]:
+        quality = int(settings.JPEG_QUALITY)
+        if len(frames) == 1:
+            out = out_dir / f"{stem}.jpg"
+            raster.save_jpg(frames[0], out, quality)
+            return [{"name": out.name, "path": str(out), "kind": "jpg"}]
+        base = out_dir / f"{stem}.jpg.zip"
+        with zipfile.ZipFile(base, "w", zipfile.ZIP_DEFLATED) as zf:
+            for i, fr in enumerate(frames, 1):
+                zf.writestr(f"{stem}_p{i:03d}.jpg", raster.jpg_bytes(fr, quality, dpi))
+        return [{"name": base.name, "path": str(base), "kind": "zip"}]
+
+    def _save_tiff(self, frames, out_dir: Path, stem: str, dpi: int) -> dict:
+        out = out_dir / f"{stem}.tiff"
+        raster.save_tiff(frames, out, dpi)
+        return {"name": out.name, "path": str(out), "kind": "tiff"}
+
+
+pipeline = Pipeline()

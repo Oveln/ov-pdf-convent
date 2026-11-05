@@ -1,0 +1,815 @@
+"""分件表核心逻辑：页号解析、行区间回填、覆盖校验与 xlsx 读写。
+
+契约见 ``docs/分件合并设计.md`` §1.1 / §1.3 / §1.4 / §1.6，字段名不得改动。
+纯函数模块：不依赖 FastAPI / 全局配置 / 文件系统状态，可在路由、worker、脚本里
+直接调用。
+
+页号语义（两种坐标系）：
+
+- **卷内页号** ``start`` / ``end``：用户表里看到的数字，本来就在每卷内从 1 起算。
+- **全局页号** ``g_start`` / ``g_end``：该件在扫描页流中的实际起止页（1 基），
+  各卷按表内出现顺序首尾相接。
+
+``resolve_rows`` 的 ``mode``：
+
+- ``"global"``：全表页号连续。单值页号 end = 下一条 start − 1，末条 = ``total_pages``。
+- ``"volume"``：页号按案卷各自从 1 起算。按**连续相同 volume_no** 切组，逐卷推算
+  「本卷页数」后组内解析，再换算全局页号。
+- ``"auto"``：扫描各行起始页，出现 ``start < 上一行 start`` 判为 ``volume``，
+  否则 ``global``。
+"""
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from datetime import date, datetime, time
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+# ---------------------------------------------------------------- 问题码（§1.3）
+
+ISSUE_START_LT_1 = "start_lt_1"
+ISSUE_START_GT_TOTAL = "start_gt_total"
+ISSUE_END_LT_START = "end_lt_start"
+ISSUE_END_GT_TOTAL = "end_gt_total"
+ISSUE_OVERLAP = "overlap"
+ISSUE_DUP_FILE_NO = "dup_file_no"
+ISSUE_EMPTY_TITLE = "empty_title"
+ISSUE_PAGE_SPEC_UNPARSED = "page_spec_unparsed"
+
+ISSUE_CODES: tuple[str, ...] = (
+    ISSUE_START_LT_1,
+    ISSUE_START_GT_TOTAL,
+    ISSUE_END_LT_START,
+    ISSUE_END_GT_TOTAL,
+    ISSUE_OVERLAP,
+    ISSUE_DUP_FILE_NO,
+    ISSUE_EMPTY_TITLE,
+    ISSUE_PAGE_SPEC_UNPARSED,
+)
+
+#: 分件表列顺序（xlsx 无表头时按 A–E 位置映射）
+POSITIONAL_FIELDS: tuple[str, ...] = ("volume_no", "file_no", "page_spec", "title", "extra")
+
+#: 页号坐标系
+MODE_GLOBAL = "global"
+MODE_VOLUME = "volume"
+MODE_AUTO = "auto"
+
+
+# ---------------------------------------------------------------- 数据模型（§1.1）
+
+
+@dataclass
+class SheetRow:
+    """分件表一行；``start`` / ``end`` / ``pages`` / ``issues`` / ``g_*`` 由 resolve 回填。
+
+    页号无法解析时数字字段记 0（前端类型为 number）。
+    """
+
+    idx: int = 0
+    volume_no: str = ""
+    file_no: str = ""
+    page_spec: str = ""
+    title: str = ""
+    extra: str = ""
+    start: int = 0
+    end: int = 0
+    pages: int = 0
+    issues: list[str] = field(default_factory=list)
+    g_start: int = 0
+    g_end: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """转 json 友好 dict（键名与设计文档严格一致）。"""
+        return {
+            "idx": int(self.idx),
+            "volume_no": self.volume_no,
+            "file_no": self.file_no,
+            "page_spec": self.page_spec,
+            "title": self.title,
+            "extra": self.extra,
+            "start": int(self.start),
+            "end": int(self.end),
+            "pages": int(self.pages),
+            "issues": list(self.issues),
+            "g_start": int(self.g_start),
+            "g_end": int(self.g_end),
+        }
+
+    @classmethod
+    def from_dict(cls, d: "SheetRow | Mapping[str, Any] | Any") -> "SheetRow":
+        """从 dict（或已有 SheetRow）构造；缺字段取默认值，``g_*`` 缺失时视为等于 ``start``/``end``。"""
+        if isinstance(d, SheetRow):
+            src: Mapping[str, Any] = d.to_dict()
+        elif isinstance(d, Mapping):
+            src = d
+        else:
+            src = {}
+        start = _as_int(src.get("start"))
+        end = _as_int(src.get("end"))
+        return cls(
+            idx=_as_int(src.get("idx")),
+            volume_no=_as_text(src.get("volume_no")),
+            file_no=_as_text(src.get("file_no")),
+            page_spec=_as_text(src.get("page_spec")),
+            title=_as_text(src.get("title")),
+            extra=_as_text(src.get("extra")),
+            start=start,
+            end=end,
+            pages=_as_int(src.get("pages")),
+            issues=[str(x) for x in _as_list(src.get("issues"))],
+            g_start=_as_int(src.get("g_start"), start),
+            g_end=_as_int(src.get("g_end"), end),
+        )
+
+    @property
+    def valid_span(self) -> bool:
+        """是否已回填出合法卷内区间（1 基、end ≥ start）。"""
+        return self.start >= 1 and self.end >= self.start
+
+    @property
+    def valid_g_span(self) -> bool:
+        """是否已回填出合法全局区间。"""
+        return self.g_start >= 1 and self.g_end >= self.g_start
+
+
+# ---------------------------------------------------------------- 基础转换
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    """宽松转 int：浮点截断、数字文本解析、失败取默认值。"""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value == value and value not in (float("inf"), float("-inf")) else default
+    if isinstance(value, str):
+        s = value.strip().replace(",", "")
+        if not s:
+            return default
+        try:
+            return int(float(s))
+        except ValueError:
+            return default
+    return default
+
+
+def _as_text(value: Any) -> str:
+    """宽松转 str 并去首尾空白；None → 空串，整数值浮点去掉 ``.0``。"""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def _as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        return list(value)
+    return [value]
+
+
+def _as_row(item: "SheetRow | Mapping[str, Any]") -> SheetRow:
+    """确保拿到 SheetRow（dict 自动转换）。"""
+    return item if isinstance(item, SheetRow) else SheetRow.from_dict(item)
+
+
+# ---------------------------------------------------------------- 页号解析（§1.1）
+
+
+#: 区间连接符：半角/全角连字符、短破折号、长破折号、波浪号、汉字「至/到」
+_SPAN_SEP = re.compile(r"[-~～〜—－–至到]+")
+_DECOR = re.compile(r"[第页頁共个個]")
+
+
+def parse_page_spec(text: Any) -> tuple[int | None, int | None]:
+    """解析页号文本 → ``(起始页, 终止页)``；单值时终止页为 ``None``。
+
+    支持 ``4``、``4-10``、``4–10``、``4—10``、``4~10``、``4至10``、全角数字、
+    首尾空格；无法解析返回 ``(None, None)``。
+    """
+    raw = "" if text is None else str(text)
+    # NFKC 把全角数字/全角连字符/全角波浪号折成半角
+    s = unicodedata.normalize("NFKC", raw).strip()
+    if not s:
+        return None, None
+    s = _DECOR.sub("", s)
+    s = re.sub(r"(?i)\bp(?=\s*\d)", "", s)  # "P4" / "p4"
+    s = s.strip()
+    if not s:
+        return None, None
+
+    tokens = [t for t in _SPAN_SEP.split(s) if t.strip()]
+    if not tokens or len(tokens) > 2:
+        return None, None
+    nums: list[int] = []
+    for token in tokens:
+        t = token.strip().replace(" ", "")
+        if not t.isdigit():
+            return None, None
+        nums.append(int(t))
+    if len(nums) == 1:
+        return nums[0], None
+    return nums[0], nums[1]
+
+
+def format_page_span(start: int, end: int, fallback: str = "") -> str:
+    """把回填后的区间写回 ``页号`` 文本：单页 ``4``，多页 ``4-10``。
+
+    区间不合法时回退为 ``fallback``（通常是原始页号文本）。
+    """
+    if start >= 1 and end >= start:
+        return str(start) if end == start else f"{start}-{end}"
+    return fallback
+
+
+# ---------------------------------------------------------------- 区间工具
+
+
+def _sweep(intervals: Iterable[tuple[int, int]]) -> list[tuple[int, int, int]]:
+    """扫描线：把区间集合压成 ``(起, 止, 覆盖层数)`` 的极大连续段。"""
+    events: dict[int, int] = {}
+    for a, b in intervals:
+        if b < a:
+            continue
+        events[a] = events.get(a, 0) + 1
+        events[b + 1] = events.get(b + 1, 0) - 1
+    depth = 0
+    prev: int | None = None
+    out: list[tuple[int, int, int]] = []
+    for pos in sorted(events):
+        if prev is not None and pos > prev and depth > 0:
+            out.append((prev, pos - 1, depth))
+        depth += events[pos]
+        prev = pos
+    return out
+
+
+def _merge_adjacent(ranges: Iterable[tuple[int, int]]) -> list[list[int]]:
+    """合并相邻/重叠区间（``1-3`` + ``4-10`` → ``1-10``）。"""
+    out: list[list[int]] = []
+    for a, b in sorted(ranges):
+        if out and a <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def _gaps(base: tuple[int, int], covered: Sequence[Sequence[int]]) -> list[list[int]]:
+    """``base`` 区间内未被 ``covered`` 覆盖的片断。"""
+    lo, hi = base
+    out: list[list[int]] = []
+    cur = lo
+    for item in covered:
+        a, b = int(item[0]), int(item[1])
+        if b < cur:
+            continue
+        if a > hi:
+            break
+        if a > cur:
+            out.append([cur, min(a - 1, hi)])
+        cur = max(cur, b + 1)
+        if cur > hi:
+            break
+    if cur <= hi:
+        out.append([cur, hi])
+    return out
+
+
+def _clamp(intervals: Iterable[tuple[int, int]], total: int) -> list[tuple[int, int]]:
+    """按 ``[1, total]`` 裁剪区间（``total <= 0`` 时只裁下界）。"""
+    out: list[tuple[int, int]] = []
+    for a, b in intervals:
+        if total > 0:
+            a, b = max(a, 1), min(b, total)
+        else:
+            a = max(a, 1)
+        if b >= a:
+            out.append((a, b))
+    return out
+
+
+def _next_start(starts: Sequence[int | None], i: int) -> int | None:
+    """第 i 行之后第一条可解析的起始页（不区分案卷）。"""
+    for j in range(i + 1, len(starts)):
+        if starts[j] is not None:
+            return starts[j]
+    return None
+
+
+def _consecutive_groups(rows: Sequence[SheetRow]) -> list[tuple[int, int]]:
+    """按**连续相同** volume_no 切组，返回 ``[(起下标, 止下标)]``（含两端）。"""
+    groups: list[tuple[int, int]] = []
+    if not rows:
+        return groups
+    begin = 0
+    for i in range(1, len(rows)):
+        if rows[i].volume_no != rows[begin].volume_no:
+            groups.append((begin, i - 1))
+            begin = i
+    groups.append((begin, len(rows) - 1))
+    return groups
+
+
+def _detect_mode(starts: Sequence[int | None]) -> str:
+    """auto 模式判定：出现起始页回退（卷内页码重排）即为 ``volume``。"""
+    prev: int | None = None
+    for start in starts:
+        if start is None:
+            continue
+        if prev is not None and start < prev:
+            return MODE_VOLUME
+        prev = start
+    return MODE_GLOBAL
+
+
+def _allocate(remainder: int, needs: Sequence[int]) -> list[int]:
+    """按「最小需求」比例分配余量（最大余数法），保证每卷不低于最小需求。"""
+    base = [int(n) for n in needs]
+    total_need = sum(base)
+    if remainder <= total_need or total_need <= 0:
+        return base
+    shares = [remainder * n // total_need for n in base]
+    leftover = remainder - sum(shares)
+    order = sorted(range(len(base)), key=lambda i: (-(remainder * base[i] % total_need), i))
+    for k in range(leftover):
+        shares[order[k % len(order)]] += 1
+    return [max(s, n) for s, n in zip(shares, base)]
+
+
+# ---------------------------------------------------------------- 回填与校验（§1.3）
+
+
+def _resolve_global(rows: Sequence[SheetRow], starts: Sequence[int | None], total: int) -> None:
+    """全表连续页号：end = 下一条 start − 1，末条 = total_pages。"""
+    for i, row in enumerate(rows):
+        start = starts[i]
+        if start is None:
+            row.start = row.end = row.pages = 0
+            continue
+        given = parse_page_spec(row.page_spec)[1]
+        if given is not None:
+            end = given
+        else:
+            nxt = _next_start(starts, i)
+            if nxt is not None:
+                end = nxt - 1
+            else:
+                end = total if total > 0 else start
+        row.start, row.end = start, end
+        row.pages = end - start + 1 if end >= start else 0
+        row.g_start, row.g_end = start, end
+
+
+def _resolve_volume(
+    rows: Sequence[SheetRow], starts: Sequence[int | None], total: int
+) -> list[bool]:
+    """卷内页号：逐卷推算本卷页数后组内解析，再换算全局页号。
+
+    返回与 ``rows`` 等长的标记，表示该行所在卷「页数被压缩到最小需求」而需
+    补 ``start_gt_total``。
+    """
+    overflow = [False] * len(rows)
+    groups = _consecutive_groups(rows)
+
+    # 1) 每组本卷页数：末行显式区间 → 已知；否则记最小需求待分配
+    pages_of: dict[int, int] = {}
+    needs: dict[int, int] = {}
+    known_sum = 0
+    for gi, (a, b) in enumerate(groups):
+        last_start, last_end = parse_page_spec(rows[b].page_spec)
+        explicit = [parse_page_spec(rows[k].page_spec)[1] for k in range(a, b + 1)]
+        explicit_ends = [e for e in explicit if e is not None]
+        if last_end is not None and last_start is not None:
+            pages_of[gi] = last_end
+            known_sum += last_end
+            continue
+        need = max(last_start or 0, len(range(a, b + 1)), max(explicit_ends, default=0), 1)
+        needs[gi] = need
+
+    # 2) 未知卷页数 = total_pages − 已知卷页数之和，按最小需求分配
+    if needs:
+        remain = (total - known_sum) if total > 0 else 0
+        order = list(needs)
+        if total <= 0:
+            for gi in order:
+                pages_of[gi] = needs[gi]
+        elif len(order) == 1:
+            gi = order[0]
+            need = needs[gi]
+            if remain < need:
+                pages_of[gi] = need
+                overflow[groups[gi][1]] = True  # 末行：页数被压缩到最小需求
+            else:
+                pages_of[gi] = remain
+        else:
+            need_list = [needs[gi] for gi in order]
+            if remain < sum(need_list):
+                # 余量不够任何一卷铺满：全部取最小需求
+                for gi, need in zip(order, need_list):
+                    pages_of[gi] = need
+                    overflow[groups[gi][1]] = True
+            else:
+                for gi, share in zip(order, _allocate(remain, need_list)):
+                    pages_of[gi] = share
+
+    # 3) 组内解析 + 全局页号换算
+    offset = 1
+    for gi, (a, b) in enumerate(groups):
+        vol_pages = max(1, pages_of.get(gi, 0))
+        for i in range(a, b + 1):
+            start = starts[i]
+            if start is None:
+                rows[i].start = rows[i].end = rows[i].pages = 0
+                rows[i].g_start = rows[i].g_end = 0
+                continue
+            given = parse_page_spec(rows[i].page_spec)[1]
+            if given is not None:
+                end = given
+            else:
+                nxt = None
+                for j in range(i + 1, b + 1):
+                    if starts[j] is not None and starts[j] > start:
+                        nxt = starts[j]
+                        break
+                end = (nxt - 1) if nxt is not None else vol_pages
+            rows[i].start, rows[i].end = start, end
+            rows[i].pages = end - start + 1 if end >= start else 0
+            rows[i].g_start = offset + start - 1
+            rows[i].g_end = offset + end - 1
+        offset += vol_pages
+    return overflow
+
+
+def resolve_rows(
+    raw_rows: Sequence["Mapping[str, Any] | SheetRow"],
+    total_pages: int,
+    mode: str = MODE_AUTO,
+) -> dict[str, Any]:
+    """回填 ``start`` / ``end`` / ``pages`` / ``g_start`` / ``g_end`` / ``issues`` 并统计覆盖。
+
+    返回 ``{rows, total_pages, mode, covered_pages, uncovered, overlaps, ok}``。
+
+    - ``mode="auto"``：起始页出现回退 → ``volume``，否则 ``global``。
+    - ``mode="global"``：全表页号连续，单值 end = 下一条 start − 1，末条 = total_pages。
+    - ``mode="volume"``：页号按卷从 1 起算；连续相同 ``volume_no`` 为一卷，逐卷推算
+      本卷页数；``start``/``end`` 保持卷内页码，``g_start``/``g_end`` 为全局扫描页号。
+    - ``covered_pages`` / ``uncovered`` / ``overlaps`` 一律用全局页号统计。
+    """
+    rows = [_as_row(r) for r in (raw_rows or [])]
+    total = max(0, _as_int(total_pages))
+    for i, row in enumerate(rows):
+        row.idx = i
+
+    parsed = [parse_page_spec(row.page_spec) for row in rows]
+    starts = [p[0] for p in parsed]
+
+    want = str(mode or MODE_AUTO).strip().lower()
+    if want not in (MODE_AUTO, MODE_GLOBAL, MODE_VOLUME):
+        raise ValueError(f"mode 只能是 auto/global/volume，收到：{mode!r}")
+    resolved_mode = _detect_mode(starts) if want == MODE_AUTO else want
+
+    overflow = [False] * len(rows)
+    if resolved_mode == MODE_VOLUME:
+        overflow = _resolve_volume(rows, starts, total)
+    else:
+        _resolve_global(rows, starts, total)
+
+    # ---- 问题码
+    dup: dict[str, int] = {}
+    for row in rows:
+        if row.file_no:
+            dup[row.file_no] = dup.get(row.file_no, 0) + 1
+
+    for i, row in enumerate(rows):
+        issues: list[str] = []
+        start, given_end = parsed[i]
+        if start is not None:
+            if start < 1:
+                issues.append(ISSUE_START_LT_1)
+            if resolved_mode == MODE_GLOBAL:
+                if total >= 1 and start > total:
+                    issues.append(ISSUE_START_GT_TOTAL)
+            elif overflow[i] or (total >= 1 and row.g_start > total):
+                # 该卷页数被压缩到最小需求，或整行落到页流之外
+                issues.append(ISSUE_START_GT_TOTAL)
+            if (given_end is not None and given_end < start) or row.end < row.start:
+                issues.append(ISSUE_END_LT_START)
+            if total >= 1:
+                # 终止页超出页流：global 看卷内 end，volume 看换算后的全局 g_end
+                end_limit = row.end if resolved_mode == MODE_GLOBAL else row.g_end
+                if end_limit > total:
+                    issues.append(ISSUE_END_GT_TOTAL)
+        if row.file_no and dup.get(row.file_no, 0) > 1:
+            issues.append(ISSUE_DUP_FILE_NO)
+        if not row.title.strip():
+            issues.append(ISSUE_EMPTY_TITLE)
+        if start is None:
+            issues.append(ISSUE_PAGE_SPEC_UNPARSED)
+        row.issues = issues
+
+    # ---- 覆盖统计（全局页号）
+    spans = _clamp(
+        ((row.g_start, row.g_end) for row in rows if row.valid_g_span),
+        total,
+    )
+    segments = _sweep(spans)
+    union = _merge_adjacent((a, b) for a, b, _d in segments)
+    covered_pages = sum(b - a + 1 for a, b in union)
+    uncovered = _gaps((1, total), union) if total > 0 else []
+    overlaps = _merge_adjacent((a, b) for a, b, d in segments if d >= 2)
+
+    for i, row in enumerate(rows):
+        if not row.valid_g_span:
+            continue
+        for a, b in overlaps:
+            if row.g_start <= b and row.g_end >= a:
+                row.issues.append(ISSUE_OVERLAP)
+                break
+
+    ok = not any(row.issues for row in rows) and not uncovered and not overlaps
+    return {
+        "rows": [row.to_dict() for row in rows],
+        "total_pages": total,
+        "mode": resolved_mode,
+        "covered_pages": covered_pages,
+        "uncovered": uncovered,
+        "overlaps": overlaps,
+        "ok": ok,
+    }
+
+
+# ---------------------------------------------------------------- xlsx 读取（§1.4）
+
+
+#: 表头关键字 → 字段（顺序即优先级：「页数」必须先于「页」被识别并忽略）
+_TRAD_MAP = str.maketrans("頁檔題號個數備註", "页档题号个数备注")
+_HEADER_NOISE = re.compile(r"[\s()（）\[\]【】<>《》{}:：,，.。_\-—/\\|]+")
+
+
+def _match_field(header: str) -> str:
+    """识别单个表头单元格属于哪个字段；识别不出返回空串。"""
+    h = _HEADER_NOISE.sub("", str(header or "").translate(_TRAD_MAP))
+    if not h:
+        return ""
+    if "案卷" in h:
+        return "volume_no"
+    if "文件级" in h or "件号" in h:
+        return "file_no"
+    if "页数" in h:
+        return ""  # 导出附带的页数列，不作为页号
+    if "页号" in h or "页码" in h or "起止页" in h or "页次" in h:
+        return "page_spec"
+    if "题名" in h or "标题" in h:
+        return "title"
+    if "自定义" in h or "备注" in h or "说明" in h:
+        return "extra"
+    if "页" in h:
+        return "page_spec"
+    return ""
+
+
+def _cell_text(value: Any) -> str:
+    """单元格 → 文本：数值去 ``.0``，日期转 ISO，None 变空串。"""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, float):
+        return str(int(value)) if value.is_integer() else str(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.date().isoformat() if value.time() == time(0, 0) else value.isoformat(sep=" ")
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value).strip()
+
+
+def _detect_header(grid: Sequence[Sequence[str]]) -> tuple[int, dict[str, int]]:
+    """在前 5 行里找表头；返回 ``(表头行号, {字段: 列号})``，找不到行号记 -1。"""
+    for i, row in enumerate(grid[:5]):
+        mapping: dict[str, int] = {}
+        for col, cell in enumerate(row):
+            fld = _match_field(cell)
+            if fld and fld not in mapping:
+                mapping[fld] = col
+        if len(mapping) >= 2:
+            return i, mapping
+    return -1, {fld: i for i, fld in enumerate(POSITIONAL_FIELDS)}
+
+
+def _normalize_columns(columns: Mapping[str, Any] | None) -> dict[str, int]:
+    """``{字段: 1 基列号}`` → ``{字段: 0 基下标}``，字段名/列号非法的条目丢弃。
+
+    对应参考软件 PDFOCR.ini 的 ``num1``..``num5``（列位置，不是表头识别）。
+    """
+    out: dict[str, int] = {}
+    for key, value in (columns or {}).items():
+        fld = str(key).strip()
+        if fld not in POSITIONAL_FIELDS:
+            continue
+        try:
+            idx = int(value)
+        except (TypeError, ValueError):
+            continue
+        if idx >= 1:
+            out[fld] = idx - 1
+    return out
+
+
+def _cell_at(grid: Sequence[Sequence[str]], row: int, col: int) -> str:
+    """安全取格子文本（越界返回空串）。"""
+    if row < 0 or row >= len(grid):
+        return ""
+    line = grid[row]
+    return str(line[col]) if col < len(line) else ""
+
+
+def _looks_like_header(grid: Sequence[Sequence[str]], mapping: Mapping[str, int]) -> bool:
+    """按列号模式补判首行是否表头：页号格解析不了、下一行能解析 → 首行是表头。
+
+    参考软件的列位置模式下表格未必有可识别表头（甚至表头是「列1..列5」），
+    只靠关键字会漏判，把表头当数据行读进来。
+    """
+    col = mapping.get("page_spec")
+    if col is None or not grid:
+        return False
+    first = _cell_at(grid, 0, col)
+    second = _cell_at(grid, 1, col)
+    return (
+        bool(first.strip())
+        and parse_page_spec(first)[0] is None
+        and parse_page_spec(second)[0] is not None
+    )
+
+
+def _grid_to_rows(
+    grid: Sequence[Sequence[str]],
+    columns: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """二维文本网格 → 分件表行（未解析页号，数字字段为 0）。
+
+    ``columns`` 给定时按 1 基列号覆盖表头识别结果（缺省/0 的字段仍走识别），
+    用于参考软件的「列位置」输入；表头识别失败时再按页号格补判一次首行。
+    """
+    header_at, mapping = _detect_header(grid)
+    mapping = dict(mapping)
+    mapping.update(_normalize_columns(columns))
+    if header_at < 0 and columns and _looks_like_header(grid, mapping):
+        header_at = 0
+    out: list[SheetRow] = []
+    for raw in grid[header_at + 1 :]:
+        rec = {fld: (raw[col] if col < len(raw) else "") for fld, col in mapping.items()}
+        if not any(str(v).strip() for v in rec.values()):
+            continue  # 跳过全空行
+        out.append(
+            SheetRow(
+                idx=len(out),
+                volume_no=rec.get("volume_no", ""),
+                file_no=rec.get("file_no", ""),
+                page_spec=rec.get("page_spec", ""),
+                title=rec.get("title", ""),
+                extra=rec.get("extra", ""),
+            )
+        )
+    return [row.to_dict() for row in out]
+
+
+def read_sheet_xlsx(
+    path: str | Path,
+    columns: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """读第一个工作表 → 分件表行列表（未回填区间，交由 :func:`resolve_rows` 处理）。
+
+    - 表头按关键字识别：案卷 → volume_no，「文件级」/「件号」→ file_no，
+      「页号」（含「页」）→ page_spec，「题名」→ title，「自定义」/「备注」→ extra；
+      「页数」列忽略。
+    - 前 5 行内识别不到 ≥2 个字段时，退化为 A–E 位置映射，首行即数据。
+    - ``columns={"volume_no": 1, ...}``（1 基列号）覆盖识别结果；缺省完全保持原行为。
+    - 跳过全空行；数字单元格转文本时去掉 ``.0``。
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"分件表不存在：{p}")
+    wb = load_workbook(filename=str(p), data_only=True, read_only=True)
+    try:
+        if not wb.sheetnames:
+            return []
+        ws = wb[wb.sheetnames[0]]
+        grid = [[_cell_text(v) for v in row] for row in ws.iter_rows(values_only=True)]
+    finally:
+        wb.close()
+    return _grid_to_rows(grid, columns)
+
+
+# ---------------------------------------------------------------- xlsx 写出（§1.4 / §1.6）
+
+
+#: 每列：(取值键, 表头, 列宽, 类型) —— 类型 num/str
+_SHEET_COLUMNS: tuple[tuple[str, str, int, str], ...] = (
+    ("volume_no", "案卷级档号", 18, "str"),
+    ("file_no", "文件级档号", 24, "str"),
+    ("page_span", "页号", 12, "str"),
+    ("title", "题名", 30, "str"),
+    ("extra", "自定义", 16, "str"),
+    ("pages", "页数", 8, "num"),
+)
+
+_CATALOG_COLUMNS: tuple[tuple[str, str, int, str], ...] = (
+    ("seq", "序号", 6, "num"),
+    ("volume_no", "案卷级档号", 18, "str"),
+    ("file_no", "文件级档号", 24, "str"),
+    ("title", "题名", 30, "str"),
+    ("page_span", "页号", 12, "str"),
+    ("pages", "页数", 8, "num"),
+    ("extra", "备注", 16, "str"),
+)
+
+_HEADER_FILL = PatternFill("solid", fgColor="EEF1F5")
+_THIN = Side(style="thin", color="BFBFBF")
+_BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
+_HEADER_FONT = Font(bold=True, size=11)
+_CENTER = Alignment(horizontal="center", vertical="center")
+_LEFT = Alignment(horizontal="left", vertical="center")
+
+
+def _cell_value(key: str, row: SheetRow, seq: int) -> Any:
+    if key == "seq":
+        return seq
+    if key == "page_span":
+        # 契约：分件表 / 目录导出写「卷内」页号
+        return format_page_span(row.start, row.end, row.page_spec)
+    if key == "pages":
+        return int(row.pages)
+    return _as_text(getattr(row, key, ""))
+
+
+def write_sheet_xlsx(
+    rows: "Sequence[Mapping[str, Any] | SheetRow]",
+    out_path: str | Path,
+    total_pages: int | None = None,
+    columns: str = "catalog",
+    mode: str = MODE_AUTO,
+) -> Path:
+    """写出分件表 / 卷内目录 xlsx（表头加粗、冻结首行、列宽、边框）。
+
+    - ``columns="sheet"``   → 案卷级档号 / 文件级档号 / 页号 / 题名 / 自定义 / 页数
+    - ``columns="catalog"`` → 序号 / 案卷级档号 / 文件级档号 / 题名 / 页号 / 页数 / 备注
+    - ``页号`` 回写为卷内区间文本（单页写 ``4``，多页写 ``4-10``）。
+    - 传 ``total_pages`` 时先按契约回填区间再写出（因此也接受未解析的原始行）。
+    """
+    out_mode = str(columns or "catalog").strip().lower()
+    if out_mode not in ("sheet", "catalog"):
+        raise ValueError(f"columns 只能是 sheet 或 catalog，收到：{columns!r}")
+    specs = _CATALOG_COLUMNS if out_mode == "catalog" else _SHEET_COLUMNS
+
+    # 复制一份，避免回填时改写调用方对象
+    items = [SheetRow.from_dict(_as_row(r)) for r in (rows or [])]
+    total = _as_int(total_pages)
+    if total_pages is not None and total > 0:
+        items = [SheetRow.from_dict(r) for r in resolve_rows(items, total, mode)["rows"]]
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "卷内目录" if out_mode == "catalog" else "分件表"
+
+    for col, (_key, header, width, _kind) in enumerate(specs, start=1):
+        cell = ws.cell(row=1, column=col, value=header)
+        cell.font = _HEADER_FONT
+        cell.fill = _HEADER_FILL
+        cell.alignment = _CENTER
+        cell.border = _BORDER
+        ws.column_dimensions[get_column_letter(col)].width = width
+
+    for i, row in enumerate(items, start=1):
+        for col, (key, _header, _width, kind) in enumerate(specs, start=1):
+            cell = ws.cell(row=i + 1, column=col, value=_cell_value(key, row, i))
+            cell.border = _BORDER
+            cell.alignment = _CENTER if kind == "num" else _LEFT
+
+    ws.freeze_panes = "A2"
+    ws.sheet_view.zoomScale = 100
+
+    out = Path(out_path)
+    if out.parent and not out.parent.exists():
+        out.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(out))
+    wb.close()
+    return out

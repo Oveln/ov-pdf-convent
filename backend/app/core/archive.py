@@ -1,0 +1,221 @@
+"""分件合并底层操作：页流随机访问、逐件双层 PDF、按案卷合并（带书签）。
+
+设计要点（与 docs/分件合并设计.md 对应）：
+- `PageStream` 按**全局页号**随机取帧，内部只缓存当前文件的句柄，
+  一次只驻留一页像素 —— 200 页 A4/300dpi 也不会把内存打爆（整批载入约 5GB）。
+- 逐件生成双层 PDF 复用 `searchable.build_searchable_pdf`，与既有 image2pdf 同栈。
+- 案卷合并用 PyMuPDF 的 `insert_pdf` + `set_toc`，书签即卷内件列表。
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pymupdf as fitz
+from PIL import Image
+
+from . import orient
+from .ocr.base import Line
+from .render import page_to_pil
+from .searchable import build_searchable_pdf
+
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
+PDF_EXT = {".pdf"}
+
+
+def natural_key(name: str) -> list:
+    """文件名自然排序：1,2,10 不会变成 1,10,2。"""
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", name)]
+
+
+def sort_paths(paths: list[Path]) -> list[Path]:
+    return sorted(paths, key=lambda p: natural_key(p.name))
+
+
+def kind_of(path: Path) -> str:
+    ext = path.suffix.lower().lstrip(".")
+    return ext or "bin"
+
+
+def page_count(path: Path) -> int:
+    """只数页，不解码像素（intake 阶段用，几百个文件也很快）。"""
+    ext = path.suffix.lower()
+    try:
+        if ext in PDF_EXT:
+            doc = fitz.open(str(path))
+            try:
+                return max(1, doc.page_count)
+            finally:
+                doc.close()
+        if ext in (".tif", ".tiff"):
+            img = Image.open(path)
+            try:
+                return max(1, int(getattr(img, "n_frames", 1)))
+            finally:
+                img.close()
+    except Exception:
+        return 1
+    return 1
+
+
+class PageStream:
+    """把若干文件当成一条连续页流，按 1 基全局页号取帧。"""
+
+    def __init__(self, paths: list[Path], dpi: int = 300) -> None:
+        self.paths = list(paths)
+        self.dpi = dpi
+        self._counts = [page_count(p) for p in self.paths]
+        self._offsets: list[int] = []
+        acc = 0
+        for c in self._counts:
+            self._offsets.append(acc)
+            acc += c
+        self.total = acc
+        self._doc: fitz.Document | None = None
+        self._doc_i = -1
+        self._img: Image.Image | None = None
+        self._img_i = -1
+
+    # ---- 位置换算 ----
+    def file_of(self, index0: int) -> tuple[int, int]:
+        """全局下标(0基) → (文件下标, 文件内页下标)。"""
+        if index0 < 0 or index0 >= self.total:
+            raise IndexError(f"页号越界：{index0 + 1} / 共 {self.total} 页")
+        for k, off in enumerate(self._offsets):
+            if index0 < off + self._counts[k]:
+                return k, index0 - off
+        raise IndexError(f"页号越界：{index0 + 1} / 共 {self.total} 页")
+
+    def spans(self) -> list[tuple[Path, int, int]]:
+        """每个文件在页流中的 (路径, 起始页1基, 结束页1基)。"""
+        out = []
+        for k, p in enumerate(self.paths):
+            start = self._offsets[k] + 1
+            out.append((p, start, start + self._counts[k] - 1))
+        return out
+
+    # ---- 取帧 ----
+    def frame(self, index0: int) -> Image.Image:
+        k, local = self.file_of(index0)
+        p = self.paths[k]
+        if p.suffix.lower() in PDF_EXT:
+            if self._doc_i != k:
+                self._close_pdf()
+                self._doc = fitz.open(str(p))
+                self._doc_i = k
+            assert self._doc is not None
+            return page_to_pil(self._doc[local], self.dpi)
+        if self._img_i != k:
+            self._close_img()
+            self._img = Image.open(p)
+            self._img_i = k
+        assert self._img is not None
+        try:
+            self._img.seek(local)
+        except (EOFError, AttributeError, OSError):
+            pass
+        # 多帧 TIFF / JPEG 可能带 Orientation 标签，按标签转正（不改变内容方向）
+        img = orient.exif_transposed(self._img)[0]
+        img.load()
+        return img
+
+    def frames(self, start1: int, end1: int) -> list[Image.Image]:
+        """取 [start1, end1] 闭区间的帧。"""
+        return [self.frame(i - 1) for i in range(start1, end1 + 1)]
+
+    def close(self) -> None:
+        self._close_pdf()
+        self._close_img()
+
+    def _close_pdf(self) -> None:
+        if self._doc is not None:
+            try:
+                self._doc.close()
+            except Exception:
+                pass
+        self._doc = None
+        self._doc_i = -1
+
+    def _close_img(self) -> None:
+        if self._img is not None:
+            try:
+                self._img.close()
+            except Exception:
+                pass
+        self._img = None
+        self._img_i = -1
+
+    def __enter__(self) -> PageStream:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+# ---------------- 产物组装 ----------------
+
+def build_item_pdf(
+    frames: list[Image.Image],
+    page_lines: list[list[Line]],
+    dpi: int,
+    quality: int,
+    out_path: Path,
+    title: str = "",
+    rotations: list[int] | None = None,
+) -> None:
+    """一件一份双层 PDF（图像层 + 不可见 OCR 文本层）。
+
+    ``rotations`` 逐页给出 OCR 时转正过的角度；文字层会按它旋转并映射回原位，
+    页面图像本身保持源方向（需求：产物与原件一致，但文字要认得对、位置要准）。
+    """
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    build_searchable_pdf(
+        frames,
+        page_lines,
+        dpi,
+        quality,
+        out_path,
+        meta={"title": title or out_path.stem, "producer": "ov-pdf-convert"},
+        rotations=rotations,
+    )
+
+
+def merge_volume_pdfs(
+    items: list[tuple[str, Path]],
+    out_path: Path,
+    title: str = "",
+) -> None:
+    """把同一案卷的若干件 PDF 合成一份，并写入书签（件名 → 起始页）。"""
+    if not items:
+        return
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out = fitz.open()
+    toc: list[list] = []
+    try:
+        for item_title, p in items:
+            src = fitz.open(str(p))
+            try:
+                start_page = out.page_count + 1
+                out.insert_pdf(src)
+            finally:
+                src.close()
+            toc.append([1, item_title or Path(p).stem, start_page])
+        if title:
+            out.set_metadata({"title": title, "producer": "ov-pdf-convert"})
+        if toc:
+            out.set_toc(toc)
+        out.save(str(out_path), deflate=True, garbage=3)
+    finally:
+        out.close()
+
+
+def unique_path(path: Path) -> Path:
+    """同名输出自动加 _2/_3 后缀，绝不覆盖既有文件。"""
+    if not path.exists():
+        return path
+    stem, suffix, parent = path.stem, path.suffix, path.parent
+    for i in range(2, 1000):
+        cand = parent / f"{stem}_{i}{suffix}"
+        if not cand.exists():
+            return cand
+    return parent / f"{stem}_{len(list(parent.iterdir()))}{suffix}"

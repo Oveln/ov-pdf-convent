@@ -1,0 +1,252 @@
+import { useEffect, useRef, useState } from 'react'
+import { toast } from 'sonner'
+
+import { Button } from '@/components/ui/button'
+import { Toaster } from '@/components/ui/sonner'
+import { AppShell } from '@/components/shell/AppShell'
+import type { NavKey } from '@/components/shell/nav'
+import { api } from '@/lib/api'
+import type { MetricsSnap, TaskSummary } from '@/lib/types'
+import { ConvertPage } from '@/pages/ConvertPage'
+import { HelpPage } from '@/pages/HelpPage'
+import { ResultsPage } from '@/pages/ResultsPage'
+import { SettingsPage } from '@/pages/SettingsPage'
+import { SplitPage } from '@/pages/SplitPage'
+import { TasksPage } from '@/pages/TasksPage'
+
+const NAV_TITLE: Record<NavKey, string> = {
+  split: '分件合并',
+  convert: '通用转换',
+  tasks: '任务队列',
+  results: '结果与预览',
+  settings: '设置',
+  help: '使用帮助',
+}
+
+const NAV_KEYS: NavKey[] = ['split', 'convert', 'tasks', 'results', 'settings', 'help']
+
+/** 支持 ?nav=tasks 深链（外部跳转/排障用）；不把当前页写回地址栏，避免下次启动停在上次那一页 */
+function navFromUrl(): NavKey {
+  const q = new URLSearchParams(location.search).get('nav')
+  return (NAV_KEYS as string[]).includes(q ?? '') ? (q as NavKey) : 'split'
+}
+
+export default function App() {
+  const [nav, setNav] = useState<NavKey>(navFromUrl)
+
+  const go = (k: NavKey) => setNav(k)
+  const [metrics, setMetrics] = useState<MetricsSnap | null>(null)
+  const [tasks, setTasks] = useState<TaskSummary[]>([])
+  const [focusTask, setFocusTask] = useState<string | undefined>(undefined)
+  const [outDir, setOutDir] = useState('')
+  const [wsOk, setWsOk] = useState(false)
+  const tasksRef = useRef<TaskSummary[]>([])
+  // 已清理的任务 id：拦住清理瞬间在途的轮询/WS 帧，避免行又冒回来
+  const purgedRef = useRef<Set<string>>(new Set())
+
+  useEffect(() => {
+    tasksRef.current = tasks
+  }, [tasks])
+
+  const onPurged = (ids: string[]) => {
+    for (const id of ids) purgedRef.current.add(id)
+    if (ids.length === 0) return
+    setTasks((p) => p.filter((t) => !purgedRef.current.has(t.id)))
+  }
+
+  const goResults = (id?: string) => {
+    setFocusTask(id)
+    go('results')
+  }
+
+  // 初始快照 + 兜底轮询
+  useEffect(() => {
+    const refresh = () => {
+      api
+        .tasks()
+        .then((list) => {
+          const live = new Set(list.map((t) => t.id))
+          for (const id of [...purgedRef.current]) {
+            if (!live.has(id)) purgedRef.current.delete(id)
+          }
+          setTasks(list.filter((t) => !purgedRef.current.has(t.id)))
+        })
+        .catch(() => {})
+      api.metrics().then(setMetrics).catch(() => {})
+      api
+        .getConfig()
+        .then((c) => setOutDir(c.output_dir))
+        .catch(() => {})
+    }
+    refresh()
+    const timer = setInterval(refresh, 10000)
+    return () => clearInterval(timer)
+  }, [])
+
+  // WebSocket 实时事件
+  useEffect(() => {
+    let closed = false
+    let ws: WebSocket | null = null
+    let retry: ReturnType<typeof setTimeout> | null = null
+
+    const connect = () => {
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws'
+      ws = new WebSocket(`${proto}://${location.host}/ws`)
+      ws.onopen = () => setWsOk(true)
+      ws.onmessage = (e) => {
+        try {
+          const msg = JSON.parse(e.data)
+          if (msg.type === 'metrics_tick') {
+            setMetrics(msg.data)
+          } else if (msg.type === 'task_update') {
+            const d = msg.data as TaskSummary
+            if (purgedRef.current.has(d.id)) return
+            const prev = tasksRef.current.find((t) => t.id === d.id)
+            setTasks((p) => {
+              const i = p.findIndex((t) => t.id === d.id)
+              if (i >= 0) {
+                const c = [...p]
+                c[i] = d
+                return c
+              }
+              return [d, ...p]
+            })
+            if (prev && prev.status !== 'done' && d.status === 'done') {
+              const stat = d.archive
+              toast.success(
+                stat
+                  ? `分件合并完成：${stat.items} 件 / ${stat.volumes} 卷 / ${stat.pages} 页，已保存到输出文件夹`
+                  : `转换完成：共 ${d.pages_done} 页，已保存到输出文件夹`,
+                {
+                  action: {
+                    label: '打开文件夹',
+                    onClick: () => {
+                      api.openFolder(d.id).catch(() => {})
+                    },
+                  },
+                  duration: 8000,
+                },
+              )
+            } else if (prev && prev.status !== 'error' && d.status === 'error') {
+              toast.error(`任务失败：${d.id}（详情见任务队列）`, { duration: 8000 })
+            }
+          }
+        } catch {
+          /* 忽略坏帧 */
+        }
+      }
+      ws.onclose = () => {
+        setWsOk(false)
+        if (!closed) retry = setTimeout(connect, 2000)
+      }
+      ws.onerror = () => ws?.close()
+    }
+    connect()
+    return () => {
+      closed = true
+      if (retry) clearTimeout(retry)
+      ws?.close()
+    }
+  }, [])
+
+  const running = tasks.filter((t) => t.status === 'running' || t.status === 'queued').length
+
+  const openOutput = async () => {
+    try {
+      await api.openOutputDir()
+    } catch {
+      toast.error('打开输出文件夹失败')
+    }
+  }
+
+  return (
+    <>
+      <AppShell
+        nav={nav}
+        onNav={go}
+        product={
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-[13px] font-semibold tracking-tight">OV 双层 PDF</span>
+            <span className="text-muted-foreground text-[10px]">档案数字化</span>
+          </div>
+        }
+        title={NAV_TITLE[nav]}
+        topRight={
+          <>
+            <span
+              className={`inline-flex items-center gap-1 text-[11px] ${wsOk ? 'text-emerald-600' : 'text-destructive'}`}
+              title={wsOk ? '实时连接正常' : '实时连接断开，正在重连'}
+            >
+              <span
+                className={`inline-block h-1.5 w-1.5 rounded-full ${wsOk ? 'bg-emerald-500' : 'bg-destructive'}`}
+              />
+              {wsOk ? '已连接' : '离线'}
+            </span>
+            <span className="text-border">|</span>
+            <span className="text-muted-foreground text-[11px]">
+              引擎 {metrics?.engine && metrics.engine !== '-' ? metrics.engine : '待初始化'}
+            </span>
+            <span className="text-border">|</span>
+            <span className="text-muted-foreground text-[11px]">
+              队列 <b className="num text-foreground">{running}</b>
+            </span>
+          </>
+        }
+        statusLeft={
+          <>
+            <span className="kv">
+              <span className="kv-k">吞吐</span>
+              <span className="kv-v">{metrics?.pages_per_sec ?? 0}</span>
+              <span className="kv-k">页/s</span>
+            </span>
+            <span className="kv">
+              <span className="kv-k">CPU</span>
+              <span className="kv-v">{metrics?.cpu_percent ?? 0}%</span>
+            </span>
+            <span className="kv">
+              <span className="kv-k">累计</span>
+              <span className="kv-v">{metrics?.total_pages ?? 0}</span>
+              <span className="kv-k">页</span>
+            </span>
+          </>
+        }
+        statusRight={
+          <>
+            <span className="max-w-[42vw] truncate" title={outDir}>
+              输出：{outDir || '读取中…'}
+            </span>
+            <Button size="xs" variant="ghost" className="h-5 px-1.5" onClick={openOutput}>
+              打开
+            </Button>
+          </>
+        }
+      >
+        {nav === 'split' && (
+          <SplitPage
+            tasks={tasks}
+            outputDir={outDir}
+            onOutputDirChange={setOutDir}
+            onSubmitted={() => go('tasks')}
+            onOpenResults={goResults}
+          />
+        )}
+        {nav === 'convert' && (
+          <ConvertPage
+            tasks={tasks}
+            outputDir={outDir}
+            onOutputDirChange={setOutDir}
+            onSubmitted={() => go('tasks')}
+            onOpenResults={goResults}
+          />
+        )}
+        {nav === 'tasks' && (
+          <TasksPage tasks={tasks} onPreview={goResults} onPurged={onPurged} onGoResults={goResults} />
+        )}
+        {nav === 'results' && <ResultsPage tasks={tasks} focusTaskId={focusTask} />}
+        {nav === 'settings' && <SettingsPage />}
+        {nav === 'help' && <HelpPage />}
+      </AppShell>
+      <Toaster richColors position="top-center" />
+    </>
+  )
+}
