@@ -1,6 +1,7 @@
 """端到端自测：样张 → 建任务 → 轮询 → 验证双层 PDF 文本层 → 打印指标。"""
 import io
 import json
+import os
 import re
 import sys
 import time
@@ -9,7 +10,7 @@ from pathlib import Path
 import pymupdf as fitz
 import requests
 
-BASE = "http://127.0.0.1:8000"
+BASE = (os.environ.get("OV_BASE") or "http://127.0.0.1:8000").rstrip("/")
 SAMPLES = Path(__file__).resolve().parent.parent / "data" / "samples"
 
 

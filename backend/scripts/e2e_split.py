@@ -1,6 +1,6 @@
 """分件合并端到端自测：40 页扫描流 + 客户分件表 → 12 件 / 3 卷 / 卷内目录。
 
-用法（服务需已在 8000 端口运行）：
+用法（服务需已在 8000 端口运行，可用 OV_BASE 覆盖）：
     cd backend
     .venv\\Scripts\\python.exe scripts\\e2e_split.py
 
@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import time
@@ -22,7 +23,7 @@ import pymupdf as fitz
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
-BASE = "http://127.0.0.1:8000"
+BASE = (os.environ.get("OV_BASE") or "http://127.0.0.1:8000").rstrip("/")
 ROOT = Path(__file__).resolve().parent.parent
 SAMPLES = ROOT / "data" / "samples" / "archive"
 TOTAL_PAGES = 40
