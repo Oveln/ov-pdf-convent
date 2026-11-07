@@ -218,7 +218,20 @@ export function PreviewPane({ taskId, file, page, onPageChange, pageCount: pageC
 
       <div ref={boxRef} className="flex min-h-0 flex-1 justify-center overflow-auto bg-muted/30 p-2">
         {failed ? (
-          <div className="text-muted-foreground flex items-center text-[12px]">该文件不支持预览</div>
+          <div className="text-muted-foreground flex flex-col items-center justify-center gap-2 text-[12px]">
+            <div>预览加载失败：文件可能已被清理</div>
+            <Button
+              size="xs"
+              variant="outline"
+              title="在资源管理器里打开本任务的输出文件夹"
+              onClick={() =>
+                api.openFolder(taskId).catch(() => toast.error('打开输出文件夹失败'))
+              }
+            >
+              <FolderOpen className="size-4" />
+              打开输出文件夹
+            </Button>
+          </div>
         ) : (
           <div className="relative self-start" style={{ width: displayW }}>
             <img

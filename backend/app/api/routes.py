@@ -155,24 +155,35 @@ def scan_export(payload: dict):
     files = body.get("files") or []
     if not files:
         raise HTTPException(400, "没有可导出的文件")
+    if not isinstance(files, list):
+        raise HTTPException(400, "files 必须是数组")
+
+    def _as_int(value) -> int:
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError) as e:
+            raise HTTPException(400, f"页数/大小必须是整数，收到：{value!r}") from e
+
     rows = []
     acc = 0
     for f in files:
-        pages = int(f.get("pages") or 0)
+        if not isinstance(f, dict):
+            raise HTTPException(400, "files 的每一项必须是对象")
+        pages = _as_int(f.get("pages"))
         start = f.get("start")
         end = f.get("end")
         if start is None:
             start = acc + 1
         if end is None:
             end = start + pages - 1 if pages > 0 else start
-        acc = max(acc, int(end))
+        acc = max(acc, _as_int(end))
         rows.append({
             "name": f.get("name") or "",
             "kind": f.get("kind") or "",
             "pages": pages,
             "start": start,
             "end": end,
-            "size": int(f.get("size") or 0),
+            "size": _as_int(f.get("size")),
             "status": f.get("status") or "",
         })
     filename = _safe_name(str(body.get("filename") or "页流清单.xlsx"))
@@ -184,10 +195,20 @@ def scan_export(payload: dict):
 
 
 def _scan_entries(folder: str, recursive: bool) -> tuple[list[tuple[str, Path]], str]:
-    """目录 → ``(任务内文件名, 绝对路径)`` 列表；同名文件自动加序号。"""
+    """目录 → ``(任务内文件名, 绝对路径)`` 列表；同名文件自动加序号。
+
+    目录不存在/不是目录/不可读一律转 400（历史缺陷 DEF-2：建任务与预览曾直接 500）。
+    """
     from ..core import fs as fsmod
 
-    scan = fsmod.scan_folder(folder, recursive)
+    try:
+        scan = fsmod.scan_folder(folder, recursive)
+    except FileNotFoundError as e:
+        raise HTTPException(400, str(e)) from e
+    except NotADirectoryError as e:
+        raise HTTPException(400, str(e)) from e
+    except OSError as e:
+        raise HTTPException(400, f"目录不可读: {e}") from e
     if not scan["files"]:
         raise HTTPException(400, "目录里没有可处理的图像/PDF")
     seen: dict[str, int] = {}
@@ -218,6 +239,17 @@ async def create_task(
         opts = json.loads(options or "{}")
     except json.JSONDecodeError:
         raise HTTPException(400, "options 不是合法 JSON")
+    if not isinstance(opts, dict):
+        # 历史缺陷：options="[]"/"null" 会在 _run_task 里 AttributeError → 僵尸任务
+        raise HTTPException(400, "options 必须是 JSON 对象")
+
+    # 分件表校验放在**落盘之前**：否则 400 时已上传的几百 MB 扫描件会残留在
+    # data/incoming 里（P3-2）。excel 路径不存在时**不**在这里拦：让任务跑起来失败
+    # 并把错误写进 Task.logs。
+    if target == "split_merge":
+        has_rows = bool(opts.get("rows")) or bool(str(opts.get("excel") or "").strip())
+        if not has_rows:
+            raise HTTPException(400, "分件表为空：请先导入或填写分件表")
 
     src_folder = str(source_folder or "").strip()
     if src_folder:
@@ -234,18 +266,18 @@ async def create_task(
             raise HTTPException(400, "没有文件")
         in_dir = settings.DATA_DIR / "incoming" / f"{int(time.time() * 1000)}"
         saved = []
-        for uf in files:
-            name = _safe_name(uf.filename or "file.bin")
-            dest = in_dir / name
-            await _save_upload(uf, dest)
-            saved.append((name, dest))
+        try:
+            for uf in files:
+                name = _safe_name(uf.filename or "file.bin")
+                dest = in_dir / name
+                await _save_upload(uf, dest)
+                saved.append((name, dest))
+        except Exception:
+            # 半途失败别留残目录
+            import shutil
 
-    if target == "split_merge":
-        # rows（浏览器/行内编辑）与 excel（桌面选路径）二选一；都缺 → 分件表为空。
-        # excel 路径不存在时**不**在这里拦：让任务跑起来失败并把错误写进 Task.logs。
-        has_rows = bool(opts.get("rows")) or bool(str(opts.get("excel") or "").strip())
-        if not has_rows:
-            raise HTTPException(400, "分件表为空：请先导入或填写分件表")
+            shutil.rmtree(in_dir, ignore_errors=True)
+            raise
 
     task = pipeline.create_task(target, opts, saved, source_folder=src_folder)
     return {"task_id": task.id}
@@ -446,6 +478,7 @@ _STATUS_CN = {
     "queued": "排队中",
     "cancelled": "已取消",
     "pending": "等待",
+    "skipped": "已跳过",
 }
 
 
@@ -598,7 +631,7 @@ def preview(tid: str, file: str | None = None, page: int = 0, dpi: int = 120):
                 return Response(pix.tobytes("png"), media_type="image/png")
             finally:
                 doc.close()
-        if o["kind"] in ("png", "jpg", "tiff"):
+        if o["kind"] in ("png", "jpg", "jpeg", "tif", "tiff", "bmp", "webp"):
             img = Image.open(p)
             img.thumbnail((1400, 1400))
             buf = io.BytesIO()

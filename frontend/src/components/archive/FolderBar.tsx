@@ -16,9 +16,9 @@ interface Props {
   onSourceCommit: () => void
   onPickSource: () => void
   scanning: boolean
-  /** 合并后存储文件夹 */
+  /** 输出根目录（产物落在 <该目录>/<时间戳>_<任务号>/ 子目录里） */
   output: string
-  /** 输出路径框标题（默认「合并后存储文件夹」） */
+  /** 输出路径框标题（默认「输出根目录」） */
   outputLabel?: string
   onOutputChange: (v: string) => void
   onOutputCommit: () => void
@@ -27,7 +27,11 @@ interface Props {
   desktop: boolean
 }
 
-/** 路径行：原图像存储文件夹 / 合并后存储文件夹（对齐参考软件） */
+/** 输出根目录的说明：实际落盘位置比路径行多一层 `<时间戳>_<任务号>` 子目录 */
+const OUTPUT_TITLE =
+  '输出根目录。每次运行会在该目录下新建 <时间戳>_<任务号> 子目录，产物落在 <该目录>/<时间戳>_<任务号>/ 里'
+
+/** 路径行：原图像存储文件夹 / 输出根目录 */
 export function FolderBar({
   source,
   sourceLabel = '原图像存储文件夹',
@@ -38,7 +42,7 @@ export function FolderBar({
   onPickSource,
   scanning,
   output,
-  outputLabel = '合并后存储文件夹',
+  outputLabel = '输出根目录',
   onOutputChange,
   onOutputCommit,
   onPickOutput,
@@ -93,8 +97,8 @@ export function FolderBar({
         className="cell-input w-80 shrink-0 font-mono text-[11px]"
         value={output}
         spellCheck={false}
-        placeholder="D:\\输出"
-        title={output || '输出文件的落盘根目录'}
+        placeholder="例：C:\Users\你\Documents\OV-PDF输出"
+        title={output ? `${output}\n${OUTPUT_TITLE}` : OUTPUT_TITLE}
         onChange={(e) => onOutputChange(e.target.value)}
         onBlur={onOutputCommit}
         onKeyDown={(e) => {
@@ -106,7 +110,7 @@ export function FolderBar({
         variant="outline"
         className="shrink-0"
         onClick={onPickOutput}
-        title={desktop ? '选择输出目录' : '浏览器模式：直接输入服务端可写路径'}
+        title={desktop ? `选择输出根目录（产物落在 <该目录>/<时间戳>_<任务号>/）` : '浏览器模式：直接输入服务端可写路径'}
       >
         <FolderOpen className="size-4" />
         选择

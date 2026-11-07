@@ -30,6 +30,26 @@ interface TaskNode {
   count: number
 }
 
+/** 平铺 / 无法从档号拆出案卷时的二级分组名 */
+const NO_VOLUME = '未分卷'
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0')
+}
+
+/**
+ * 批次名：`11-06 06:31 · 分件合并 · 2 件`。
+ * 12 位任务 id 不占显示位（只放 title），否则同一批任务在树里长得一模一样、也读不出时间。
+ */
+function batchLabel(task: TaskSummary, count: number): string {
+  const target = TARGET_LABELS[task.target] ?? task.target
+  const d = new Date((Number(task.created) || 0) * 1000)
+  const stamp = Number.isFinite(d.getTime()) && task.created
+    ? `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+    : '时间未知'
+  return `${stamp} · ${target} · ${count} 件`
+}
+
 /** 结果树：批次（任务）→ 案卷（档号前缀）→ 文件（件的输出），默认全展开 */
 export function FileTree({ tasks, selected, onSelect }: Props) {
   const nodes = useMemo<TaskNode[]>(() => {
@@ -39,7 +59,7 @@ export function FileTree({ tasks, selected, onSelect }: Props) {
       if (files.length === 0) continue
       const map = new Map<string, FileState[]>()
       for (const f of files) {
-        const vol = volumeOf(f.name)
+        const vol = volumeOf(f.name) || NO_VOLUME
         const list = map.get(vol)
         if (list) list.push(f)
         else map.set(vol, [f])
@@ -88,10 +108,7 @@ export function FileTree({ tasks, selected, onSelect }: Props) {
                 <ChevronsRight className="size-4 shrink-0" />
               )}
               <FileStack className={cn('size-4 shrink-0', statusTone(node.task.status))} />
-              <span className="truncate font-medium">{node.task.id}</span>
-              <span className="text-muted-foreground num ml-auto shrink-0 pr-1 text-[11px]">
-                {node.count} 件
-              </span>
+              <span className="truncate font-medium">{batchLabel(node.task, node.count)}</span>
             </div>
             {opened &&
               node.volumes.map((vol) => {

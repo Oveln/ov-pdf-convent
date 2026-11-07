@@ -39,6 +39,8 @@ MAX_LOGS = 2000
 _SKIP_OK = ("done", "skipped")
 # 本流水线自建的输出子目录名：<日期>_<时间>_<任务前缀>
 _TASK_OUT_RE = re.compile(r"^\d{8}_\d{6}_[0-9a-f]{6}$")
+#: 判向：两个候选的原始识别分差小于它就不转（关掉 cls 后正立≈0.99 / 颠倒≈0.63）
+ORIENT_MIN_SCORE_DIFF = 0.08
 
 
 def _log(t: Task, level: str, msg: str) -> None:
@@ -487,13 +489,32 @@ class Pipeline:
         _log(t, "info", f"任务创建 target={target}，输入 {len(saved)} 个文件"
                         + (f"，源目录 {source_folder}" if source_folder else ""))
         bus.publish("task_update", t.summary())
-        self.orch.submit(self._run_task, t)
+        fut = self.orch.submit(self._run_task, t)
+        # 兜底：线程池会吞掉未捕获异常，这里保证「任务一定会收尾」（状态/队列/事件）
+        fut.add_done_callback(lambda f, task=t: self._on_task_future_done(f, task))
         return t
+
+    def _on_task_future_done(self, fut, t: Task) -> None:
+        """``_run_task`` 自身万一抛异常时的最后一道保险（幂等，正常路径不会重复收尾）。"""
+        if t.finished:
+            return
+        exc: BaseException | None = None
+        try:
+            exc = fut.exception()
+        except BaseException as e:  # noqa: BLE001 - CancelledError 等
+            exc = e
+        t.error = f"{type(exc).__name__}: {exc}" if exc is not None else (t.error or "任务异常结束")
+        _log(t, "error", f"任务异常：{t.error}")
+        if t.status in _ACTIVE:
+            t.status = "cancelled" if t.cancelled else "error"
+        self._finish_task(t)
 
     def cancel(self, tid: str) -> bool:
         t = self.tasks.get(tid)
         if not t:
             return False
+        if t.finished:  # 已结束的任务没有可取消的东西
+            return True
         t.cancelled = True
         bus.publish("task_update", t.summary())
         return True
@@ -551,7 +572,39 @@ class Pipeline:
             shutil.rmtree(d, ignore_errors=True)
 
     def _run_task(self, t: Task) -> None:
+        """任务入口：**无论发生什么**都要收尾（状态 / finished / queue_depth / 事件）。
+
+        历史缺陷（U-01）：``out_dir.mkdir`` 等步骤原先在 ``try`` 之外，抛异常后
+        线程池静默吞掉，任务永远停在 ``running`` 且删不掉、队列深度泄漏。
+        """
         t.status = "running"
+        try:
+            self._run_body(t)
+            if t.cancelled:
+                t.status = "cancelled"
+            elif t.files and all(f.status in _SKIP_OK for f in t.files):
+                t.status = "done"
+            else:
+                t.status = "error"
+        except Exception as e:  # noqa: BLE001 - 任何异常都必须落到任务状态里
+            t.error = f"{type(e).__name__}: {e}"
+            _log(t, "error", f"任务异常：{t.error}")
+            t.status = "cancelled" if t.cancelled else "error"
+        finally:
+            self._finish_task(t)
+
+    def _finish_task(self, t: Task) -> None:
+        """收尾（幂等）：``_run_task`` 与 future 兜底回调都可能走到这里。"""
+        if t.finished:
+            return
+        t.finished = time.time()
+        metrics.queue_depth = max(0, metrics.queue_depth - 1)
+        done = sum(1 for f in t.files if f.status == "done")
+        skipped = sum(1 for f in t.files if f.status == "skipped")
+        _log(t, "info", f"任务结束：{t.status}（完成 {done} 跳过 {skipped} 共 {len(t.files)}）")
+        bus.publish("task_update", t.summary())
+
+    def _run_body(self, t: Task) -> None:
         # 路径式工作流可指定「合并后存储文件夹」；缺省仍用带时间戳的任务子目录，
         # 保证旧行为一字不变（也保证 skip_existing 在指定目录下可跨批次生效）。
         custom = str(t.options.get("output_dir") or "").strip()
@@ -580,32 +633,16 @@ class Pipeline:
                     t.stems[f.name] = s
         _log(t, "info", f"开始处理：{len(t.files)} 个输入文件，输出目录 {out_dir}")
         bus.publish("task_update", t.summary())
-        try:
-            if t.target == "split_merge":
-                self._run_split_merge(t, out_dir)
-            elif t.target == "direct_merge":
-                self._run_direct_merge(t, out_dir)
-            elif t.target == "image2pdf" and t.options.get("merge"):
-                self._run_merged(t)
-            else:
-                futs = [self.cpu.submit(self._safe_file, t, f) for f in t.files]
-                for fu in futs:
-                    fu.result()
-        except Exception as e:  # pragma: no cover
-            t.error = f"{type(e).__name__}: {e}"
-            _log(t, "error", f"任务异常：{t.error}")
-        if t.cancelled:
-            t.status = "cancelled"
-        elif t.files and all(f.status in _SKIP_OK for f in t.files):
-            t.status = "done"
+        if t.target == "split_merge":
+            self._run_split_merge(t, out_dir)
+        elif t.target == "direct_merge":
+            self._run_direct_merge(t, out_dir)
+        elif t.target == "image2pdf" and t.options.get("merge"):
+            self._run_merged(t)
         else:
-            t.status = "error"
-        t.finished = time.time()
-        metrics.queue_depth = max(0, metrics.queue_depth - 1)
-        done = sum(1 for f in t.files if f.status == "done")
-        skipped = sum(1 for f in t.files if f.status == "skipped")
-        _log(t, "info", f"任务结束：{t.status}（完成 {done} 跳过 {skipped} 共 {len(t.files)}）")
-        bus.publish("task_update", t.summary())
+            futs = [self.cpu.submit(self._safe_file, t, f) for f in t.files]
+            for fu in futs:
+                fu.result()
 
     # ---------- 预览（dry-run，不写盘、不做 OCR） ----------
     def preview(
@@ -1248,11 +1285,14 @@ class Pipeline:
             raise ValueError(f"未知转换方向: {t.target}")
 
         # ---------- 方向 ----------
-    def _ocr_quick(self, frame):
-        """判向用的轻量 OCR：走同一把锁，但**不计**指标（避免污染吞吐统计）。"""
+    def _ocr_quick(self, frame, use_cls: bool = True):
+        """判向用的轻量 OCR：走同一把锁，但**不计**指标（避免污染吞吐统计）。
+
+        ``use_cls=False`` 关掉 180° 分类器，用于「哪个候选是正立」的投票。
+        """
         eng = self.engine()
         with self._ocr_lock:
-            return eng.run(frame)
+            return eng.run(frame, use_cls=use_cls)
 
     def _orient_frame(self, frame, t: Task | None = None):
         """人工兜底旋转 + 判「文字方向」，返回 ``(frame_out, deg_text)``。
@@ -1288,20 +1328,18 @@ class Pipeline:
         if (len(base_lines) < orient.MIN_BOXES
                 or orient.vertical_ratio(base_lines) < orient.VERTICAL_BOX_RATIO):
             return frame, 0
-        cands: list[tuple[int, float, float, int]] = []
+        cands: list[tuple[int, float, float, int]] = []   # (deg, 识别质量, 左缘分, 行数)
+        # 关键：投票时必须关掉 180° 分类器。分类器会把「上下颠倒」的候选也逐行翻正，
+        # 两个候选的识别分就都一样了（实测 0.996 vs 0.987），判向失去判据。
+        # 关掉之后正立候选 ≈0.99、颠倒候选 ≈0.63，区分度足够。
         for deg in (90, 270):
-            lines = self._ocr_quick(orient.rotate_cw(small, deg))
-            cands.append((deg, orient.align_score(lines),
-                          orient.text_score(lines), len(lines)))
+            lines = self._ocr_quick(orient.rotate_cw(small, deg), use_cls=False)
+            cands.append((deg, orient.text_score(lines), orient.align_score(lines), len(lines)))
         usable = [c for c in cands if c[3] >= 2] or cands
-        # 正立判据：左缘更整齐（align_score 更小）；差得不够明显时退到识别分
-        if len(usable) == 2 and abs(usable[0][1] - usable[1][1]) >= orient.ALIGN_MIN_DIFF:
-            best_deg = min(usable, key=lambda c: c[1])[0]
-            best_score = max(c[2] for c in usable)
-        elif usable:
-            pick = max(usable, key=lambda c: c[2])
-            best_deg, best_score = pick[0], pick[2]
-        else:
+        pick = max(usable, key=lambda c: (round(c[1], 3), c[3]))
+        best_deg, best_score = pick[0], pick[1]
+        # 两个候选分不开时宁可不转（误转会把文字层整体转 180°）
+        if len(usable) == 2 and abs(usable[0][1] - usable[1][1]) < ORIENT_MIN_SCORE_DIFF:
             best_deg, best_score = 0, 0.0
         if not best_deg or best_score <= 0:
             return frame, 0
@@ -1309,7 +1347,7 @@ class Pipeline:
             _log(t, "info",
                  f"侧躺转正 {best_deg}°（竖排框 {orient.vertical_ratio(base_lines):.2f}，"
                  f"空白列比 {ev['col_blank']} / 行比 {ev['row_blank']}，"
-                 f"左缘差 {[round(c[1], 1) for c in cands]}，识别分 {best_score:.2f}）")
+                 f"识别分 {[round(c[1], 3) for c in cands]}，行数 {[c[3] for c in cands]}）")
         return frame, best_deg
 
     def _ocr_oriented(self, frame, deg: int):
@@ -1380,7 +1418,7 @@ class Pipeline:
                 for b in self._boxes_from_lines(lines, fr, degs[i]):
                     b["page"] = i
                     boxes.append(b)
-            t.boxes[f.name] = boxes
+            t.boxes[f"{stem}.pdf"] = boxes
             f.stage_ms["ocr"] = ocr_ms
             t.engine_name = metrics.engine
         else:
@@ -1418,7 +1456,8 @@ class Pipeline:
         if kind == "png":
             f.outputs.extend(self._save_pngs(frames, out_dir, stem, dpi))
         elif kind == "jpg":
-            f.outputs.extend(self._save_jpgs(frames, out_dir, stem, dpi))
+            quality = int(t.options.get("jpeg_quality", settings.JPEG_QUALITY))
+            f.outputs.extend(self._save_jpgs(frames, out_dir, stem, dpi, quality=quality))
         else:
             f.outputs.append(self._save_tiff(frames, out_dir, stem, dpi))
 
@@ -1456,8 +1495,9 @@ class Pipeline:
                 zf.writestr(f"{stem}_p{i:03d}.png", raster.png_bytes(fr, dpi))
         return [{"name": base.name, "path": str(base), "kind": "zip"}]
 
-    def _save_jpgs(self, frames, out_dir: Path, stem: str, dpi: int) -> list[dict]:
-        quality = int(settings.JPEG_QUALITY)
+    def _save_jpgs(self, frames, out_dir: Path, stem: str, dpi: int,
+                   quality: int | None = None) -> list[dict]:
+        quality = int(settings.JPEG_QUALITY if quality is None else quality)
         if len(frames) == 1:
             out = out_dir / f"{stem}.jpg"
             raster.save_jpg(frames[0], out, quality)

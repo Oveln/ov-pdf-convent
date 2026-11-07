@@ -11,9 +11,61 @@ import type {
   TaskSummary,
 } from './types'
 
+/**
+ * 统一错误文案：FastAPI 的失败响应体是 `{"detail":"目录不存在：D:\\x"}`，
+ * 直接拼 `${status} ${text}` 会让全站 toast 显示「500 Internal Server Error」这种看不懂的话。
+ * 这里优先取 `.detail`，取不到再退回原文 / 状态码。
+ */
+async function readError(r: Response): Promise<string> {
+  let raw = ''
+  try {
+    raw = await r.text()
+  } catch {
+    /* 响应体读不出来（连接中途断开）：只靠状态码 */
+  }
+  const detail = detailOf(raw)
+  return detail || raw.trim() || r.statusText || '请求失败'
+}
+
+/** 从响应原文里挑出可读消息（JSON 的 detail / message / error，否则原文） */
+function detailOf(raw: string): string {
+  const text = (raw ?? '').trim()
+  if (!text) return ''
+  if (text.startsWith('{') || text.startsWith('[')) {
+    try {
+      const body = JSON.parse(text) as unknown
+      if (body && typeof body === 'object') {
+        for (const key of ['detail', 'message', 'error'] as const) {
+          const v = (body as Record<string, unknown>)[key]
+          if (typeof v === 'string' && v.trim()) return v.trim()
+          if (Array.isArray(v) && v.length) {
+            // pydantic 校验错误是对象数组：尽量拼成人能读的样子
+            const parts = v
+              .map((it) =>
+                it && typeof it === 'object'
+                  ? String((it as Record<string, unknown>).msg ?? JSON.stringify(it))
+                  : String(it),
+              )
+              .filter(Boolean)
+            if (parts.length) return parts.join('；')
+          }
+        }
+      }
+    } catch {
+      /* 不是 JSON：退回原文 */
+    }
+  }
+  return text
+}
+
 const j = async (r: Response) => {
-  if (!r.ok) throw new Error(`${r.status} ${await r.text()}`)
+  if (!r.ok) throw new Error(await readError(r))
   return r.json()
+}
+
+/** 二进制响应（导出 xlsx / 日志文本）失败时同样给出可读中文 */
+async function failOf(r: Response): Promise<Error> {
+  return new Error(await readError(r))
 }
 
 export const api = {
@@ -63,7 +115,7 @@ export const api = {
             reject(err instanceof Error ? err : new Error('返回不是合法 JSON'))
           }
         } else {
-          reject(new Error(`${xhr.status} ${xhr.responseText}`))
+          reject(new Error(detailOf(xhr.responseText) || `上传失败（HTTP ${xhr.status}）`))
         }
       }
       xhr.onerror = () => reject(new Error('上传失败（网络错误）'))
@@ -106,7 +158,7 @@ export const api = {
         columns: opts.columns ?? 'sheet',
       }),
     })
-    if (!r.ok) throw new Error(`${r.status} ${await r.text()}`)
+    if (!r.ok) throw await failOf(r)
     const blob = await r.blob()
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -205,7 +257,7 @@ export const api = {
   /** 任务运行日志（纯文本，每行 `时间 级别 消息`） */
   taskLog: async (tid: string): Promise<string> => {
     const r = await fetch(`/api/tasks/${tid}/log`)
-    if (!r.ok) throw new Error(`${r.status} ${await r.text()}`)
+    if (!r.ok) throw await failOf(r)
     return r.text()
   },
 
@@ -285,7 +337,7 @@ async function downloadBlob(url: string, filename: string, body?: unknown): Prom
         body: JSON.stringify(body),
       }
   const r = await fetch(url, init)
-  if (!r.ok) throw new Error(`${r.status} ${await r.text()}`)
+  if (!r.ok) throw await failOf(r)
   const blob = await r.blob()
   const href = URL.createObjectURL(blob)
   const a = document.createElement('a')

@@ -33,6 +33,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { api } from '@/lib/api'
+import { loadTab, saveTab } from '@/lib/tabState'
 import type { OutputFormat, PreviewGroup, PreviewResult, ScanResult, TaskSummary } from '@/lib/types'
 import { OUTPUT_FORMAT_LABELS, STATUS_LABELS } from '@/lib/types'
 import { cn } from 'cn'
@@ -184,10 +185,41 @@ export interface ConvertPageProps {
   onOpenResults: (taskId?: string) => void
 }
 
+/** 「停止」的二次确认窗口：4 秒内再点一次才真的取消任务 */
+const STOP_CONFIRM_MS = 4000
+
+/** 选项行的一整份快照（切页签缓存 / 恢复都用它） */
+interface ConvertOpt {
+  dpi: string
+  quality: string
+  fmt: OutputFormat
+  merge: boolean
+  autoRotate: boolean
+  rotateDeg: string
+  keepStructure: boolean
+  skipExisting: boolean
+  overwrite: boolean
+}
+
+/** 默认选项：DPI / 质量取设置页保存的本机偏好 */
+function defaultOpt(): ConvertOpt {
+  return {
+    dpi: String(readNumPref(PREF.dpi, 300)),
+    quality: String(readNumPref(PREF.quality, 80)),
+    fmt: 'searchable',
+    merge: false,
+    autoRotate: true,
+    rotateDeg: '0',
+    keepStructure: true,
+    skipExisting: false,
+    overwrite: true,
+  }
+}
+
 /**
  * 通用转换：与批量合并页同一套操作流——
- * 路径行（原图像存储文件夹 / 转换后存储文件夹）→ 选项行（方向·格式·结构）→
- * 待转换清单（含预测输出路径）→ 预览 / 开始 / 暂停 / 结果 / 导出。
+ * 路径行（原图像存储文件夹 / 输出根目录）→ 选项行（方向·格式·结构）→
+ * 待转换清单（含预测输出路径）→ 预览 / 开始 / 停止 / 结果 / 导出。
  * 输出按原目录结构与原文件名落盘，只换扩展名（§6.1）。
  */
 export function ConvertPage({
@@ -197,35 +229,73 @@ export function ConvertPage({
   onSubmitted,
   onOpenResults,
 }: ConvertPageProps) {
-  const [files, setFiles] = useState<File[]>([])
-  const [folder, setFolder] = useState('')
+  // 只读一次：loadTab 会摸 localStorage，别在每次渲染里都读
+  const initRef = useRef<Record<string, unknown> | null | undefined>(undefined)
+  if (initRef.current === undefined) initRef.current = loadTab('convert')
+  const cached = initRef.current
+  const [files, setFiles] = useState<File[]>(() =>
+    Array.isArray(cached?.pickedFiles) ? (cached.pickedFiles as File[]) : [],
+  )
+  const [folder, setFolder] = useState(() =>
+    typeof cached?.folder === 'string' ? cached.folder : '',
+  )
   const [outFolder, setOutFolder] = useState(outputDir)
-  const [scan, setScan] = useState<ScanResult | null>(null)
+  const [scan, setScan] = useState<ScanResult | null>(() => (cached?.scan as ScanResult) ?? null)
   const [scanning, setScanning] = useState(false)
   const [desktop, setDesktop] = useState(() => api.isDesktop())
-  const [target, setTarget] = useState<TargetKey>('image2pdf')
-  const [manualPick, setManualPick] = useState(false)
-  const [dpi, setDpi] = useState(() => String(readNumPref(PREF.dpi, 300)))
-  const [quality, setQuality] = useState(() => String(readNumPref(PREF.quality, 80)))
-  const [fmt, setFmt] = useState<OutputFormat>('searchable')
-  const [merge, setMerge] = useState(false)
-  const [autoRotate, setAutoRotate] = useState(true)
-  const [rotateDeg, setRotateDeg] = useState('0')
-  const [keepStructure, setKeepStructure] = useState(true)
-  const [skipExisting, setSkipExisting] = useState(false)
-  const [overwrite, setOverwrite] = useState(true)
+  const [target, setTarget] = useState<TargetKey>(() => {
+    const t = cached?.target
+    return typeof t === 'string' && isTargetKey(t) ? t : 'image2pdf'
+  })
+  const [manualPick, setManualPick] = useState(() => cached?.manualPick === true)
+  const firstOpt = { ...defaultOpt(), ...((cached?.opt as Partial<ConvertOpt> | undefined) ?? {}) }
+  const [dpi, setDpi] = useState(() => firstOpt.dpi)
+  const [quality, setQuality] = useState(() => firstOpt.quality)
+  const [fmt, setFmt] = useState<OutputFormat>(() => firstOpt.fmt)
+  const [merge, setMerge] = useState(() => firstOpt.merge)
+  const [autoRotate, setAutoRotate] = useState(() => firstOpt.autoRotate)
+  const [rotateDeg, setRotateDeg] = useState(() => firstOpt.rotateDeg)
+  const [keepStructure, setKeepStructure] = useState(() => firstOpt.keepStructure)
+  const [skipExisting, setSkipExisting] = useState(() => firstOpt.skipExisting)
+  const [overwrite, setOverwrite] = useState(() => firstOpt.overwrite)
   const [busy, setBusy] = useState(false)
   const [dragging, setDragging] = useState(false)
-  const [taskId, setTaskId] = useState('')
+  const [taskId, setTaskId] = useState(() =>
+    typeof cached?.taskId === 'string' ? cached.taskId : '',
+  )
   const [preview, setPreview] = useState<PreviewResult | null>(null)
   const [previewing, setPreviewing] = useState(false)
   const [showResults, setShowResults] = useState(false)
+  const [confirmStop, setConfirmStop] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
   const dirRef = useRef<HTMLInputElement>(null)
+  // in-flight 锁：setBusy 之后按钮才禁用，同一帧双击会建两个任务
+  const submitLock = useRef(false)
+  const stopTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  // 选项快照：写回切页签缓存用（拆成依赖，避免每帧重存）
+  const optSnap = useMemo<ConvertOpt>(
+    () => ({ dpi, quality, fmt, merge, autoRotate, rotateDeg, keepStructure, skipExisting, overwrite }),
+    [dpi, quality, fmt, merge, autoRotate, rotateDeg, keepStructure, skipExisting, overwrite],
+  )
+
+  // 切页签会把本页卸载（App.tsx 条件渲染）：状态写回 lib/tabState，回来时清单还在
+  useEffect(() => {
+    saveTab(
+      'convert',
+      { target, manualPick, pickedFiles: files, folder, scan, opt: optSnap, taskId },
+      ['target', 'folder', 'opt'],
+    )
+  }, [target, manualPick, files, folder, scan, optSnap, taskId])
 
   useEffect(() => setOutFolder(outputDir), [outputDir])
   // 桌面桥是页面加载后才注入的：就绪后切到桌面模式（原生对话框 + 路径源）
   useEffect(() => api.onDesktopReady(() => setDesktop(true)), [])
+  useEffect(() => {
+    return () => {
+      if (stopTimer.current) clearTimeout(stopTimer.current)
+    }
+  }, [])
 
   const sourceKind: 'none' | 'folder' | 'upload' = scan
     ? 'folder'
@@ -473,12 +543,19 @@ export function ConvertPage({
 
   const saveOutput = async (next: string) => {
     const p = (next || '').trim()
-    if (!p || p === outputDir) return
+    // 空串：提示并回填当前已保存的输出根（否则点开始又会静默写回旧目录）
+    if (!p) {
+      toast.error('输出目录不能为空')
+      setOutFolder(outputDir)
+      return
+    }
+    if (p === outputDir) return
     try {
       const r = await api.saveConfig(p)
       onOutputDirChange(r.output_dir)
       toast.success('输出目录已保存')
     } catch (e) {
+      // 非法路径留在框里，让用户就地改
       toast.error(`保存输出目录失败：${errText(e)}`)
     }
   }
@@ -543,10 +620,12 @@ export function ConvertPage({
 
   /* ---------------- 提交 ---------------- */
   const submit = async () => {
+    if (submitLock.current) return
     if (!hasSource) {
       toast.error('请先选择文件夹或添加文件')
       return
     }
+    submitLock.current = true
     setBusy(true)
     try {
       const options = buildOptions()
@@ -563,18 +642,39 @@ export function ConvertPage({
     } catch (e) {
       toast.error(`提交失败：${errText(e)}`)
     } finally {
+      submitLock.current = false
       setBusy(false)
     }
   }
 
-  const pauseTask = async () => {
+  /** 真正取消任务（停止 = 当前批次结束，已产出文件保留，不可续跑） */
+  const stopTask = async () => {
     if (!taskId) return
     try {
       await api.cancel(taskId)
-      toast.success('已暂停：当前文件结束，已产出的文件保留')
+      toast.success('已停止：当前批次结束，已产出文件保留，不可续跑')
     } catch (e) {
-      toast.error(`暂停失败：${errText(e)}`)
+      toast.error(`停止失败：${errText(e)}`)
     }
+  }
+
+  /** 「停止」按钮：4 秒内再点一次才真的取消，避免误点把整批作废 */
+  const onStopClick = () => {
+    if (!taskId) return
+    if (stopTimer.current) {
+      clearTimeout(stopTimer.current)
+      stopTimer.current = null
+    }
+    if (!confirmStop) {
+      setConfirmStop(true)
+      stopTimer.current = setTimeout(() => {
+        setConfirmStop(false)
+        stopTimer.current = null
+      }, STOP_CONFIRM_MS)
+      return
+    }
+    setConfirmStop(false)
+    void stopTask()
   }
 
   const endTask = () => {
@@ -670,9 +770,19 @@ export function ConvertPage({
               {busy ? <LoaderCircle className="size-4 animate-spin" /> : <Play className="size-4" />}
               开始转换
             </Button>
-            <Button size="xs" variant="ghost" disabled={!running} onClick={() => void pauseTask()}>
+            <Button
+              size="xs"
+              variant={confirmStop ? 'destructive' : 'ghost'}
+              disabled={!running && !confirmStop}
+              title={
+                confirmStop
+                  ? '再点一次确认停止：当前批次结束，已产出文件保留，不可续跑'
+                  : '停止：当前批次结束，已产出文件保留（不可续跑），需二次确认'
+              }
+              onClick={onStopClick}
+            >
               <Ban className="size-4" />
-              暂停
+              {confirmStop ? '确认停止' : '停止'}
             </Button>
             <Button size="xs" variant="ghost" disabled={!taskId} onClick={endTask}>
               <X className="size-4" />
@@ -741,7 +851,7 @@ export function ConvertPage({
         onPickSource={() => void pickFolder()}
         scanning={scanning}
         output={outFolder}
-        outputLabel="转换后存储文件夹"
+        outputLabel="输出根目录"
         onOutputChange={setOutFolder}
         onOutputCommit={() => void saveOutput(outFolder)}
         onPickOutput={() => void pickOutput()}

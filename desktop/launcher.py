@@ -71,6 +71,7 @@ def setup_env() -> None:
         fh = open(log_dir / "app.log", "a", buffering=1, encoding="utf-8")
         sys.stdout = fh
         sys.stderr = fh
+        log(f"启动（打包版）：exe={sys.executable} _MEIPASS={meipass}")
     else:
         backend = Path(__file__).resolve().parent.parent / "backend"
         os.environ.setdefault("OV_FRONTEND_DIST", str(backend.parent / "frontend" / "dist"))
@@ -79,8 +80,48 @@ def setup_env() -> None:
 
 
 def log(msg: str) -> None:
+    """带时间戳的阶段日志：窗口模式下这是唯一能看到启动过程的通道。"""
     try:
-        print(f"[launcher] {msg}", flush=True)
+        import time as _t
+
+        print(f"{_t.strftime('%Y-%m-%d %H:%M:%S')} [launcher] {msg}", flush=True)
+    except Exception:
+        pass
+
+
+def _log_path(name: str = "app.log") -> Path:
+    try:
+        d = base_dir() / "logs"
+        d.mkdir(parents=True, exist_ok=True)
+        return d / name
+    except Exception:
+        return Path(os.environ.get("TEMP", ".")) / name
+
+
+def fatal(title: str, detail: str) -> None:
+    """启动失败：写 crash.log 并弹窗说明（窗口模式没有控制台，否则用户只会看到"打不开"）。"""
+    import traceback
+
+    stamp = __import__("time").strftime("%Y-%m-%d %H:%M:%S")
+    body = f"{stamp} {title}\n{detail}\n"
+    try:
+        with open(_log_path("crash.log"), "a", encoding="utf-8") as fh:
+            fh.write(body + "\n")
+            traceback.print_exc(file=fh)
+    except Exception:
+        pass
+    log(f"[FATAL] {title}: {detail.splitlines()[0] if detail else ''}")
+    if os.environ.get("OV_NO_DIALOG") == "1":
+        return
+    try:
+        import ctypes
+
+        text = (
+            f"{title}\n\n{detail[:1200]}\n\n"
+            f"日志：{_log_path('crash.log')}\n"
+            f"也可以运行「诊断.bat」把结果发给我们。"
+        )
+        ctypes.windll.user32.MessageBoxW(None, text, "OV 双层 PDF 转换器", 0x10)
     except Exception:
         pass
 
@@ -214,6 +255,18 @@ class Bridge:
         return {"mode": "webview2", "title": APP_TITLE, "frozen": bool(getattr(sys, "frozen", False))}
 
 
+def screen_size() -> tuple[int, int]:
+    """主显示器逻辑分辨率（多屏时别把窗口丢到别的屏上）。"""
+    try:
+        import ctypes
+
+        u = ctypes.windll.user32
+        w, h = int(u.GetSystemMetrics(0)), int(u.GetSystemMetrics(1))
+        return (w, h) if w > 0 and h > 0 else (1920, 1080)
+    except Exception:
+        return (1920, 1080)
+
+
 def run_webview_window(url: str) -> bool:
     """pywebview + WebView2 原生窗口。阻塞到窗口关闭，返回是否成功用上。"""
     if not has_webview2_runtime():
@@ -239,11 +292,19 @@ def run_webview_window(url: str) -> bool:
             log(f"下载通道已开：ALLOW_DOWNLOADS={webview.settings.get('ALLOW_DOWNLOADS')}")
         except Exception:
             pass
+        # 窗口居中到**主显示器**：多屏时窗口可能被放到另一块屏（甚至关掉的屏）上，
+        # 用户体感就是"双击了没反应"。
+        sw, sh = screen_size()
+        wx = max(0, (sw - 1440) // 2)
+        wy = max(0, (sh - 900) // 2 - 40)
+        log(f"主屏 {sw}×{sh} → 窗口位置 ({wx},{wy})")
         webview.create_window(
             APP_TITLE,
             url,
             width=1440,
             height=900,
+            x=wx,
+            y=wy,
             min_size=(1100, 700),
             text_select=True,
             confirm_close=False,
@@ -325,14 +386,18 @@ def start_url() -> str:
 
 
 def open_window(url: str) -> str:
-    """按优先级打开窗口，返回实际模式。"""
+    """按优先级打开窗口，返回实际模式（``failed`` = 三种方式都失败）。"""
     mode = (os.environ.get("OV_WINDOW_MODE") or "auto").strip().lower()
-    if mode in ("webview", "auto") and run_webview_window(url):
-        return "webview2"
-    if mode in ("app", "auto") and run_app_mode_window(url):
-        return "edge-app"
-    log("降级到默认浏览器")
-    webbrowser.open(url)
+    try:
+        if mode in ("webview", "auto") and run_webview_window(url):
+            return "webview2"
+        if mode in ("app", "auto") and run_app_mode_window(url):
+            return "edge-app"
+        log("降级到默认浏览器")
+        return "browser" if webbrowser.open(url) else "failed"
+    except Exception as e:  # noqa: BLE001
+        log(f"打开窗口异常：{type(e).__name__}: {e}")
+        return "failed"
     return "browser"
 
 
@@ -406,14 +471,131 @@ def start_tray(server=None, on_quit=None):
         return None
 
 
-# ---------------------------------------------------------------- 主流程
-def main() -> int:
+# ---------------------------------------------------------------- 诊断
+def diagnose() -> int:
+    """``--diagnose``：把启动环境、端口、WebView2、依赖导入情况写进 logs/diagnose.txt 并弹窗。"""
     setup_env()
+    lines: list[str] = []
+
+    def add(k: str, v: object) -> None:
+        lines.append(f"{k}: {v}")
+
+    add("时间", __import__("time").strftime("%Y-%m-%d %H:%M:%S"))
+    add("打包态", bool(getattr(sys, "frozen", False)))
+    add("exe", sys.executable)
+    add("base_dir", base_dir())
+    add("Python", sys.version.replace("\n", " "))
+    add("工作目录", os.getcwd())
+    add("OV_DATA_DIR", os.environ.get("OV_DATA_DIR", ""))
+    add("OV_FRONTEND_DIST", os.environ.get("OV_FRONTEND_DIST", ""))
+    add("前端 dist 存在", Path(os.environ.get("OV_FRONTEND_DIST", "")).exists())
+    add("index.html 存在", (Path(os.environ.get("OV_FRONTEND_DIST", "")) / "index.html").exists())
+    add("数据目录可写", os.access(str(base_dir() / "data"), os.W_OK) if (base_dir() / "data").exists() else "目录不存在（首次启动会自动建）")
+    add("端口", f"{HOST}:{PORT}")
+    add("端口已被占用", port_open(HOST, PORT))
+    add("窗口模式(env)", os.environ.get("OV_WINDOW_MODE", "auto"))
+    try:
+        add("WebView2 Runtime", has_webview2_runtime())
+    except Exception as e:  # noqa: BLE001
+        add("WebView2 Runtime", f"检测失败: {e}")
+    try:
+        import webview  # noqa: F401
+
+        add("pywebview 导入", "OK")
+    except Exception as e:  # noqa: BLE001
+        add("pywebview 导入", f"失败: {e}")
+    try:
+        import uvicorn  # noqa: F401
+
+        add("uvicorn 导入", "OK")
+    except Exception as e:  # noqa: BLE001
+        add("uvicorn 导入", f"失败: {e}")
+    try:
+        from app.main import app as _app  # noqa: F401
+
+        add("app.main 导入", "OK")
+    except Exception as e:  # noqa: BLE001
+        import traceback
+
+        add("app.main 导入", f"失败: {e}")
+        lines.append(traceback.format_exc())
+    try:
+        from app.core.ocr.factory import create_engine  # noqa: F401
+
+        add("OCR 引擎模块", "OK")
+    except Exception as e:  # noqa: BLE001
+        add("OCR 引擎模块", f"失败: {e}")
+    try:
+        import onnxruntime as ort
+
+        add("onnxruntime providers", ort.get_available_providers())
+    except Exception as e:  # noqa: BLE001
+        add("onnxruntime", f"失败: {e}")
+
+    text = "\n".join(lines)
+    path = _log_path("diagnose.txt")
+    try:
+        path.write_text(text, encoding="utf-8")
+    except Exception:
+        pass
+    log("诊断完成：\n" + text)
+    if os.environ.get("OV_NO_DIALOG") != "1":
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                (text[:1500] + f"\n\n已保存：{path}") if len(text) > 1500 else text + f"\n\n已保存：{path}",
+                "OV 双层 PDF 转换器 · 诊断",
+                0x40,
+            )
+        except Exception:
+            pass
+    return 0
+
+
+# ---------------------------------------------------------------- 主流程
+def preflight() -> str:
+    """启动前的硬检查：返回空串表示通过，否则返回给用户看的原因。
+
+    最常见的一种"打不开"就是把 exe 单独拷到桌面双击 —— onedir 包必须和
+    ``_internal`` 一起走，否则会缺 DLL / 缺模块，窗口模式下看起来就是毫无反应。
+    """
+    if not getattr(sys, "frozen", False):
+        return ""
+    base = base_dir()
+    internal = base / "_internal"
+    if not internal.is_dir():
+        return (
+            "缺少 _internal 目录：exe 必须和整个文件夹一起复制/移动。\n"
+            f"当前 exe 位置：{sys.executable}\n"
+            f"期望旁边有：{internal}\n"
+            "请把安装目录整体拷过去，或重新运行安装包。"
+        )
+    web = internal / "web" / "index.html"
+    if not web.is_file():
+        return (
+            "前端资源缺失：_internal\\web\\index.html 不存在。\n"
+            "安装包可能没解压完整，请重新安装。"
+        )
+    return ""
+
+
+def main() -> int:
+    problem = preflight()
+    if problem:
+        fatal("无法启动", problem)
+        return 2
+    setup_env()
+    if "--diagnose" in sys.argv:
+        return diagnose()
     if "--browser" in sys.argv:
         os.environ["OV_WINDOW_MODE"] = "browser"
 
+    log("阶段 1/4：环境就绪")
     first = acquire_single_instance()
     url = start_url()
+    log(f"阶段 2/4：单实例={first} 端口 {HOST}:{PORT} 已占用={port_open(HOST, PORT)} url={url}")
 
     # 已有实例在跑：只开窗口连过去，不重复起服务
     if port_open(HOST, PORT):
@@ -432,13 +614,26 @@ def main() -> int:
     # 首次启动可能被杀毒软件实时扫描拖慢，等待放宽到 120s
     if not wait_port(HOST, PORT, timeout=120):
         log("服务启动失败")
+        fatal(
+            "本地服务没能启动",
+            f"等待 {HOST}:{PORT} 超时 120 秒。\n"
+            f"可能原因：端口被占用、安全软件拦截、或安装目录只读。\n"
+            f"请先运行「诊断.bat」并把 logs\\diagnose.txt 发回。",
+        )
         return 1
 
     owns_server = first
+    log(f"阶段 3/4：服务就绪（服务归本进程：{owns_server}）")
     tray = start_tray(server=server, on_quit=None) if owns_server else None
 
     mode = open_window(url)
-    log(f"窗口模式：{mode}（服务归本进程：{owns_server}）")
+    log(f"阶段 4/4：窗口模式 {mode}（服务归本进程：{owns_server}）")
+    if mode == "failed":
+        fatal(
+            "窗口没能打开",
+            "WebView2 原生窗口、Edge 应用窗口、默认浏览器三种方式都失败了。\n"
+            "请运行「诊断.bat」检查 WebView2 Runtime 与浏览器是否可用。",
+        )
 
     # 窗口关闭 → 停服务
     if owns_server:
@@ -458,4 +653,17 @@ if __name__ == "__main__":
     import multiprocessing
 
     multiprocessing.freeze_support()  # 冻结环境多进程子进程保护
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - 窗口模式下没有控制台，必须留痕+弹窗
+        import traceback
+
+        tb = traceback.format_exc()
+        try:
+            sys.stderr.write(tb)
+        except Exception:
+            pass
+        fatal("程序启动失败（未捕获异常）", f"{type(exc).__name__}: {exc}\n\n{tb[-1500:]}")
+        sys.exit(3)

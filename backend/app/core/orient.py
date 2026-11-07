@@ -59,11 +59,13 @@ def exif_transposed(img: Image.Image) -> tuple[Image.Image, int]:
     没有标签或标签为 1（正常）时原样返回（仍是副本，不持有文件句柄）。
     角度只用于日志/统计，调用方不需要自己再做一次旋转。
     """
-    img.load()
+    # 标签必须在 load() 之前读：Pillow 13 的 TIFF 在 load() 之后 getexif() 里
+    # 已经取不到 274（Orientation），角度会被误报成 0（像素仍正确转正）。
     try:
         tag = int(img.getexif().get(ORIENTATION_TAG) or 0)
     except Exception:
         tag = 0
+    img.load()
     out = ImageOps.exif_transpose(img)
     if out is None:  # 老版本 Pillow 在无需转正时返回 None
         out = img.copy()
@@ -148,13 +150,14 @@ def text_score(lines: Iterable[Any]) -> float:
 
 
 def align_score(lines: Iterable[Any]) -> float:
-    """左缘一致性：``sd(右缘) - sd(左缘)``，**越小越像正立**。
+    """左缘一致性：``sd(右缘) - sd(左缘)``，**越大越像正立**。
 
     为什么不用识别分数：rapidocr 的 cls 会把每条文本线单独转正，正立与
     上下颠倒的候选识别分几乎一样（实测 0.971 vs 0.984），分不出来。
-    而正文左对齐：正立时**左缘整齐、右缘参差** → 该值为负；颠倒后正好相反。
+    而正文左对齐：正立时**左缘整齐、右缘参差** → sd(左) 小、sd(右) 大，该值为**正**；
+    上下颠倒后左右互换，值为**负**。实测正立页 sample1.png 为 +85.2。
     右对齐的页面对这个判据不敏感（两种候选符号都翻），因此只做**相对比较**：
-    两个候选里取更小的那个。
+    两个候选里取**更大**的那个（调用方 ``pipeline._orient_frame``）。
     """
     xs0: list[float] = []
     xs1: list[float] = []

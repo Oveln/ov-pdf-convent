@@ -13,7 +13,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.core import searchable  # noqa: E402
-from app.core.ocr.onnx_engine import OnnxRapidEngine  # noqa: E402
+from app.core.ocr.factory import create_engine  # noqa: E402
 
 SAMPLES = Path(__file__).resolve().parent.parent / "data" / "samples"
 DPI = 200
@@ -22,7 +22,8 @@ OUT = Path(__file__).resolve().parent.parent / "data" / "alignment_test.pdf"
 
 def main() -> int:
     img = Image.open(SAMPLES / "sample1.png")
-    eng = OnnxRapidEngine(use_dml=False)
+    # 统一走工厂：GPU/DML 档已移除，直接 new OnnxRapidEngine(use_dml=...) 是历史写法
+    eng = create_engine("cpu")
     lines = eng.run(img)
     searchable.build_searchable_pdf(
         [img], [lines], DPI, 80, OUT, meta={"title": "alignment-test"}

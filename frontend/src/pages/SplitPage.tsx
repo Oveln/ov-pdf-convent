@@ -38,10 +38,12 @@ import {
 import type { PanelRow, RowOpts } from '@/components/archive/panel'
 import { directRows, lastSeg, overlayPreview, segments, sheetRows } from '@/components/archive/panel'
 import { errText, isScanFile, toRanges } from '@/components/archive/format'
+import { PREF, readBoolPref, readNumPref, readPref } from '@/components/dense/prefs'
 import { PageToolbar } from '@/components/shell/PageToolbar'
 import { Section } from '@/components/shell/Section'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { api } from '@/lib/api'
+import { loadTab, saveTab } from '@/lib/tabState'
 import type {
   MergeOptions,
   PreviewResult,
@@ -67,7 +69,8 @@ export interface SplitPageProps {
 type Mode = 'direct' | 'split'
 type SourceKind = 'none' | 'folder' | 'intake'
 
-const DEFAULT_OPT: MergeOptions = {
+/** 与设置页无关的固定默认值 */
+const BASE_OPT: MergeOptions = {
   auto_rotate: true,
   rotate_deg: 0,
   keep_structure: true,
@@ -81,43 +84,29 @@ const DEFAULT_OPT: MergeOptions = {
   jpeg_quality: 80,
 }
 
-const DEFAULT_EXTRA: SplitExtra = {
-  excelPath: '',
-  columns: { volume_no: 0, file_no: 0, page_spec: 0, title: 0, extra: 0 },
-  pageSep: '-',
-  layout: 'by_volume',
-  namePattern: '{file_no}_{title}',
-  mergeVolume: false,
-  exportCatalog: true,
+/** 设置页的默认参数真的会作用到本页：DPI / 质量 / 命名模板 / 布局 / 每卷合并 */
+function defaultOpt(): MergeOptions {
+  return {
+    ...BASE_OPT,
+    dpi: readNumPref(PREF.dpi, 300),
+    jpeg_quality: readNumPref(PREF.quality, 80),
+  }
 }
 
-/** 扫描接口未就绪时的演示数据（3 个案卷目录 / 12 个文件 / 36 页） */
-function mockScan(folder: string): ScanResult {
-  const files: ScanFile[] = []
-  const folders: ScanFolder[] = []
-  let total = 0
-  for (const vol of ['001-002-0001', '001-002-0002', '001-002-0003']) {
-    let volPages = 0
-    let volFiles = 0
-    for (let i = 1; i <= 4; i += 1) {
-      const pages = 2 + (i % 3)
-      const name = `scan_${String(i).padStart(3, '0')}.tif`
-      files.push({
-        path: `${folder}\\${vol}\\${name}`,
-        name,
-        rel: `${vol}\\${name}`,
-        pages,
-        size: 1_200_000 + i * 12_000,
-        kind: 'tif',
-      })
-      volPages += pages
-      volFiles += 1
-    }
-    total += volPages
-    folders.push({ path: `${folder}\\${vol}`, name: vol, files: volFiles, pages: volPages, rel: vol })
+function defaultExtra(): SplitExtra {
+  return {
+    excelPath: '',
+    columns: { volume_no: 0, file_no: 0, page_spec: 0, title: 0, extra: 0 },
+    pageSep: '-',
+    layout: readPref(PREF.layout, 'by_volume') === 'flat' ? 'flat' : 'by_volume',
+    namePattern: readPref(PREF.namePattern, '{file_no}_{title}'),
+    mergeVolume: readBoolPref(PREF.mergeVolume, false),
+    exportCatalog: true,
   }
-  return { folder, files, total_pages: total, folders }
 }
+
+/** 「停止」的二次确认窗口：4 秒内再点一次才真的取消任务 */
+const STOP_CONFIRM_MS = 4000
 
 export function SplitPage({
   tasks,
@@ -126,34 +115,56 @@ export function SplitPage({
   onSubmitted,
   onOpenResults,
 }: SplitPageProps) {
-  /* ---------------- 面板 ---------------- */
-  const [mode, setMode] = useState<Mode>('direct')
-  const [sourceKind, setSourceKind] = useState<SourceKind>('none')
-  const [srcFolder, setSrcFolder] = useState('')
+  /* ---------------- 面板（切页签后从 lib/tabState 复原） ---------------- */
+  // 只读一次：loadTab 会摸 localStorage，别在每次渲染里都读
+  const initRef = useRef<Record<string, unknown> | null | undefined>(undefined)
+  if (initRef.current === undefined) initRef.current = loadTab('split')
+  const cached = initRef.current
+  const [mode, setMode] = useState<Mode>(() => (cached?.mode === 'split' ? 'split' : 'direct'))
+  const [sourceKind, setSourceKind] = useState<SourceKind>(() => {
+    const k = cached?.sourceKind
+    if (k === 'folder' || k === 'intake') return k
+    return 'none'
+  })
+  const [srcFolder, setSrcFolder] = useState(() =>
+    typeof cached?.srcFolder === 'string' ? cached.srcFolder : '',
+  )
   const [outFolder, setOutFolder] = useState(outputDir)
   const [desktop, setDesktop] = useState(() => api.isDesktop())
-  const [scan, setScan] = useState<ScanResult | null>(null)
-  const [mock, setMock] = useState(false)
+  const [scan, setScan] = useState<ScanResult | null>(() => (cached?.scan as ScanResult) ?? null)
   const [scanning, setScanning] = useState(false)
   const [progress, setProgress] = useState<number | null>(null)
-  const [intakeId, setIntakeId] = useState('')
-  const [opt, setOpt] = useState<MergeOptions>(DEFAULT_OPT)
-  const [extra, setExtra] = useState<SplitExtra>(DEFAULT_EXTRA)
+  const [intakeId, setIntakeId] = useState(() =>
+    typeof cached?.intakeId === 'string' ? cached.intakeId : '',
+  )
+  const [opt, setOpt] = useState<MergeOptions>(() => ({
+    ...defaultOpt(),
+    ...((cached?.opt as Partial<MergeOptions> | undefined) ?? {}),
+  }))
+  const [extra, setExtra] = useState<SplitExtra>(() => ({
+    ...defaultExtra(),
+    ...((cached?.extra as Partial<SplitExtra> | undefined) ?? {}),
+  }))
 
   /* ---------------- 分件表 ---------------- */
-  const [rows, setRows] = useState<EditableRow[]>([])
+  const [rows, setRows] = useState<EditableRow[]>(() =>
+    Array.isArray(cached?.rows) ? (cached.rows as EditableRow[]) : [],
+  )
   const [selected, setSelected] = useState<Set<number>>(new Set())
   const [focus, setFocus] = useState<FocusCell | null>(null)
   const [validation, setValidation] = useState<SheetValidation | null>(null)
   const [validating, setValidating] = useState(false)
 
   /* ---------------- 任务 ---------------- */
-  const [taskId, setTaskId] = useState('')
+  const [taskId, setTaskId] = useState(() =>
+    typeof cached?.taskId === 'string' ? cached.taskId : '',
+  )
   const [submitting, setSubmitting] = useState(false)
   const [preview, setPreview] = useState<PreviewResult | null>(null)
   const [previewing, setPreviewing] = useState(false)
   const [showResults, setShowResults] = useState(false)
   const [dragOver, setDragOver] = useState(false)
+  const [confirmStop, setConfirmStop] = useState(false)
 
   /* ---------------- refs ---------------- */
   const dirInputRef = useRef<HTMLInputElement>(null)
@@ -165,6 +176,9 @@ export function SplitPage({
   const validateSeq = useRef(0)
   const addFilesRef = useRef<(files: File[]) => void>(() => {})
   const deleteRef = useRef<() => void>(() => {})
+  // in-flight 锁：setSubmitting 之后按钮才禁用，同一帧双击会建两个任务
+  const submitLock = useRef(false)
+  const stopTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
     setOutFolder(outputDir)
@@ -174,6 +188,15 @@ export function SplitPage({
     rowsRef.current = rows
     selectedRef.current = selected
   }, [rows, selected])
+
+  // 切页签会把本页卸载：状态写回 tabState（File 之类的只留在内存里）
+  useEffect(() => {
+    saveTab(
+      'split',
+      { mode, sourceKind, srcFolder, intakeId, scan, rows, extra, opt, taskId },
+      ['mode', 'srcFolder', 'rows', 'extra', 'opt'],
+    )
+  }, [mode, sourceKind, srcFolder, intakeId, scan, rows, extra, opt, taskId])
 
   // 桌面桥是页面加载后才注入的：就绪后切到"桌面模式"（原生对话框 + 路径源）
   useEffect(() => api.onDesktopReady(() => setDesktop(true)), [])
@@ -248,6 +271,7 @@ export function SplitPage({
   useEffect(() => {
     return () => {
       if (validateTimer.current) clearTimeout(validateTimer.current)
+      if (stopTimer.current) clearTimeout(stopTimer.current)
     }
   }, [])
 
@@ -274,17 +298,15 @@ export function SplitPage({
     try {
       const r = await api.scanFolder(f, true)
       setScan(r)
-      setMock(false)
       setPreview(null)
       toast.success(
         `扫描完成：${r.files.length} 个文件 / ${r.total_pages} 页 / ${r.folders.length} 个目录`,
       )
     } catch (e) {
-      const m = mockScan(f)
-      setScan(m)
-      setMock(true)
+      // 扫描失败就是失败：清单清空、开始按钮禁用，绝不拿假数据顶上
+      setScan(null)
       setPreview(null)
-      toast.warning(`扫描接口未就绪（${errText(e)}），已载入演示数据`)
+      toast.error('扫描失败：' + errText(e))
     } finally {
       setScanning(false)
     }
@@ -298,7 +320,6 @@ export function SplitPage({
     } else {
       setSourceKind('none')
       setScan(null)
-      setMock(false)
     }
   }
 
@@ -311,7 +332,7 @@ export function SplitPage({
       return
     }
     setSourceKind('folder')
-    if (scan?.folder === f && !mock) return
+    if (scan?.folder === f) return
     void scanFolder(f)
   }
 
@@ -346,14 +367,21 @@ export function SplitPage({
     }
   }
 
+  // 输出框被清空时给提示并回填原值（否则点开始又会静默写回旧目录）
   const commitOutput = async () => {
     const next = outFolder.trim()
-    if (!next || next === outputDir) return
+    if (!next) {
+      toast.error('输出目录不能为空')
+      setOutFolder(outputDir)
+      return
+    }
+    if (next === outputDir) return
     try {
       const r = await api.saveConfig(next)
       onOutputDirChange(r.output_dir)
       toast.success('输出目录已保存')
     } catch (e) {
+      // 非法路径留在框里，让用户就地改（回填会把刚输入的内容吞掉）
       toast.error(`保存输出目录失败：${errText(e)}`)
     }
   }
@@ -395,7 +423,6 @@ export function SplitPage({
       setIntakeId(res.intake_id)
       setSourceKind('intake')
       setSrcFolder(root)
-      setMock(false)
       setPreview(null)
       toast.success(`已上传 ${sf.length} 个文件 / ${pages} 页`)
     } catch (e) {
@@ -636,31 +663,43 @@ export function SplitPage({
       )
       if (r.warnings?.length) toast.warning(r.warnings.slice(0, 3).join('；'))
     } catch (e) {
-      toast.warning(`预览接口未就绪（${errText(e)}），表格显示的是本地推导结果`)
+      toast.error('预览失败：' + errText(e))
     } finally {
       setPreviewing(false)
     }
   }
 
+  // 必须有真实扫描结果才允许开始：宁可禁用，也不拿空/假清单跑任务
   const canStart =
-    hasSource && (mode === 'direct' || rows.length > 0 || !!extra.excelPath.trim())
+    hasSource &&
+    !!scan &&
+    scan.files.length > 0 &&
+    (mode === 'direct' || rows.length > 0 || !!extra.excelPath.trim())
 
   /** 主按钮禁用原因（hover 提示） */
   const startHint = !hasSource
     ? '先选择原图像存储文件夹'
-    : mode === 'split' && rows.length === 0 && !extra.excelPath.trim()
-      ? '先导入分件表'
-      : undefined
+    : !scan || scan.files.length === 0
+      ? '先扫描原图像存储文件夹（没有扫描结果不能开始）'
+      : mode === 'split' && rows.length === 0 && !extra.excelPath.trim()
+        ? '先导入分件表'
+        : undefined
 
   const submit = async () => {
+    if (submitLock.current) return
     if (!hasSource) {
       toast.error('请先选择原图像存储文件夹')
+      return
+    }
+    if (!scan || scan.files.length === 0) {
+      toast.error('扫描结果为空：请选一个能读到扫描件的文件夹')
       return
     }
     if (!canStart) {
       toast.error('分件表为空：请导入 Excel 或点「按页流自动分件」')
       return
     }
+    submitLock.current = true
     setSubmitting(true)
     try {
       const target = mode === 'direct' ? 'direct_merge' : 'split_merge'
@@ -678,18 +717,39 @@ export function SplitPage({
     } catch (e) {
       toast.error(`提交失败：${errText(e)}`)
     } finally {
+      submitLock.current = false
       setSubmitting(false)
     }
   }
 
-  const pauseTask = async () => {
+  /** 真正取消任务（停止 = 当前批次结束，已产出文件保留，不可续跑） */
+  const stopTask = async () => {
     if (!taskId) return
     try {
       await api.cancel(taskId)
-      toast.success('已暂停：当前批次结束，已产出的文件保留')
+      toast.success('已停止：当前批次结束，已产出文件保留，不可续跑')
     } catch (e) {
-      toast.error(`暂停失败：${errText(e)}`)
+      toast.error(`停止失败：${errText(e)}`)
     }
+  }
+
+  /** 「停止」按钮：4 秒内再点一次才真的取消，避免误点把整批作废 */
+  const onStopClick = () => {
+    if (!taskId) return
+    if (stopTimer.current) {
+      clearTimeout(stopTimer.current)
+      stopTimer.current = null
+    }
+    if (!confirmStop) {
+      setConfirmStop(true)
+      stopTimer.current = setTimeout(() => {
+        setConfirmStop(false)
+        stopTimer.current = null
+      }, STOP_CONFIRM_MS)
+      return
+    }
+    setConfirmStop(false)
+    void stopTask()
   }
 
   const endTask = () => {
@@ -776,7 +836,7 @@ export function SplitPage({
   )
 
   const sourceHint = scan
-    ? `${fileCount} 个文件 · ${totalPages} 页 · ${scan.folders.length} 个目录${mock ? ' · 演示数据' : ''}`
+    ? `${fileCount} 个文件 · ${totalPages} 页 · ${scan.folders.length} 个目录`
     : progress !== null
       ? `上传中 ${progress}%`
       : ''
@@ -837,9 +897,19 @@ export function SplitPage({
                 开始
               </Button>
             </span>
-            <Button size="xs" variant="ghost" disabled={!running} onClick={() => void pauseTask()}>
+            <Button
+              size="xs"
+              variant={confirmStop ? 'destructive' : 'ghost'}
+              disabled={!running && !confirmStop}
+              title={
+                confirmStop
+                  ? '再点一次确认停止：当前批次结束，已产出文件保留，不可续跑'
+                  : '停止：当前批次结束，已产出文件保留（不可续跑），需二次确认'
+              }
+              onClick={onStopClick}
+            >
               <Ban className="size-4" />
-              暂停
+              {confirmStop ? '确认停止' : '停止'}
             </Button>
             <Button size="xs" variant="ghost" disabled={!taskId} onClick={endTask}>
               <X className="size-4" />
@@ -934,7 +1004,8 @@ export function SplitPage({
       {mode === 'split' && (
         <Section
           title="分件表"
-          summary={`共 ${totalPages} 页 · 已覆盖 ${stat.covered} 页 · ${rows.length} 件 · ${volumeCount(rows)} 卷`}
+          /* 汇总细节由下方 SheetSummary 承担，这里只留短摘要，别把「共 N 页 · 已覆盖 N 页」说两遍 */
+          summary={`${rows.length} 件 · ${volumeCount(rows)} 卷`}
           actions={
             <>
               <Button size="xs" variant="ghost" onClick={() => sheetInputRef.current?.click()}>
@@ -1037,11 +1108,6 @@ export function SplitPage({
         <span className="min-w-0 truncate" title={outFolder}>
           输出 <span className="font-mono">{outFolder || '—'}</span>
         </span>
-        {mock && (
-          <span className="text-amber-600 shrink-0" title="扫描接口未就绪，当前为演示数据">
-            演示数据
-          </span>
-        )}
         {progress !== null && <span className="text-blue-600 shrink-0">上传 {progress}%</span>}
         {scanning && <span className="text-blue-600 shrink-0">扫描中…</span>}
         <div className="ml-auto flex shrink-0 items-center gap-2">

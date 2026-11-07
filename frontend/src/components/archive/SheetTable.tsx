@@ -92,15 +92,16 @@ export function SheetTable({
   return (
     <div className="dt-wrap" ref={wrapRef}>
       <table className="dt">
+        {/* 列顺序以 tbody 为准：☑ · # · 案卷级档号 · 文件级档号 · 页号 · 题名 · 自定义 · 页数 · 状态 */}
         <colgroup>
           <col style={{ width: 30 }} />
           <col style={{ width: 44 }} />
           <col style={{ width: 150 }} />
           <col style={{ width: 170 }} />
           <col style={{ width: 84 }} />
-          <col style={{ width: 48 }} />
-          <col />
+          <col style={{ width: 260 }} />
           <col style={{ width: 130 }} />
+          <col style={{ width: 48 }} />
           <col style={{ width: 168 }} />
         </colgroup>
         <thead>
@@ -118,9 +119,9 @@ export function SheetTable({
             <th>案卷级档号</th>
             <th>文件级档号</th>
             <th>页号</th>
-            <th className="num">页数</th>
-            <th>题名</th>
+            <th className="min-w-[220px]">题名</th>
             <th>自定义</th>
+            <th className="num">页数</th>
             <th>状态</th>
           </tr>
         </thead>
@@ -186,7 +187,7 @@ export function SheetTable({
                 {SHEET_FIELDS.map((field, c) => (
                   <td
                     key={field}
-                    className={cn('p-0', field === 'title' && 'min-w-0')}
+                    className={cn('p-0', field === 'title' && 'min-w-[220px]')}
                     onClick={() => onFocusChange({ r: i, c })}
                   >
                     <input

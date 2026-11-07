@@ -28,6 +28,11 @@ def build_searchable_pdf(
     使隐形文字**压在原图真实字形上**，而页面图像保持源方向不变。
     """
     rots = list(rotations or [])
+    # 归档场景宁可报错，也不能静默少页（zip 截断会让产物页数与源件不符）
+    if len(page_lines) != len(frames):
+        raise ValueError(
+            f"页数与识别结果不一致：{len(frames)} 页图像 vs {len(page_lines)} 页文本层"
+        )
     doc = fitz.open()
     try:
         k = 72.0 / dpi

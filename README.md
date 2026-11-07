@@ -10,7 +10,8 @@ TIFF / PNG / JPG / 双层 PDF（可搜索 PDF）互转，**外加档案场景的
 | **通用格式互转** | 图像 ↔ 双层 PDF、PDF → PNG/JPG/TIFF、TIFF ↔ PNG |
 
 分件合并的选项按参考软件补全：5 个列位置（案卷级档号/文件级档号/页号/题名/自定义各在第几列）、终止页号分隔符、
-保持文件夹结构、加文件夹名为前缀+连接符、跳过合并文件、合并覆盖、生成元数据、**89数码专用分件合并模式**（按文件名前 N 位分组）。
+保持文件夹结构、加文件夹名为前缀+连接符、跳过合并文件、合并覆盖、生成元数据。
+（「89 数码专用分件合并模式」已于 2026-11-05 按客户要求前后端整体移除，配置项仍接受但不再生效。）
 详见 `docs/操作流对齐-云鼎兰台.md`。
 
 ## 架构
@@ -91,6 +92,16 @@ pnpm dev        # http://localhost:5173，/api 与 /ws 自动代理到 8000
 - 窗口关闭即退出并停服务；运行期间托盘常驻（打开界面 / 退出）。
 - 界面设置（默认 DPI、命名模板等）存在 WebView2 的 `storage_path`（`data/webview`），`private_mode=False` 才能持久化。
 
+### 打不开怎么办（2026-11-06 加固）
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 双击后弹出标题为 **Error** 的小窗（或什么都没有） | onedir 包缺 `_internal`：只把 exe 拷出来 / 点到了 `backend\build*\ov-pdf-convert\` 里的**构建中间 exe** | 用完整文件夹里的 exe（`backend\dist-exe\OV双层PDF转换器\`），或双击根目录 **`启动-绿色版.bat`** |
+| 窗口开在看不见的地方 | 多显示器，窗口被放到副屏 | 已在启动器里固定居中到主屏 |
+| 双击没反应、也没有窗口 | 服务起不来 / 端口被占 / 安全软件拦截 | 双击 **`诊断.bat`**，把弹窗内容或 `logs\diagnose.txt` 发回；失败时启动器也会弹窗并写 `logs\crash.log` |
+
+启动日志：`<安装目录>\logs\app.log`（带时间戳的「阶段 1/4 … 4/4」）；崩溃：`logs\crash.log`；诊断：`logs\diagnose.txt`。
+
 **为什么不用 Electron / Tauri**
 
 - Electron 自带整套 Chromium：安装包 +180~250MB、内存翻倍；本软件后端是 Python，再塞一个 Node 运行时等于两套运行时并存。
@@ -138,20 +149,32 @@ uv run pyinstaller --clean --noconfirm ..\desktop\ov-pdf-convert.spec   # 应用
 ## 测试与文档
 
 ```powershell
+# 一、后端单元 + 接口集成（pytest，472 用例，约 10s）
+#     需先起服务：backend> .\.venv\Scripts\python.exe -m uvicorn app.main:app --port 8010
+.\.venv\Scripts\python.exe -m pytest tests/backend -q
+
+# 二、模拟真人点击（Playwright + 系统 Edge，54 用例，约 90s）
+.\.venv\Scripts\python.exe tests\ui\run_all.py
+
+# 三、既有端到端脚本（对 8010；OV_BASE 可指向 8000 的打包版）
 cd backend
 uv run python scripts\make_samples.py        # 造样张（中文 PNG/JPG + 双页 G4 TIFF）
 uv run python scripts\test_sheet.py          # 分件表解析/校验/导出单测（含客户模板）
 uv run python scripts\e2e.py                 # 端到端 9 用例（文本层/批量/合并/落盘/zip）
 uv run python scripts\e2e_split.py           # 分件合并端到端：40 页 → 12 件 / 3 卷 / 卷内目录
-uv run python scripts\e2e_align.py           # 操作流对齐验收：扫目录 / 直接合并 / 89数码 / 列号 / 预览 / 日志（70 项断言）
+uv run python scripts\e2e_align.py           # 操作流对齐验收：扫目录 / 直接合并 / 列号 / 预览 / 日志（87 项断言）
+uv run python scripts\e2e_rotate.py          # 旋转/判向矩阵（42 项断言）
 uv run python scripts\verify_alignment.py    # 文本层字符级对齐量化验证
-uv run python scripts\bench.py               # CPU vs DirectML 基准
+uv run python scripts\bench.py               # CPU 基准
 ```
 
 - 《分件合并设计》：`docs/分件合并设计.md`（数据模型 / API 契约 / 视觉规范 / 模块地图）
 - 《操作流对齐》：`docs/操作流对齐-云鼎兰台.md`（参考软件调查 / 差距表 / 新接口 / 面板结构）
 - 《用户操作手册》：`docs/用户操作手册.md`（面向使用者）
 - 《测试报告》：`docs/测试报告.md`（功能矩阵 / 性能基准 / 缺陷记录）
+- 《全面测试报告（2026-11-06）》：`docs/测试报告-全面测试-20261106.md`（892 项用例、缺陷清单 U-01…U-32）
+- 《操作流评审与改进建议》：`docs/操作流评审与改进建议-20261106.md`（31 条）
+- 《修复报告（2026-11-06）》：`docs/修复报告-20261106.md`（改了什么 / 回归结果 / 仍未做）
 - 应用内帮助：界面「帮助」页
 
 ## 性能指标

@@ -541,7 +541,18 @@ def resolve_rows(
                 row.issues.append(ISSUE_OVERLAP)
                 break
 
-    ok = not any(row.issues for row in rows) and not uncovered and not overlaps
+    # 没加载页流（total=0）时「校验通过」是假绿：分件表页号无从核对。
+    # 归档场景宁可提示不可用，也不能让用户以为已经对齐。
+    ok = (
+        bool(rows)
+        and total > 0
+        and not any(row.issues for row in rows)
+        and not uncovered
+        and not overlaps
+    )
+    warnings: list[str] = []
+    if rows and total <= 0:
+        warnings.append("未加载页流（总页数为 0），无法校验页号是否对齐")
     return {
         "rows": [row.to_dict() for row in rows],
         "total_pages": total,
@@ -549,6 +560,7 @@ def resolve_rows(
         "covered_pages": covered_pages,
         "uncovered": uncovered,
         "overlaps": overlaps,
+        "warnings": warnings,
         "ok": ok,
     }
 
@@ -557,7 +569,9 @@ def resolve_rows(
 
 
 #: 表头关键字 → 字段（顺序即优先级：「页数」必须先于「页」被识别并忽略）
-_TRAD_MAP = str.maketrans("頁檔題號個數備註", "页档题号个数备注")
+_TRAD_MAP = str.maketrans("頁檔題號個數備註級錄內", "页档题号个数备注级录内")
+#: 真表头至少要能定位到这些字段之一（只有「题名/备注」的一行是数据，不是表头）
+_HEADER_KEY_FIELDS = ("page_spec", "volume_no", "file_no")
 _HEADER_NOISE = re.compile(r"[\s()（）\[\]【】<>《》{}:：,，.。_\-—/\\|]+")
 
 
@@ -603,14 +617,21 @@ def _cell_text(value: Any) -> str:
 
 
 def _detect_header(grid: Sequence[Sequence[str]]) -> tuple[int, dict[str, int]]:
-    """在前 5 行里找表头；返回 ``(表头行号, {字段: 列号})``，找不到行号记 -1。"""
-    for i, row in enumerate(grid[:5]):
+    """在前 12 行里找表头；返回 ``(表头行号, {字段: 列号})``，找不到行号记 -1。
+
+    两处历史误判（P3）已在这里兜住：
+
+    - 说明行在前 5 行之外时整表退化成位置映射（表头被当数据）→ 扫描窗口放宽到 12 行；
+    - 首行数据里恰好出现「题名」「备注」字样时被当成表头 → 真表头必须能定位到
+      页号/档号类字段（只有题名+备注的一行是数据，不是表头）。
+    """
+    for i, row in enumerate(grid[:12]):
         mapping: dict[str, int] = {}
         for col, cell in enumerate(row):
             fld = _match_field(cell)
             if fld and fld not in mapping:
                 mapping[fld] = col
-        if len(mapping) >= 2:
+        if len(mapping) >= 2 and any(k in mapping for k in _HEADER_KEY_FIELDS):
             return i, mapping
     return -1, {fld: i for i, fld in enumerate(POSITIONAL_FIELDS)}
 

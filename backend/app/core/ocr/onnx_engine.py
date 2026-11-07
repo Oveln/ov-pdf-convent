@@ -33,9 +33,15 @@ class OnnxRapidEngine:
         except Exception:
             pass  # 预热失败不阻断启动
 
-    def run(self, frame: Image.Image) -> list[Line]:
+    def run(self, frame: Image.Image, use_cls: bool = True) -> list[Line]:
+        """识别一帧。
+
+        ``use_cls=False`` 会关掉 rapidocr 的 180° 分类器（逐行自动翻正）。判向时必须关掉：
+        分类器会把「上下颠倒」的候选也翻成可读文本，导致两个候选的识别分几乎一样，
+        判向就失去判据（见 :meth:`app.pipeline.Pipeline._orient_frame`）。
+        """
         arr = np.ascontiguousarray(np.asarray(frame.convert("RGB"))[:, :, ::-1])  # RGB→BGR
-        res = self._ocr(arr, return_word_box=True, return_single_char_box=True)
+        res = self._ocr(arr, return_word_box=True, return_single_char_box=True, use_cls=use_cls)
         lines: list[Line] = []
         if res is None or res.txts is None:
             return lines

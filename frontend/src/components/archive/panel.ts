@@ -31,7 +31,7 @@ export interface RowOpts {
   prefix: boolean
   /** 多层级前缀连接符 */
   connect: string
-  /** 合并后存储文件夹（为空则只显示文件名） */
+  /** 输出根目录（为空则只显示文件名） */
   outDir: string
   /** 产物扩展名：`.pdf` / `.tif` */
   ext: string

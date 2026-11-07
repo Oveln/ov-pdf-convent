@@ -28,6 +28,12 @@ interface Props {
   desktop: boolean
 }
 
+// base-ui 的 Select.Value 靠 items 才能把值解析成标签（否则直接显示 by_volume 这种英文枚举）
+const LAYOUT_ITEMS: { value: SplitExtra['layout']; label: string }[] = [
+  { value: 'by_volume', label: '按案卷分目录' },
+  { value: 'flat', label: '平铺' },
+]
+
 interface NumProps {
   label: string
   title: string
@@ -101,6 +107,7 @@ export function SplitSheetOptions({ value, onChange, onPickExcel, desktop }: Pro
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t px-2 py-1">
         <span className="sec-title shrink-0">布局</span>
         <Select
+          items={LAYOUT_ITEMS}
           value={value.layout}
           onValueChange={(v) => {
             if (v === 'by_volume' || v === 'flat') onChange({ layout: v })
@@ -110,8 +117,11 @@ export function SplitSheetOptions({ value, onChange, onPickExcel, desktop }: Pro
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="by_volume">按案卷分目录</SelectItem>
-            <SelectItem value="flat">平铺</SelectItem>
+            {LAYOUT_ITEMS.map((it) => (
+              <SelectItem key={it.value} value={it.value}>
+                {it.label}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
 

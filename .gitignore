@@ -13,6 +13,8 @@ node_modules/
 # ---- 构建产物（可重新生成） ----
 backend/build/
 backend/dist/
+backend/build-exe/
+backend/dist-exe/
 frontend/dist/
 dist/
 
@@ -20,6 +22,8 @@ dist/
 backend/data/
 data/
 *.log
+# 测试证据：截图/下载/临时输出（可重新生成；报告里引用其相对路径）
+tests/.artifacts/
 
 # ---- 工具缓存 ----
 .pytest_cache/

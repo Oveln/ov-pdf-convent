@@ -246,7 +246,8 @@ export default function App() {
         {nav === 'settings' && <SettingsPage />}
         {nav === 'help' && <HelpPage />}
       </AppShell>
-      <Toaster richColors position="top-center" />
+      {/* 右下角：toast 放上面（top-center）会盖住路径输入框与工具条 */}
+      <Toaster richColors position="bottom-right" />
     </>
   )
 }
