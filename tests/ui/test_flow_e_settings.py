@@ -1,0 +1,223 @@
+# -*- coding: utf-8 -*-
+"""E 设置页：默认参数持久化、非法值、恢复默认；输出目录（实际入口在转换页路径行）。
+
+源码事实（SettingsPage.tsx 文件头注释 + 页面底部说明）：输出目录**不在**设置页，
+而是在「合并 / 转换」页的路径行里选、选完即存（走 /api/config）。
+本场景按真实入口验证输出目录，并把这个「与直觉不一致」的位置登记为体验问题。
+"""
+from __future__ import annotations
+
+import re
+
+import pwlib as L
+
+E2E_OUT = L.OUT_ROOT / 'e2e-out'
+
+
+def _row(page, label: str):
+    return page.locator('main div.grid.h-8').filter(has_text=label).first
+
+
+def _input(page, label: str):
+    return _row(page, label).locator('input').first
+
+
+def _checker(page, label: str):
+    return _row(page, label).locator('input[type=checkbox]').first
+
+
+def _out_input(page):
+    return page.locator('main input[placeholder*="输出"]').first
+
+
+def _statusbar_path(page) -> str:
+    txt = page.inner_text('footer')
+    m = re.search(r'输出：(.*)', txt)
+    return (m.group(1) if m else '').strip()
+
+
+@L.case('E1', '设置页内容与「输出目录」的落点说明',
+       steps='进设置页，读六个默认参数行与底部说明',
+       expect='出现 默认 DPI / 默认 JPEG 质量 / 默认命名模板 / 默认布局 / 默认每卷合并 / 暗色主题；'
+              '底部说明写明输出目录在合并 / 转换页的路径行里选；页面上没有输出目录输入框')
+def test_e1(app: L.App) -> None:
+    page = app.page
+    app.nav('settings')
+    main = page.inner_text('main')
+    for label in ('默认 DPI', '默认 JPEG 质量', '默认命名模板', '默认布局', '默认每卷合并', '暗色主题'):
+        L.has_text(main, label, '设置行')
+    L.has_text(main, '输出目录改为在合并 / 转换页的路径行里直接选择', '输出目录位置说明')
+    L.eq(page.locator('main input[placeholder*="输出"]').count(), 0, '设置页的输出目录输入框数量')
+    L.eq(page.locator('main input[type=checkbox]').count(), 2, '设置页复选框数量（每卷合并 / 暗色主题）')
+    app.shot('e1-settings')
+
+
+@L.case('E2', '默认参数写入 localStorage 并在刷新后保留',
+       steps='改 DPI=200、质量=70、命名模板={volume_no}-{file_no} → F5 刷新 → 回设置页读值',
+       expect='刷新后三项仍是新值；localStorage 里 ov.dpi=200 / ov.jpeg_quality=70 / ov.name_pattern 已更新')
+def test_e2(app: L.App) -> None:
+    page = app.page
+    dpi = _input(page, '默认 DPI')
+    dpi.fill('200')
+    dpi.press('Tab')
+    q = _input(page, '默认 JPEG 质量')
+    q.fill('70')
+    q.press('Tab')
+    pat = _input(page, '默认命名模板')
+    pat.fill('{volume_no}-{file_no}')
+    page.wait_for_timeout(200)
+
+    page.reload(wait_until='networkidle')
+    app.nav('settings')
+    L.eq(_input(page, '默认 DPI').input_value(), '200', '刷新后 DPI')
+    L.eq(_input(page, '默认 JPEG 质量').input_value(), '70', '刷新后质量')
+    L.eq(_input(page, '默认命名模板').input_value(), '{volume_no}-{file_no}', '刷新后命名模板')
+    ls = page.evaluate('() => ({dpi: localStorage.getItem("ov.dpi"), q: localStorage.getItem("ov.jpeg_quality"),'
+                       ' p: localStorage.getItem("ov.name_pattern")})')
+    L.eq(ls, {'dpi': '200', 'q': '70', 'p': '{volume_no}-{file_no}'}, 'localStorage 键值')
+    app.shot('e2-persisted')
+
+
+@L.case('E3', '非法 DPI（-5）不落库',
+       steps='DPI 输入 -5 → 失焦 → 刷新页面',
+       expect='负数不写入；localStorage 仍是上一个合法值 200，刷新后输入框回到 200')
+def test_e3(app: L.App) -> None:
+    page = app.page
+    dpi = _input(page, '默认 DPI')
+    dpi.fill('-5')
+    dpi.press('Tab')
+    page.wait_for_timeout(300)
+    L.eq(page.evaluate('() => localStorage.getItem("ov.dpi")'), '200', '输入 -5 后的 localStorage')
+    page.reload(wait_until='networkidle')
+    app.nav('settings')
+    L.eq(_input(page, '默认 DPI').input_value(), '200', '刷新后的 DPI 值')
+    L.note('负数被忽略且不写库（符合预期），但输入框失焦后仍显示 -5，直到刷新才纠正')
+    app.shot('e3-invalid-dpi')
+
+
+@L.case('E5', '设置页的命名模板 / 布局 / 每卷合并是否作用到分件合并页',
+       steps='设置页改命名模板={file_no}、布局=平铺、勾选每卷合并 → 到分件合并页读「命名」「布局」与「每卷合并」',
+       expect='分件合并页读到刚才设置的命名模板、布局（显示中文「平铺」而不是英文枚举 flat）与每卷合并勾选状态'
+              '（期望已按修复后行为更新：原先三条全不生效）')
+def test_e5(app: L.App) -> None:
+    page = app.page
+    pat = _input(page, '默认命名模板')
+    pat.fill('{file_no}')
+    trig = page.locator('main [data-slot="select-trigger"]').first
+    L.pick_select(page, trig, '平铺到输出目录（out/文件.pdf）')
+    checker = _checker(page, '默认每卷合并')
+    if not checker.is_checked():
+        checker.check()
+    page.wait_for_timeout(250)
+
+    app.nav('split')
+    L.button(page, '分件合并').click()
+    page.wait_for_timeout(300)
+    name_val = page.locator('main input[title^="支持占位"]').first.input_value()
+    trigs = page.locator('main [data-slot="select-trigger"]')
+    layout = ''
+    for i in range(trigs.count()):
+        t = trigs.nth(i).inner_text().strip()
+        if t in ('by_volume', 'flat') or '案卷' in t or '平铺' in t:
+            layout = t
+            break
+    mv_checked = page.locator('main label', has_text='每卷合并').locator(
+        'input[type=checkbox]').first.is_checked()
+
+    problems = []
+    if name_val != '{file_no}':
+        problems.append(f'命名模板仍是 {name_val!r}（设置页已改为 {{file_no}}）')
+    if '平铺' not in layout:
+        problems.append(f'布局仍是 {layout!r}（设置页已改为平铺；应显示中文标签而不是英文枚举）')
+    if not mv_checked:
+        problems.append('「每卷合并」未按设置页勾选')
+    L.check(not problems, '设置页的默认值没有作用到分件合并页：' + '；'.join(problems))
+    L.note(f'期望已按修复后行为更新：命名={name_val!r}，布局={layout!r}，每卷合并={mv_checked}')
+    app.shot('e5-settings-applied')
+
+
+@L.case('E4', '恢复默认值',
+       steps='点「恢复默认」→ 读 toast 与各控件值',
+       expect='toast「默认值已恢复」；DPI=300、质量=80、命名模板={file_no}_{title}、布局=按案卷、每卷合并不勾选')
+def test_e4(app: L.App) -> None:
+    page = app.page
+    app.nav('settings')
+    L.button(page, '恢复默认').click()
+    L.toast(page, '默认值已恢复', kind='success')
+    page.wait_for_timeout(300)
+    L.eq(_input(page, '默认 DPI').input_value(), '300', 'DPI')
+    L.eq(_input(page, '默认 JPEG 质量').input_value(), '80', '质量')
+    L.eq(_input(page, '默认命名模板').input_value(), '{file_no}_{title}', '命名模板')
+    L.has_text(page.locator('main [data-slot="select-trigger"]').first.inner_text(), '按案卷分目录', '布局')
+    L.check(not _checker(page, '默认每卷合并').is_checked(), '每卷合并应恢复为不勾选')
+    app.shot('e4-defaults')
+
+
+@L.case('E6', '输出目录：转换页路径行保存 → 落库 → 刷新后仍在',
+       steps='转换页把「转换后存储文件夹」改为 tests/.artifacts/out/e2e-out → 失焦 → 回读 /api/config → F5 → 看状态栏',
+       expect='toast「输出目录已保存」；状态栏与 /api/config 都是新路径；刷新后状态栏仍是新路径；再改回夹具目录')
+def test_e6(app: L.App) -> None:
+    page = app.page
+    app.nav('convert')
+    out = _out_input(page)
+    out.fill(str(E2E_OUT))
+    out.press('Tab')
+    L.toast(page, '输出目录已保存', kind='success')
+    page.wait_for_timeout(400)
+    L.eq(_statusbar_path(page), str(E2E_OUT), '状态栏输出目录')
+    cfg = L.api_json('/api/config')['output_dir']
+    L.eq(cfg, str(E2E_OUT), '/api/config 落库值')
+    app.shot('e6-outdir-saved')
+
+    page.reload(wait_until='networkidle')
+    app.nav('convert')
+    L.eq(_statusbar_path(page), str(E2E_OUT), '刷新后状态栏输出目录')
+    L.eq(_out_input(page).input_value(), str(E2E_OUT), '刷新后路径行输出框')
+
+    # 改回夹具目录，避免影响后续场景
+    out = _out_input(page)
+    out.fill(str(L.OUT_ROOT))
+    out.press('Tab')
+    L.toast(page, '输出目录已保存', kind='success')
+    page.wait_for_timeout(300)
+    L.eq(L.api_json('/api/config')['output_dir'], str(L.OUT_ROOT), '恢复夹具输出目录')
+
+
+@L.case('E7', '非法输出目录（Z:\\ 不存在的盘）被拒绝且不落库',
+       steps='输出框填 Z:\\不存在的盘\\输出 → 失焦',
+       expect='toast 报错「保存输出目录失败：400 …目录不可用」；/api/config 与状态栏仍是原路径')
+def test_e7(app: L.App) -> None:
+    page = app.page
+    before = L.api_json('/api/config')['output_dir']
+    out = _out_input(page)
+    out.fill('Z:\\不存在的盘\\输出')
+    out.press('Tab')
+    text = L.toast(page, '保存输出目录失败', kind='error', timeout=15_000)
+    L.has_text(text, '目录不可用', '错误文案')
+    page.wait_for_timeout(300)
+    L.eq(L.api_json('/api/config')['output_dir'], before, '非法路径后 /api/config')
+    L.eq(_statusbar_path(page), before, '非法路径后状态栏')
+    L.eq(out.input_value(), 'Z:\\不存在的盘\\输出', '非法路径仍留在输入框（提示不足）')
+    L.note(f'toast：{text}')
+    app.shot('e7-invalid-outdir')
+
+
+@L.case('E8', '清空输出目录：无提示、输入框与状态栏不一致',
+       steps='把输出框清空 → 失焦',
+       expect='应给出「不能为空」之类提示；至少状态栏与输入框保持同一路径')
+def test_e8(app: L.App) -> None:
+    page = app.page
+    before = L.api_json('/api/config')['output_dir']
+    out = _out_input(page)
+    out.fill('')
+    out.press('Tab')
+    page.wait_for_timeout(900)
+    toasts = page.eval_on_selector_all(
+        '[data-sonner-toast]', "els => els.map(e => (e.getAttribute('data-type')||'') + ':' + e.innerText.trim())")
+    L.eq(L.api_json('/api/config')['output_dir'], before, '清空后 /api/config')
+    L.eq(_statusbar_path(page), before, '清空后状态栏')
+    empty_hint = [t for t in toasts if '不能为空' in t or '目录' in t]
+    L.check(bool(empty_hint), f'清空输出目录后没有任何提示（当前 toast={toasts}）；'
+                              '输入框已清空但状态栏仍显示旧路径')
+    L.note(f'toast={toasts}')
+    app.shot('e8-empty-outdir')
