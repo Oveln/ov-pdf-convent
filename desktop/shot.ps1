@@ -1,5 +1,5 @@
 param(
-  [string]$Exe   = "D:\projects\ov-pdf-convent\backend\dist\OV双层PDF转换器\OV双层PDF转换器.exe",
+  [string]$Exe   = "D:\projects\ov-pdf-convent\release\green\OV双层PDF转换器\OV双层PDF转换器.exe",
   [string]$Nav   = "convert",
   [string]$Dir   = "D:\projects\ov-pdf-convent\backend\data\naming\扫描A",
   [string]$Out   = "D:\projects\ov-pdf-convent\docs\img\09-convert-panel.png",

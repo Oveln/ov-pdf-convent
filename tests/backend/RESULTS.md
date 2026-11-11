@@ -365,8 +365,8 @@ python backend\scripts\verify_alignment.py
 
 ### P3-9　文档残留已移除的「89 数码模式」
 
-`docs/操作流对齐-云鼎兰台.md` 第 20 / 62 / 132-133 / 169 行仍把 `smart89`/`same_count`
-当现行选项；同文件 252-267 行与 `docs/测试报告.md` §9 已说明该模式按客户要求整体移除。
+`docs/对标与对齐/操作流对齐-云鼎兰台.md` 第 20 / 62 / 132-133 / 169 行仍把 `smart89`/`same_count`
+当现行选项；同文件 252-267 行与 `docs/测试报告/测试报告.md` §9 已说明该模式按客户要求整体移除。
 代码与前端确实已无该分支（`test_core_pipeline_plans.py::test_smart89_options_are_ignored`
 断言旧选项是 no-op）。建议清理文档残留。
 

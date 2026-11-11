@@ -16,7 +16,8 @@ DefaultDirName={localappdata}\Programs\{#MyAppName}
 UsePreviousAppDir=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-OutputDir=..\dist\Setup
+; 产物路径与 desktop/build_release.py 的约定一致（release/ 是编译产物目录，已 gitignore）
+OutputDir=..\release\installer
 OutputBaseFilename={#MyAppName}_Setup_{#MyAppVersion}
 SetupIconFile=icon.ico
 Compression=lzma2/max
@@ -28,7 +29,7 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加图标："; Flags: unchecked
 
 [Files]
-Source: "..\backend\dist\{#MyAppName}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\release\green\{#MyAppName}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

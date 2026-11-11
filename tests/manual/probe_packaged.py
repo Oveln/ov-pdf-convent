@@ -1,18 +1,23 @@
-"""对「打包版 exe（默认 8000 端口）」做只读探针：不建任务、不写盘、不打开资源管理器。
+r"""对「打包版 exe（默认 8000 端口）」做只读探针：不建任务、不写盘、不打开资源管理器。
 
 目的：确认源码版发现的问题在**实际分发的安装包里同样存在**。
-    python tests/lead/probe_packaged.py [BASE]
+前置：先启动打包版（约 `release\green\OV双层PDF转换器\OV双层PDF转换器.exe`），再运行本脚本。
+    python tests/manual/probe_packaged.py [BASE]
 """
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
 BASE = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000").rstrip("/")
+ROOT = Path(__file__).resolve().parents[2]
+ART = ROOT / "tests" / ".artifacts" / "manual"
 
 
 def main() -> int:
+    ART.mkdir(parents=True, exist_ok=True)
     out: list[str] = []
     with sync_playwright() as p:
         b = p.chromium.launch(channel="msedge", headless=True)
@@ -46,7 +51,7 @@ def main() -> int:
         pg.wait_for_timeout(2500)
         fake = pg.get_by_text("演示数据", exact=True).count() > 0
         out.append(f"坏路径后出现「演示数据」徽标 = {fake}")
-        pg.screenshot(path="tests/.artifacts/lead/pkg-01-fake-scan.png")
+        pg.screenshot(path=str(ART / "pkg-01-fake-scan.png"))
 
         # 预览按钮（不建任务）
         pre = pg.get_by_role("button", name="预览", exact=True)

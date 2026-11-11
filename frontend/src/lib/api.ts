@@ -10,6 +10,11 @@ import type {
   SystemInfo,
   TaskSummary,
 } from './types'
+import type {
+  EngineDescribe,
+  EngineInstallStatus,
+  EngineMirrorRow,
+} from './engineTypes'
 
 /**
  * 统一错误文案：FastAPI 的失败响应体是 `{"detail":"目录不存在：D:\\x"}`，
@@ -201,6 +206,33 @@ export const api = {
   openOutputDir: (): Promise<{ ok: boolean; path: string }> =>
     fetch('/api/open_output', { method: 'POST' }).then(j),
 
+  /* ---------------- 引擎包（可插拔模型运行时） ---------------- */
+
+  engines: (): Promise<EngineDescribe> => fetch('/api/engines').then(j),
+
+  /** 切换引擎（auto / builtin-cpu / 引擎包 id）；写 config.json，下一个任务生效 */
+  setEngineActive: (engine: string): Promise<{ setting: string; chosen: { id: string | null; reason: string }; note: string }> =>
+    fetch('/api/engines/active', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ engine }),
+    }).then(j),
+
+  /** 后台安装引擎包运行库（国内镜像自动选源） */
+  installEngine: (packId: string, mirror?: string): Promise<{ job_id: string; pack_id: string }> =>
+    fetch('/api/engines/install', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pack_id: packId, ...(mirror ? { mirror } : {}) }),
+    }).then(j),
+
+  engineInstallStatus: (jobId: string): Promise<EngineInstallStatus> =>
+    fetch(`/api/engines/install/${jobId}`).then(j),
+
+  /** 逐个 PyPI 镜像探活（国内网络排障） */
+  engineMirrors: (): Promise<{ package: string; mirrors: EngineMirrorRow[] }> =>
+    fetch('/api/engines/mirrors').then(j),
+
   /* ---------------- 预览 ---------------- */
 
   boxes: (
@@ -231,7 +263,7 @@ export const api = {
   exportScan: (files: ScanFile[], filename = '页流清单.xlsx'): Promise<void> =>
     downloadBlob('/api/scan/export', filename, { files }),
 
-  /* ---------------- 批量合并（路径式，docs/操作流对齐-云鼎兰台.md §3） ---------------- */
+  /* ---------------- 批量合并（路径式，docs/对标与对齐/操作流对齐-云鼎兰台.md §3） ---------------- */
 
   /** 扫本机目录成页流（不上传），返回逐文件页数与目录聚合 */
   scanFolder: (folder: string, recursive = true): Promise<ScanResult> =>

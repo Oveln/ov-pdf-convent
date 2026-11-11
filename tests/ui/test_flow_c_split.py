@@ -33,9 +33,11 @@ def _sheet_summary(page) -> str:
 
 
 @L.case('C1', '三个子模式入口与空态切换（直接合并 / 分件合并）',
-       steps='分件页默认「直接合并」→ 点「分件合并」→ 点回「直接合并」，每次读合并清单空态与分件表分区',
+       steps='分件页默认「直接合并」→ 点「分件合并」→ 点回「直接合并」，每次读合并清单空态与分件表分区；'
+             '分件合并时读 5 个列号输入框的默认值',
        expect='直接合并：合并清单空态「选择原图像存储文件夹后自动扫描…」且无分件表分区；'
-              '分件合并：出现分件表分区与「导入分件表/按页流自动分件/新增行」等按钮，空态变「导入分件表或点…」')
+              '分件合并：出现分件表分区与「导入分件表/按页流自动分件/新增行」等按钮，空态变「导入分件表或点…」；'
+              '列号默认按模板：案卷级档号=1、文件级档号=2、页号=3、题名=4、自定义=5')
 def test_c1(app: L.App) -> None:
     page = app.page
     app.nav('split')
@@ -53,6 +55,10 @@ def test_c1(app: L.App) -> None:
     L.eq(page.locator('main .tb button').filter(has_text=re.compile('^(直接合并|分件合并)$')).count(), 2,
          '模式按钮数量（实现只有 直接合并 / 分件合并 两个）')
     L.note('任务书说「三子模式」，实际只有 直接合并 / 分件合并 两个；「批量合并」是页面标题')
+    # 列号默认值 = 客户既有模板的固定列位（TEMPLATE_COLUMNS）；用锚定正则避免「页号」命中「终止页号分隔符」
+    for label, want in (('案卷级档号', '1'), ('文件级档号', '2'), ('页号', '3'), ('题名', '4'), ('自定义', '5')):
+        box = page.locator('main label').filter(has_text=re.compile(rf'^{label}$')).locator('input').first
+        L.eq(box.input_value(), want, f'列号默认值：{label}')
     app.shot('c1-split-mode')
 
     L.button(page, '直接合并').click()

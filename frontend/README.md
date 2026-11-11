@@ -1,32 +1,24 @@
-# React + TypeScript + Vite
+# frontend —— 前端（React + TypeScript + Vite）
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+界面源码：`src/`（`pages/` 页面、`components/` 组件、`lib/` API 与类型）。
+构建产物 `dist/` **由后端直接托管**（生产模式），也是打 `release/` 交付包时前端那一步的输入。
 
-Currently, two official plugins are available:
+## 常用命令
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
-
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `oxlint-tsgolint` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```bash
+pnpm install     # 首次
+pnpm dev         # 开发模式 http://localhost:5173，/api 与 /ws 代理到 127.0.0.1:8000
+pnpm build       # tsc -b && vite build → dist/
+pnpm lint        # oxlint
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+## 说明
+
+- 构建目标是「老浏览器也能开」：`browserslist`（chrome/edge/firefox 90+、safari 14+）+ `lightningcss` 降级（oklch→rgb、展开 `@layer`）。
+- 生产/交付构建不建议手敲命令，用仓库根目录的一条命令统一出包：
+
+```powershell
+backend\.venv\Scripts\python.exe desktop\build_release.py
+```
+
+- 更完整的架构、接口与运行说明见**仓库根目录的 [README.md](../README.md)**。

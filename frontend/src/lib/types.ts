@@ -1,4 +1,4 @@
-/** 与后端约定的数据结构。字段名严格对齐 docs/分件合并设计.md，勿改。 */
+/** 与后端约定的数据结构。字段名严格对齐 docs/设计/分件合并设计.md，勿改。 */
 
 export interface FileState {
   name: string
@@ -142,7 +142,7 @@ export const STATUS_LABELS: Record<string, string> = {
   pending: '等待',
 }
 
-/* ---------------- 批量合并面板（docs/操作流对齐-云鼎兰台.md §3） ---------------- */
+/* ---------------- 批量合并面板（docs/对标与对齐/操作流对齐-云鼎兰台.md §3） ---------------- */
 
 /** POST /api/scan 的单文件 */
 export interface ScanFile {
@@ -201,6 +201,19 @@ export interface SheetColumns {
   page_spec: number
   title: number
   extra: number
+}
+
+/**
+ * 客户既有模板（= 站内「下载模板」空白表）的固定列位：
+ * (案卷级)档号 / (文件级)档号 / 页号 / 题名 / (自定义)数据 依次在第 1..5 列。
+ * 分件合并页列号输入框的默认值即按它给；0 仍是「自动识别表头」。
+ */
+export const TEMPLATE_COLUMNS: SheetColumns = {
+  volume_no: 1,
+  file_no: 2,
+  page_spec: 3,
+  title: 4,
+  extra: 5,
 }
 
 /** 产物格式（§6.0）：searchable=双层PDF，pdf=仅图像，tif=多页TIF（后两者不做 OCR） */

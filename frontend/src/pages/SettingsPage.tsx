@@ -12,6 +12,7 @@ import {
   writePref,
 } from '@/components/dense/prefs'
 import { PageToolbar } from '@/components/shell/PageToolbar'
+import { EnginePanel } from '@/components/engine/EnginePanel'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -187,6 +188,8 @@ export function SettingsPage(_props: SettingsPageProps) {
             className="size-3.5 accent-[var(--primary)]"
           />
         </Row>
+
+        <EnginePanel />
       </div>
 
       <div className="bg-card text-muted-foreground flex h-7 shrink-0 items-center gap-1.5 border-t px-3 text-[11px]">

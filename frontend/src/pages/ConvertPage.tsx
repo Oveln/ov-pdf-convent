@@ -62,7 +62,7 @@ const EXT: Record<TargetKey, string> = {
   tiff2png: '.png',
   png2tiff: '.tiff',
 }
-/** 逐页出图的方向：多页源打成一个 `<stem>.<ext>.zip` */
+/** 逐页出图的方向：多页源默认逐页散页；勾「压缩成 ZIP」才打成 `<stem>.<ext>.zip` */
 const ZIP_DIRS = new Set<TargetKey>(['pdf2png', 'pdf2jpg', 'tiff2png'])
 /** 单帧图片：页数可直接判定；PDF / 多页 TIFF 的页数由后端解析 */
 const ONE_PAGE = new Set(['png', 'jpg', 'jpeg', 'bmp', 'webp'])
@@ -138,12 +138,16 @@ function isTargetKey(v: string): v is TargetKey {
 function predictOut(
   r: Row,
   target: TargetKey,
-  opts: { keep: boolean; mergeOn: boolean; mergedName: string },
+  opts: { keep: boolean; mergeOn: boolean; mergedName: string; zipOutput: boolean },
 ): string {
   if (target === 'image2pdf' && opts.mergeOn) return opts.mergedName || '合并文档'
   const ext = EXT[target]
-  const zip = ZIP_DIRS.has(target) && r.pages > 1
-  const name = `${stemOf(r.name)}${ext}${zip ? '.zip' : ''}`
+  const multi = ZIP_DIRS.has(target) && r.pages > 1
+  const name = multi
+    ? opts.zipOutput
+      ? `${stemOf(r.name)}${ext}.zip`
+      : `${stemOf(r.name)}_p001${ext}`
+    : `${stemOf(r.name)}${ext}`
   const dir = opts.keep ? dirOf(r.rel) : ''
   return dir ? `${dir}\\${name}` : name
 }
@@ -199,6 +203,8 @@ interface ConvertOpt {
   keepStructure: boolean
   skipExisting: boolean
   overwrite: boolean
+  /** 逐页出图方向多页源是否打 zip；默认 false = 按文件夹逐页落盘 */
+  zipOutput: boolean
 }
 
 /** 默认选项：DPI / 质量取设置页保存的本机偏好 */
@@ -213,6 +219,7 @@ function defaultOpt(): ConvertOpt {
     keepStructure: true,
     skipExisting: false,
     overwrite: true,
+    zipOutput: false,
   }
 }
 
@@ -258,6 +265,7 @@ export function ConvertPage({
   const [keepStructure, setKeepStructure] = useState(() => firstOpt.keepStructure)
   const [skipExisting, setSkipExisting] = useState(() => firstOpt.skipExisting)
   const [overwrite, setOverwrite] = useState(() => firstOpt.overwrite)
+  const [zipOutput, setZipOutput] = useState(() => firstOpt.zipOutput)
   const [busy, setBusy] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [taskId, setTaskId] = useState(() =>
@@ -275,8 +283,10 @@ export function ConvertPage({
 
   // 选项快照：写回切页签缓存用（拆成依赖，避免每帧重存）
   const optSnap = useMemo<ConvertOpt>(
-    () => ({ dpi, quality, fmt, merge, autoRotate, rotateDeg, keepStructure, skipExisting, overwrite }),
-    [dpi, quality, fmt, merge, autoRotate, rotateDeg, keepStructure, skipExisting, overwrite],
+    () => ({ dpi, quality, fmt, merge, autoRotate, rotateDeg, keepStructure,
+             skipExisting, overwrite, zipOutput }),
+    [dpi, quality, fmt, merge, autoRotate, rotateDeg, keepStructure,
+     skipExisting, overwrite, zipOutput],
   )
 
   // 切页签会把本页卸载（App.tsx 条件渲染）：状态写回 lib/tabState，回来时清单还在
@@ -366,7 +376,7 @@ export function ConvertPage({
   const view = useMemo<Row[]>(() => {
     const base = rows.map((r) => ({
       ...r,
-      outPath: predictOut(r, target, { keep: keepStructure, mergeOn: merge, mergedName }),
+      outPath: predictOut(r, target, { keep: keepStructure, mergeOn: merge, mergedName, zipOutput }),
     }))
     let next = base
     if (preview?.groups?.length) {
@@ -406,7 +416,7 @@ export function ConvertPage({
       next = next.map((r, i) => (i === 0 ? r : { ...r, outPath: '', status: 'merged' }))
     }
     return next
-  }, [rows, target, keepStructure, merge, mergedName, preview, task])
+  }, [rows, target, keepStructure, merge, mergedName, zipOutput, preview, task])
 
   /** 输出路径展示：剥掉输出根前缀，只显示「相对输出目录」的部分（与清单列语义一致） */
   const outRoots = useMemo(() => {
@@ -584,6 +594,7 @@ export function ConvertPage({
       rotate_deg: Number(rotateDeg) || 0,
       skip_existing: skipExisting,
       overwrite,
+      zip_output: zipOutput,
     }
     if (target === 'image2pdf') {
       opts.jpeg_quality = Number(quality) || 80
@@ -592,7 +603,7 @@ export function ConvertPage({
     }
     return opts
   }, [dpi, quality, target, fmt, merge, keepStructure, skipExisting, overwrite,
-      autoRotate, rotateDeg])
+      autoRotate, rotateDeg, zipOutput])
 
   const runPreview = async () => {
     if (sourceKind !== 'folder') {
@@ -724,7 +735,9 @@ export function ConvertPage({
     : ''
 
   const outHint = EXT[target]
-    ? `${DIR_LABELS[target]} · 产物 ${EXT[target]}${ZIP_DIRS.has(target) ? '（多页打包 zip）' : ''}`
+    ? `${DIR_LABELS[target]} · 产物 ${EXT[target]}${
+        ZIP_DIRS.has(target) ? (zipOutput ? '（多页打包 zip）' : '（多页逐页落盘）') : ''
+      }`
     : ''
 
   return (
@@ -964,6 +977,23 @@ export function ConvertPage({
               }}
             />
             合并为一个 PDF
+          </label>
+        )}
+        {ZIP_DIRS.has(target) && (
+          <label
+            className="flex shrink-0 items-center gap-1"
+            title="多页源逐页出图时打成 <原名>.png.zip；不勾选则逐页落盘到输出文件夹（<原名>_p001.png…）"
+          >
+            <input
+              type="checkbox"
+              className="size-4 accent-primary"
+              checked={zipOutput}
+              onChange={(e) => {
+                setZipOutput(e.target.checked)
+                setPreview(null)
+              }}
+            />
+            压缩成 ZIP
           </label>
         )}
         <span className="bg-border h-4 w-px" />

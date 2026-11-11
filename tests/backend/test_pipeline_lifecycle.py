@@ -239,15 +239,28 @@ def test_dispatch_png2tiff(pipe, sample_png, tmp_path):
     assert (tmp_path / "a.tiff").is_file()
 
 
-def test_dispatch_pdf2png_multipage_zips(pipe, tmp_path):
+def test_dispatch_pdf2png_multipage_folder_default(pipe, tmp_path):
+    """默认（zip_output=False）多页 PDF 逐页落盘散页；zip_output=True 才出 zip。"""
     pdf = _noise_pdf(tmp_path / "doc.pdf", pages=2)
     t = Task(id="t", target="pdf2png", options={"dpi": 72}, out_dir=str(tmp_path))
     t.paths["doc.pdf"] = str(pdf)
     fs = FileState(name="doc.pdf")
     pipe._dispatch(t, fs)
-    assert [o["name"] for o in fs.outputs] == ["doc.png.zip"]
+    assert [o["name"] for o in fs.outputs] == ["doc_p001.png", "doc_p002.png"]
     assert fs.pages == 2
     assert fs.stage_ms.get("fastpath_extracted") == 2.0
+    assert all((tmp_path / o["name"]).is_file() for o in fs.outputs)
+
+
+def test_dispatch_pdf2png_multipage_zip_when_enabled(pipe, tmp_path):
+    pdf = _noise_pdf(tmp_path / "doc.pdf", pages=2)
+    t = Task(id="t", target="pdf2png", options={"dpi": 72, "zip_output": True},
+             out_dir=str(tmp_path))
+    t.paths["doc.pdf"] = str(pdf)
+    fs = FileState(name="doc.pdf")
+    pipe._dispatch(t, fs)
+    assert [o["name"] for o in fs.outputs] == ["doc.png.zip"]
+    assert (tmp_path / "doc.png.zip").is_file()
 
 
 def test_dispatch_pdf2jpg_uses_option_quality(pipe, tmp_path):

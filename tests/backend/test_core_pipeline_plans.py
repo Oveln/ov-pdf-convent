@@ -88,9 +88,15 @@ def test_convert_out_dir_keep_structure(tmp_path):
 
 
 def test_convert_out_path_zip_for_multipage(tmp_path):
-    assert _convert_out_path("pdf2png", tmp_path, "", "doc", 3, {}).name == "doc.png.zip"
+    # 默认（zip_output 缺省 False）= 文件夹逐页落盘，产物路径取第一页
+    assert _convert_out_path("pdf2png", tmp_path, "", "doc", 3, {}).name == "doc_p001.png"
     assert _convert_out_path("pdf2png", tmp_path, "", "doc", 1, {}).name == "doc.png"
     assert _convert_out_path("png2tiff", tmp_path, "", "doc", 3, {}).name == "doc.tiff"
+    # 勾「压缩成 ZIP」→ 多页源出 zip
+    assert _convert_out_path("pdf2png", tmp_path, "", "doc", 3,
+                             {"zip_output": True}).name == "doc.png.zip"
+    assert _convert_out_path("pdf2png", tmp_path, "", "doc", 1,
+                             {"zip_output": True}).name == "doc.png"
     # 目录随 rel 变化
     assert _convert_out_path("image2pdf", tmp_path, "sub", "doc", 1, {}).parent.name == "sub"
 
@@ -231,7 +237,7 @@ def test_plan_split_groups_carries_issues(tmp_path):
 
 
 def test_smart89_options_are_ignored(tmp_path):
-    """89 数码模式已按客户要求整体移除（docs/测试报告.md §9）：
+    """89 数码模式已按客户要求整体移除（docs/测试报告/测试报告.md §9）：
 
     仍传 ``smart89`` / ``same_count`` 不应改变分件合并的行为（纯 no-op），
     避免半移除留下的隐藏分支。
@@ -269,11 +275,15 @@ def test_plan_convert_groups_keeps_structure(tree, tmp_path):
     assert by_key[("", "封面.png")]["out_path"] == tmp_path / "封面.pdf"
 
 
-def test_plan_convert_groups_zip_for_multipage_source(tmp_path, sample_tiff):
+def test_plan_convert_groups_multipage_folder_default_and_zip(tmp_path, sample_tiff):
+    """默认文件夹逐页落盘（路径取第一页代表）；zip_output=True 才打 zip。"""
     entries = [("multi.tiff", sample_tiff)]
     groups = plan_convert_groups("tiff2png", entries, {}, tmp_path, None)
     assert groups[0]["pages"] >= 2
-    assert groups[0]["out_path"].name == "sample_multi.png.zip"
+    assert groups[0]["out_path"].name == "sample_multi_p001.png"
+
+    groups_zip = plan_convert_groups("tiff2png", entries, {"zip_output": True}, tmp_path, None)
+    assert groups_zip[0]["out_path"].name == "sample_multi.png.zip"
 
 
 def test_plan_convert_groups_dedupes_stems_when_flat(tmp_path, sample_png):

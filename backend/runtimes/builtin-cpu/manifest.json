@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "host_api": 1,
+  "id": "builtin-cpu",
+  "name": "RapidOCR · ONNX Runtime CPU（内置兜底）",
+  "version": "3.10.0",
+  "provider": "cpu",
+  "rank": 100,
+  "isolation": "inline",
+  "entry": "adapter.py:create",
+  "targets": {
+    "os": ["any"],
+    "arch": ["any"],
+    "vendor": ["any"],
+    "min_mem_mb": 0
+  },
+  "runtime": {
+    "python_path": [],
+    "dll_dirs": [],
+    "env": {}
+  },
+  "files": [],
+  "download": {},
+  "params": {},
+  "notes": "随主程序分发，零额外二进制；任何平台可用，所有失败路径的最终兜底。"
+}

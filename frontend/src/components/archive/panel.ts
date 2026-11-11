@@ -1,5 +1,5 @@
 /**
- * 批量合并面板的行模型（docs/操作流对齐-云鼎兰台.md §4）。
+ * 批量合并面板的行模型（docs/对标与对齐/操作流对齐-云鼎兰台.md §4）。
  * 面板表格列：序号 | 档号 | 页号 | 状态 | 图像文件路径。
  */
 import type { PreviewGroup, ScanFile, ScanFolder } from '@/lib/types'

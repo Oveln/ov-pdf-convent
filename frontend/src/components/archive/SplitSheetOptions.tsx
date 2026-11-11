@@ -86,11 +86,11 @@ export function SplitSheetOptions({ value, onChange, onPickExcel, desktop }: Pro
 
         <span className="bg-border mx-1 h-4 w-px" />
 
-        <Num label="案卷级档号" title="第几列（1 基）；0 = 自动识别表头" value={col.volume_no} onChange={(v) => setCol({ volume_no: v })} />
-        <Num label="文件级档号" title="第几列（1 基）；0 = 自动识别表头" value={col.file_no} onChange={(v) => setCol({ file_no: v })} />
-        <Num label="页号" title="第几列（1 基）；0 = 自动识别表头" value={col.page_spec} onChange={(v) => setCol({ page_spec: v })} />
-        <Num label="题名" title="第几列（1 基）；0 = 自动识别表头" value={col.title} onChange={(v) => setCol({ title: v })} />
-        <Num label="自定义" title="第几列（1 基）；0 = 自动识别表头" value={col.extra} onChange={(v) => setCol({ extra: v })} />
+        <Num label="案卷级档号" title="第几列（1 基）；默认按模板列位；0 = 自动识别表头" value={col.volume_no} onChange={(v) => setCol({ volume_no: v })} />
+        <Num label="文件级档号" title="第几列（1 基）；默认按模板列位；0 = 自动识别表头" value={col.file_no} onChange={(v) => setCol({ file_no: v })} />
+        <Num label="页号" title="第几列（1 基）；默认按模板列位；0 = 自动识别表头" value={col.page_spec} onChange={(v) => setCol({ page_spec: v })} />
+        <Num label="题名" title="第几列（1 基）；默认按模板列位；0 = 自动识别表头" value={col.title} onChange={(v) => setCol({ title: v })} />
+        <Num label="自定义" title="第几列（1 基）；默认按模板列位；0 = 自动识别表头" value={col.extra} onChange={(v) => setCol({ extra: v })} />
 
         <label className="flex shrink-0 items-center gap-1" title="最后一页需要终止页号时的区间分隔符，例如 4-10 的 -">
           <span className="text-muted-foreground text-[11px]">终止页号分隔符</span>

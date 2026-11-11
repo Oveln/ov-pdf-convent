@@ -38,6 +38,7 @@ PLAN = [
     ('test_flow_e_settings', 'e-settings', L.VIEWPORT, 'E 设置页'),
     ('test_flow_f_help', 'f-help', L.VIEWPORT, 'F 帮助页'),
     ('test_flow_g_edge', 'g-edge', L.VIEWPORT, 'G 异常与边界'),
+    ('test_flow_h_engine', 'h-engine', L.VIEWPORT, 'H 引擎管理'),
 ]
 
 
@@ -249,7 +250,7 @@ def write_report(runs: list[dict], meta: dict) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description='OV 双层 PDF 转换器 UI 验收')
-    ap.add_argument('--only', default='', help='只跑指定场景，逗号分隔：a,b,c,d,e,f,g')
+    ap.add_argument('--only', default='', help='只跑指定场景，逗号分隔：a,b,c,d,e,f,g,h')
     ap.add_argument('--headed', action='store_true', help='有头模式')
     ap.add_argument('--report-only', action='store_true',
                     help='只按 tests/.artifacts/ui/summary.json 重写 RESULTS.md（不启动浏览器、不改配置）')

@@ -1,6 +1,6 @@
 """通用转换页的预览/落盘验收（对齐批量合并页的操作流）。
 
-规则一句话：**通用转换保持源目录结构 + 原文件名，只换扩展名**（docs/操作流对齐-云鼎兰台.md §6.1）；
+规则一句话：**通用转换保持源目录结构 + 原文件名，只换扩展名**（docs/对标与对齐/操作流对齐-云鼎兰台.md §6.1）；
 预览接口对通用转换方向同样可用，且 `out_path` 必须与真跑逐条一致。
 
 用法（服务需另行启动，默认 8000，可用 OV_BASE 覆盖；本次验收用 8016）：
@@ -14,7 +14,7 @@
 4. image2pdf + merge → 单份 out/扫描A.pdf（17 页），预览同路径
 5. keep_structure=false → 全部平铺到输出根
 6. skip_existing=true 二次运行 → 全部跳过（status=done，产物不改）
-7. pdf2png：单页 PDF → <stem>.png；多页 PDF → <stem>.png.zip（预览同规则）
+7. pdf2png：默认逐页散页 <stem>_p001.png…；勾 zip_output 才出 <stem>.png.zip（预览同规则）
 8. 上传模式（无 source_folder）→ 落输出根、保持原名（旧行为不变）
 9. 预览的 skipped / out_root 字段与实际输出目录一致
 """
@@ -302,7 +302,7 @@ def case6_skip_existing() -> None:
 
 
 def case7_pdf2png() -> None:
-    section("用例7：pdf2png —— 单页 → .png，多页 → .png.zip")
+    section("用例7：pdf2png —— 默认逐页散页 _p001；勾 zip_output 才打包")
     OUT6.mkdir(parents=True, exist_ok=True)
     src_dir = OUT6 / "src"
     shutil.rmtree(src_dir, ignore_errors=True)
@@ -321,17 +321,34 @@ def case7_pdf2png() -> None:
     doc.save(str(src_dir / "multi.pdf"))
     doc.close()
 
+    want_loose = ["multi_p001.png", "multi_p002.png", "multi_p003.png", "single.png"]
+
+    # ① 默认（zip_output 缺省 False）：多页源逐页散页落盘
     out = OUT6 / "out"
     shutil.rmtree(out, ignore_errors=True)
     o = opts(out)
     pv = preview("pdf2png", o, str(src_dir))
-    check(preview_paths(pv, out) == ["multi.png.zip", "single.png"], "预览：多页 zip、单页 png",
-          preview_paths(pv, out))
+    # 预览每个输入文件只报 1 条 → 多页源取第一页作代表路径
+    check(preview_paths(pv, out) == ["multi_p001.png", "single.png"],
+          "预览：默认取第一页作代表", preview_paths(pv, out))
     tid = create_task("pdf2png", o, str(src_dir))
     t = wait_task(tid)
     check(t["status"] == "done", "任务完成", t["status"])
-    check(rel_files(out) == ["multi.png.zip", "single.png"], "落盘 == 预览", rel_files(out))
-    with zipfile.ZipFile(out / "multi.png.zip") as zf:
+    check(rel_files(out) == want_loose, "落盘 == 预览", rel_files(out))
+
+    # ② 勾「压缩成 ZIP」：多页源出 zip，单页仍单文件
+    out_zip = OUT6 / "out_zip"
+    shutil.rmtree(out_zip, ignore_errors=True)
+    o2 = opts(out_zip, zip_output=True)
+    pv2 = preview("pdf2png", o2, str(src_dir))
+    check(preview_paths(pv2, out_zip) == ["multi.png.zip", "single.png"],
+          "预览：多页 zip、单页 png", preview_paths(pv2, out_zip))
+    tid2 = create_task("pdf2png", o2, str(src_dir))
+    t2 = wait_task(tid2)
+    check(t2["status"] == "done", "zip 任务完成", t2["status"])
+    check(rel_files(out_zip) == ["multi.png.zip", "single.png"], "zip 落盘 == 预览",
+          rel_files(out_zip))
+    with zipfile.ZipFile(out_zip / "multi.png.zip") as zf:
         names = sorted(zf.namelist())
     check(names == ["multi_p001.png", "multi_p002.png", "multi_p003.png"], "zip 内 3 张图", names)
 

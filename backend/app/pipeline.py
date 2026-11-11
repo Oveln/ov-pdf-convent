@@ -62,7 +62,7 @@ def _out_status(path: Path, options: dict) -> str:
 
 
 #: 输出格式 → (是否做 OCR, 扩展名)；缺省 searchable 保持旧行为。
-#: 见 docs/操作流对齐-云鼎兰台.md §6.0。
+#: 见 docs/对标与对齐/操作流对齐-云鼎兰台.md §6.0。
 _OUTPUT_FORMATS: dict[str, tuple[bool, str]] = {
     "searchable": (True, ".pdf"),  # 双层 PDF：图像层 + 不可见文本层
     "pdf": (False, ".pdf"),        # 普通 PDF：只有图像层（跳过 OCR）
@@ -106,7 +106,7 @@ def plan_direct_groups(
 ) -> list[dict]:
     """规划直接合并分组（预览与真跑共用，保证两者一致）。
 
-    落盘规则见 docs/操作流对齐-云鼎兰台.md §6.1：**保留父级相对路径，末层目录名
+    落盘规则见 docs/对标与对齐/操作流对齐-云鼎兰台.md §6.1：**保留父级相对路径，末层目录名
     直接当文件名**（不再套一层同名文件夹）。
 
     - 源 ``A/项目01/001-002-0001/*.png``（source_root=A）→ ``out/项目01/001-002-0001.pdf``
@@ -234,8 +234,13 @@ _CONVERT_EXT: dict[str, str] = {
     "tiff2png": ".png",
     "png2tiff": ".tiff",
 }
-#: 逐页出图的方向：多页源打成一个 ``<stem>.<ext>.zip``
+#: 逐页出图的方向：多页源可打成一个 ``<stem>.<ext>.zip``（``zip_output`` 选项）
 _CONVERT_ZIP_DIRS = ("pdf2png", "pdf2jpg", "tiff2png")
+
+
+def _zip_output(options: dict) -> bool:
+    """多页逐页出图是否打 zip：默认 False = 按文件夹逐页落盘 ``<stem>_p001.<ext>``。"""
+    return bool(options.get("zip_output", False))
 
 
 def _convert_out_dir(
@@ -251,11 +256,18 @@ def _convert_out_dir(
 def _convert_out_path(
     target: str, out_root: Path, rel: str, stem: str, pages: int, options: dict
 ) -> Path:
-    """单个输入的产物路径（预览、跳过判定、真跑共用同一套命名）。"""
+    """单个输入的产物路径（预览、跳过判定、真跑共用同一套命名）。
+
+    逐页出图方向（``_CONVERT_ZIP_DIRS``）多页源：``zip_output=True`` 出
+    ``<stem>.<ext>.zip``；默认（False）按文件夹逐页落盘，取第一页
+    ``<stem>_p001.<ext>`` 作代表路径（预览显示与跳过判定用）。
+    """
     ext = _CONVERT_EXT.get(target, "")
     base = _convert_out_dir(out_root, rel, options)
     if target in _CONVERT_ZIP_DIRS and pages > 1:
-        return base / f"{stem}{ext}.zip"
+        if _zip_output(options):
+            return base / f"{stem}{ext}.zip"
+        return base / f"{stem}_p001{ext}"
     return base / f"{stem}{ext}"
 
 
@@ -270,7 +282,8 @@ def plan_convert_groups(
 
     落盘规则：``out/<源相对目录>/<原文件名>.<新扩展名>`` —— 目录与文件名都保持原样，
     只换扩展名；``keep_structure=false`` 时全部平铺到 out 根。多页源（PDF / 多页 TIFF）
-    逐页出图时打成一个 ``<stem>.<ext>.zip``（与 ``_save_pngs`` / ``_save_jpgs`` 一致）。
+    逐页出图时：``zip_output=True`` 打成一个 ``<stem>.<ext>.zip``（与 ``_save_pngs`` /
+    ``_save_jpgs`` 一致），默认按文件夹逐页落盘 ``<stem>_p001.<ext>``…，产物路径取第一页。
     ``image2pdf + merge`` 是整批合成一份，名字取源目录名（上传模式仍「合并文档」）。
     """
     if target == "image2pdf" and bool(options.get("merge")):
@@ -330,7 +343,7 @@ def _assemble_output(
     need_ocr: bool = True,
     rotations: list[int] | None = None,
 ) -> None:
-    """按 ``output_format`` 组装产物（docs/操作流对齐-云鼎兰台.md §6.0）。
+    """按 ``output_format`` 组装产物（docs/对标与对齐/操作流对齐-云鼎兰台.md §6.0）。
 
     - ``searchable``：双层 PDF（图像层 + 不可见文本层，复用 ``archive.build_item_pdf``）
     - ``pdf``：仅图像层 PDF（``searchable.build_image_pdf``，同尺寸同编码）
@@ -455,13 +468,26 @@ class Pipeline:
             if self._engine is None:
                 from .core.ocr.factory import create_engine
 
-                eng = create_engine(settings.ENGINE)
+                eng = create_engine(settings.get_engine_setting())
                 eng.warmup()
                 self._engine = eng
                 metrics.engine = eng.name
                 metrics.device = eng.device
                 bus.publish("engine_ready", {"engine": eng.name, "device": eng.device})
             return self._engine
+
+    def reset_engine(self) -> None:
+        """界面切换引擎后调用：放掉当前实例（含子进程），下一次任务重新装配。"""
+        with self._engine_lock:
+            eng, self._engine = self._engine, None
+        close = getattr(getattr(eng, "impl", None), "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                pass
+        metrics.engine = "-"
+        metrics.device = "-"
 
     # ---------- 任务生命周期 ----------
     def create_task(
@@ -736,7 +762,7 @@ class Pipeline:
     def _run_split_merge(self, t: Task, out_dir: Path) -> None:
         """按分件表把连续页流切成一件件，逐件生成产物，可选按案卷合并。
 
-        契约见 docs/分件合并设计.md §1.5、docs/操作流对齐-云鼎兰台.md §3.4/§6.0。
+        契约见 docs/设计/分件合并设计.md §1.5、docs/对标与对齐/操作流对齐-云鼎兰台.md §3.4/§6.0。
         内存安全：用 PageStream 按需取页，一次只驻留一件的像素，200 页批量也不会
         爆内存。``output_format`` 决定产物（双层 PDF / 仅图像 PDF / 多页 TIF），
         非 ``searchable`` 时**完全不调用 OCR**。其余新增选项（columns / page_sep /
@@ -972,7 +998,7 @@ class Pipeline:
     def _run_direct_merge(self, t: Task, out_dir: Path) -> None:
         """直接合并：同一目录的文件合成一份双层 PDF（末层目录名 = 完全档号）。
 
-        契约见 docs/操作流对齐-云鼎兰台.md §3.3。任务行**一组一行**（name = 档号），
+        契约见 docs/对标与对齐/操作流对齐-云鼎兰台.md §3.3。任务行**一组一行**（name = 档号），
         前端表格显示「序号｜档号｜页号｜状态」，逐文件信息只进 ``_元数据.xlsx`` 与日志。
         每组单独一条 PageStream 按需取页；``skip_existing`` 命中时不发 OCR。
         """
@@ -1168,16 +1194,13 @@ class Pipeline:
                     f.stage_ms["orient_pages"] = float(sum(1 for d in degs if d))
                 ocr_ms = 0.0
                 if need_ocr:
-                    for i, fr in enumerate(frames):
-                        if t.cancelled:
-                            break
-                        lines, ms = self._ocr_oriented(fr, degs[i])
-                        ocr_ms += ms
+                    lines_all, ocr_ms = self._ocr_frames(frames, degs, t)
+                    for i, lines in enumerate(lines_all):
                         page_lines.append(lines)
-                        all_frames.append(fr)
+                        all_frames.append(frames[i])
                         all_degs.append(degs[i])
                         f.pages_done = i + 1
-                        for b in self._boxes_from_lines(lines, fr, degs[i]):
+                        for b in self._boxes_from_lines(lines, frames[i], degs[i]):
                             b["page"] = len(all_frames) - 1
                             boxes.append(b)
                     f.stage_ms["ocr"] = ocr_ms
@@ -1381,6 +1404,45 @@ class Pipeline:
         metrics.add_pages(1, "ocr", ms)
         return lines, ms
 
+    def _ocr_batch_pages(self) -> int:
+        """一次送几页：引擎包声明 > ``OV_OCR_BATCH_PAGES`` > 1（逐页，旧行为）。"""
+        eng = self.engine()
+        n = int(getattr(eng, "batch_pages", 0) or 0)
+        if n <= 0:
+            n = int(settings.OCR_BATCH_PAGES or 0)
+        return max(1, n)
+
+    def _ocr_frames(self, frames, degs, t: Task | None = None):
+        """成批识别（``frames`` 已判向、未旋转）。
+
+        返回 ``(逐页 lines, 总耗时 ms)``。批量大小 1 时与 ``_ocr_oriented`` 逐页等价；
+        批量 >1 时 det 仍逐页、cls/rec 合并成大批次（GPU 才有活干）。
+        """
+        eng = self.engine()
+        size = self._ocr_batch_pages()
+        out: list[list] = []
+        total_ms = 0.0
+        i = 0
+        while i < len(frames):
+            if t is not None and t.cancelled:
+                break
+            part = frames[i:i + size]
+            part_degs = degs[i:i + size]
+            oriented = [
+                orient.rotate_cw(fr, d) if d else fr for fr, d in zip(part, part_degs)
+            ]
+            with self._ocr_lock:
+                t0 = time.perf_counter()
+                try:
+                    got = eng.run_many(oriented)
+                except AttributeError:  # 老引擎只有逐页接口
+                    got = [eng.run(fr) for fr in oriented]
+                total_ms += (time.perf_counter() - t0) * 1000.0
+            out.extend(got)
+            i += size
+        metrics.add_pages(len(frames), "ocr", total_ms / max(len(frames), 1))
+        return out, total_ms
+
     def _image2pdf(self, t: Task, f: FileState, src: Path, out_dir: Path, stem: str) -> None:
         dpi = int(t.options.get("dpi", settings.DEFAULT_DPI))
         quality = int(t.options.get("jpeg_quality", settings.JPEG_QUALITY))
@@ -1408,14 +1470,15 @@ class Pipeline:
         boxes: list = []
         ocr_ms = 0.0
         if need_ocr:
-            for i, fr in enumerate(frames):
-                if t.cancelled:
-                    return
-                lines, ms = self._ocr_oriented(fr, degs[i])
-                ocr_ms += ms
+            if t.cancelled:
+                return
+            lines_all, ocr_ms = self._ocr_frames(frames, degs, t)
+            if t.cancelled or len(lines_all) != len(frames):
+                return  # 中途取消：别拿「页数不齐」的结果去组装
+            for i, lines in enumerate(lines_all):
                 page_lines.append(lines)
                 f.pages_done = i + 1
-                for b in self._boxes_from_lines(lines, fr, degs[i]):
+                for b in self._boxes_from_lines(lines, frames[i], degs[i]):
                     b["page"] = i
                     boxes.append(b)
             t.boxes[f"{stem}.pdf"] = boxes
@@ -1454,10 +1517,12 @@ class Pipeline:
         f.stage_ms["fastpath_extracted"] = float(rstats["extracted"])
 
         if kind == "png":
-            f.outputs.extend(self._save_pngs(frames, out_dir, stem, dpi))
+            f.outputs.extend(self._save_pngs(frames, out_dir, stem, dpi,
+                                             zip_output=_zip_output(t.options)))
         elif kind == "jpg":
             quality = int(t.options.get("jpeg_quality", settings.JPEG_QUALITY))
-            f.outputs.extend(self._save_jpgs(frames, out_dir, stem, dpi, quality=quality))
+            f.outputs.extend(self._save_jpgs(frames, out_dir, stem, dpi, quality=quality,
+                                             zip_output=_zip_output(t.options)))
         else:
             f.outputs.append(self._save_tiff(frames, out_dir, stem, dpi))
 
@@ -1470,7 +1535,8 @@ class Pipeline:
         f.pages_done = len(frames)
         metrics.add_pages(len(frames), "decode", decode_ms / max(len(frames), 1))
         f.stage_ms["decode"] = decode_ms
-        f.outputs.extend(self._save_pngs(frames, out_dir, stem, dpi))
+        f.outputs.extend(self._save_pngs(frames, out_dir, stem, dpi,
+                                         zip_output=_zip_output(t.options)))
 
     def _frames2tiff(self, t: Task, f: FileState, src: Path, out_dir: Path, stem: str) -> None:
         dpi = int(t.options.get("dpi", settings.DEFAULT_DPI))
@@ -1484,29 +1550,44 @@ class Pipeline:
         f.outputs.append(self._save_tiff(frames, out_dir, stem, dpi))
 
     # ---------- 输出 ----------
-    def _save_pngs(self, frames, out_dir: Path, stem: str, dpi: int) -> list[dict]:
+    def _save_pngs(self, frames, out_dir: Path, stem: str, dpi: int,
+                   zip_output: bool = False) -> list[dict]:
         if len(frames) == 1:
             out = out_dir / f"{stem}.png"
             raster.save_png(frames[0], out, dpi)
             return [{"name": out.name, "path": str(out), "kind": "png"}]
-        base = out_dir / f"{stem}.png.zip"
-        with zipfile.ZipFile(base, "w", zipfile.ZIP_DEFLATED) as zf:
-            for i, fr in enumerate(frames, 1):
-                zf.writestr(f"{stem}_p{i:03d}.png", raster.png_bytes(fr, dpi))
-        return [{"name": base.name, "path": str(base), "kind": "zip"}]
+        if zip_output:
+            base = out_dir / f"{stem}.png.zip"
+            with zipfile.ZipFile(base, "w", zipfile.ZIP_DEFLATED) as zf:
+                for i, fr in enumerate(frames, 1):
+                    zf.writestr(f"{stem}_p{i:03d}.png", raster.png_bytes(fr, dpi))
+            return [{"name": base.name, "path": str(base), "kind": "zip"}]
+        outs = []
+        for i, fr in enumerate(frames, 1):
+            out = out_dir / f"{stem}_p{i:03d}.png"
+            raster.save_png(fr, out, dpi)
+            outs.append({"name": out.name, "path": str(out), "kind": "png"})
+        return outs
 
     def _save_jpgs(self, frames, out_dir: Path, stem: str, dpi: int,
-                   quality: int | None = None) -> list[dict]:
+                   quality: int | None = None, zip_output: bool = False) -> list[dict]:
         quality = int(settings.JPEG_QUALITY if quality is None else quality)
         if len(frames) == 1:
             out = out_dir / f"{stem}.jpg"
             raster.save_jpg(frames[0], out, quality)
             return [{"name": out.name, "path": str(out), "kind": "jpg"}]
-        base = out_dir / f"{stem}.jpg.zip"
-        with zipfile.ZipFile(base, "w", zipfile.ZIP_DEFLATED) as zf:
-            for i, fr in enumerate(frames, 1):
-                zf.writestr(f"{stem}_p{i:03d}.jpg", raster.jpg_bytes(fr, quality, dpi))
-        return [{"name": base.name, "path": str(base), "kind": "zip"}]
+        if zip_output:
+            base = out_dir / f"{stem}.jpg.zip"
+            with zipfile.ZipFile(base, "w", zipfile.ZIP_DEFLATED) as zf:
+                for i, fr in enumerate(frames, 1):
+                    zf.writestr(f"{stem}_p{i:03d}.jpg", raster.jpg_bytes(fr, quality, dpi))
+            return [{"name": base.name, "path": str(base), "kind": "zip"}]
+        outs = []
+        for i, fr in enumerate(frames, 1):
+            out = out_dir / f"{stem}_p{i:03d}.jpg"
+            raster.save_jpg(fr, out, quality)
+            outs.append({"name": out.name, "path": str(out), "kind": "jpg"})
+        return outs
 
     def _save_tiff(self, frames, out_dir: Path, stem: str, dpi: int) -> dict:
         out = out_dir / f"{stem}.tiff"

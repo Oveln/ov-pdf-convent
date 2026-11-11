@@ -25,6 +25,7 @@ import { SheetSummary } from '@/components/archive/SheetSummary'
 import { SheetTable } from '@/components/archive/SheetTable'
 import { SplitSheetOptions } from '@/components/archive/SplitSheetOptions'
 import type { SplitExtra } from '@/components/archive/SplitSheetOptions'
+import { TEMPLATE_COLUMNS } from '@/lib/types'
 import type { EditableRow, FocusCell, SheetField } from '@/components/archive/model'
 import {
   autoRows,
@@ -57,7 +58,7 @@ import type {
 import { STATUS_LABELS, outputExt } from '@/lib/types'
 import { cn } from 'cn'
 
-/** 批量合并面板：直接合并 / 分件合并（对齐云鼎兰台操作顺序，见 docs/操作流对齐-云鼎兰台.md §4） */
+/** 批量合并面板：直接合并 / 分件合并（对齐云鼎兰台操作顺序，见 docs/对标与对齐/操作流对齐-云鼎兰台.md §4） */
 export interface SplitPageProps {
   tasks: TaskSummary[]
   outputDir: string
@@ -96,7 +97,7 @@ function defaultOpt(): MergeOptions {
 function defaultExtra(): SplitExtra {
   return {
     excelPath: '',
-    columns: { volume_no: 0, file_no: 0, page_spec: 0, title: 0, extra: 0 },
+    columns: { ...TEMPLATE_COLUMNS },
     pageSep: '-',
     layout: readPref(PREF.layout, 'by_volume') === 'flat' ? 'flat' : 'by_volume',
     namePattern: readPref(PREF.namePattern, '{file_no}_{title}'),
@@ -141,10 +142,19 @@ export function SplitPage({
     ...defaultOpt(),
     ...((cached?.opt as Partial<MergeOptions> | undefined) ?? {}),
   }))
-  const [extra, setExtra] = useState<SplitExtra>(() => ({
-    ...defaultExtra(),
-    ...((cached?.extra as Partial<SplitExtra> | undefined) ?? {}),
-  }))
+  const [extra, setExtra] = useState<SplitExtra>(() => {
+    const e: SplitExtra = {
+      ...defaultExtra(),
+      ...((cached?.extra as Partial<SplitExtra> | undefined) ?? {}),
+    }
+    // 旧版默认列位是全 0（= 自动识别）。缓存里恰好还是全 0 视为「从没动过」，
+    // 一次性升级成模板列位；用户显式改过的任何非 0 组合不受影响。
+    const c = e.columns
+    if (!c.volume_no && !c.file_no && !c.page_spec && !c.title && !c.extra) {
+      e.columns = { ...TEMPLATE_COLUMNS }
+    }
+    return e
+  })
 
   /* ---------------- 分件表 ---------------- */
   const [rows, setRows] = useState<EditableRow[]>(() =>

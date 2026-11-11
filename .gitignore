@@ -1,3 +1,8 @@
+# ============================================================
+# OV 双层 PDF 转换器 —— 只提交「源码 / 文档 / 测试 / 打包脚本」
+# 下列内容一律视为可再生：构建中间产物、交付包、运行数据、测试工件
+# ============================================================
+
 # ---- Python ----
 __pycache__/
 *.py[cod]
@@ -10,24 +15,28 @@ venv/
 node_modules/
 .pnpm-store/
 
-# ---- 构建产物（可重新生成） ----
+# ---- 构建中间产物（一条命令即可重建） ----
+/build/
 backend/build/
-backend/dist/
 backend/build-exe/
-backend/dist-exe/
-frontend/dist/
-dist/
+
+# ---- 交付包（编译产物，由 desktop/build_release.py 生成） ----
+/release/
 
 # ---- 运行数据 / 测试工件（体积大，不入库） ----
 backend/data/
-data/
+/data/
+/logs/
 *.log
-# 测试证据：截图/下载/临时输出（可重新生成；报告里引用其相对路径）
 tests/.artifacts/
 
-# ---- 工具缓存 ----
+# ---- 测试临时目录（pytest basetemp 兜底落到仓库根时） ----
+/pytest-of-*/
+
+# ---- 工具缓存 / 本地状态 ----
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
-.tsbuildinfo
+.codegraph/
+.dsh-project-memory/
 *.tsbuildinfo

@@ -242,3 +242,77 @@ def test_b6(app: L.App) -> None:
     L.eq(L.section(page, '本次结果').count(), 0, '「本次结果」面板数量（任务 id 不入缓存，不恢复）')
     L.note('期望已按修复后行为更新：切页签后转换页清单仍在（3 个文件）；本次结果面板不恢复')
     app.shot('b6-back-to-convert-kept')
+
+
+@L.case('B7', '逐页出图方向：压缩成 ZIP 勾选框默认关，产物按文件夹散页落盘',
+       steps='转换页选方向「TIFF → PNG」→ 读「压缩成 ZIP」勾选框 → 默认不勾直接跑 → 看磁盘；'
+             '再勾上跑一次 → 看磁盘',
+       expect='勾选框只在逐页方向（PDF→PNG/JPG、TIFF→PNG）出现、默认未勾选；'
+              '不勾时多页源逐页散页 <名>_p001.png…；勾上后出 <名>.png.zip')
+def test_b7(app: L.App) -> None:
+    page = _open_convert(app)
+    trig = _direction_trigger(page)
+    L.pick_select(page, trig, 'TIFF → PNG')
+    page.wait_for_timeout(300)
+
+    box = page.locator('main label').filter(has_text='压缩成 ZIP').locator('input[type=checkbox]').first
+    L.eq(box.count(), 1, '「压缩成 ZIP」勾选框数量')
+    L.check(not box.is_checked(), '「压缩成 ZIP」默认应未勾选')
+    app.shot('b7-zip-unchecked')
+
+    # ① 默认（不勾）：多页 TIFF 逐页散页
+    L.button(page, '开始转换').click()
+    L.toast(page, '已开始转换', kind='success')
+    panel = L.section(page, '本次结果')
+    head = panel.locator('span').filter(has_text='·').first
+    head.wait_for(state='visible', timeout=10_000)
+    m = _TID.search(head.inner_text())
+    L.check(m is not None, '本次结果面板没有任务 id')
+    tid1 = m.group(1)
+    app.nav('tasks')
+    _watch_status(page, tid1)
+
+    def _out_dir(tid: str, timeout: int = 30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            dirs = [d for d in L.OUT_ROOT.glob(f'*_{tid[:6]}') if d.is_dir()]
+            if dirs:
+                return dirs[0]
+            time.sleep(0.3)
+        return None
+
+    d1 = _out_dir(tid1)
+    L.check(d1 is not None, '找不到本任务的输出目录')
+    loose = sorted(p.name for p in d1.glob('sample_multi_p*.png')) if d1 else []
+    L.eq(loose, ['sample_multi_p001.png', 'sample_multi_p002.png', 'sample_multi_p003.png'],
+         '默认模式下的逐页散页产物')
+    L.check(d1 is not None and not (d1 / 'sample_multi.png.zip').exists(),
+            '默认模式不应产出 zip')
+    L.note(f'默认模式产物 {loose}')
+    app.shot('b7-loose-outputs')
+
+    # ② 勾上：同一份多页 TIFF 打 zip
+    app.nav('convert')
+    box = page.locator('main label').filter(has_text='压缩成 ZIP').locator('input[type=checkbox]').first
+    box.check()
+    page.wait_for_timeout(200)
+    L.button(page, '开始转换').click()
+    L.toast(page, '已开始转换', kind='success')
+    panel = L.section(page, '本次结果')
+    head = panel.locator('span').filter(has_text='·').first
+    head.wait_for(state='visible', timeout=10_000)
+    m2 = _TID.search(head.inner_text())
+    L.check(m2 is not None, '第二次任务没有任务 id')
+    tid2 = m2.group(1)
+    app.nav('tasks')
+    _watch_status(page, tid2)
+    d2 = _out_dir(tid2)
+    L.check(d2 is not None and (d2 / 'sample_multi.png.zip').is_file(),
+            f'勾选后应产出 sample_multi.png.zip（实际 {sorted(p.name for p in d2.glob("*")) if d2 else "无目录"}）')
+    app.shot('b7-zip-output')
+
+    # 收尾：勾选框复位，避免影响后续用例
+    app.nav('convert')
+    box = page.locator('main label').filter(has_text='压缩成 ZIP').locator('input[type=checkbox]').first
+    box.uncheck()
+    page.wait_for_timeout(150)

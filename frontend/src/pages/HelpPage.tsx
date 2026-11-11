@@ -113,7 +113,8 @@ export function HelpPage() {
                 <b>Excel 分件表</b>：桌面窗口里用「选择」直接选 xlsx 路径；浏览器模式用「导入分件表」把行读进来。
               </li>
               <li>
-                <b>5 个列位置</b>：案卷级档号 / 文件级档号 / 页号 / 题名 / 自定义各在第几列（1 基）。填 0 = 按表头关键字自动识别。
+                <b>5 个列位置</b>：案卷级档号 / 文件级档号 / 页号 / 题名 / 自定义各在第几列（1 基）。
+                默认已按模板填好（1 / 2 / 3 / 4 / 5）；填 0 = 按表头关键字自动识别，列序不同的表格先在这里改。
               </li>
               <li>
                 <b>终止页号分隔符</b>：页号写成 <Code>4-10</Code> 时的分隔符，默认 <Code>-</Code>。
@@ -170,8 +171,9 @@ export function HelpPage() {
                 文件名取源文件夹名。
               </li>
               <li>
-                <b>PDF → PNG / JPG / TIFF</b>：按页渲染成图片，PNG/JPG 多页时打包成 <Code>原名.png.zip</Code>，
-                TIFF 合成一个多页文件。
+                <b>PDF → PNG / JPG / TIFF</b>：按页渲染成图片。PNG/JPG 单页直接是 <Code>原名.png</Code>；
+                多页源默认<b>逐页落盘到输出文件夹</b>（<Code>原名_p001.png</Code>、<Code>_p002.png</Code>…），
+                勾选「压缩成 ZIP」才打包成 <Code>原名.png.zip</Code>。TIFF 始终合成一个多页文件。
               </li>
               <li>
                 <b>TIFF ↔ PNG</b>：多页 TIFF 拆分，或把多张 PNG 合成一个 TIFF。

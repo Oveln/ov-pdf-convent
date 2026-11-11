@@ -664,11 +664,11 @@ def case_C10(pid: int | None) -> None:
 # ============================================================ D 转换矩阵
 
 def _pdf2img_full(target: str, cid: str, title: str, pid: int | None) -> Path | None:
-    """pdf2png / pdf2jpg 全量 120 份：逐份核对产物（单页 png / 多页 zip）。"""
+    """pdf2png / pdf2jpg 全量 120 份：逐份核对产物（显式 zip_output=True：单页 png / 多页 zip）。"""
     section(cid, title)
     out = OUT / f"{cid}_{target}"
     reset(out)
-    o = opts(out, output_format="pdf")
+    o = opts(out, output_format="pdf", zip_output=True)
     pv = preview(target, o, STAGE_DATA["tree"]["folder"])
     t, m = run(target, o, STAGE_DATA["tree"]["folder"], pid=pid, timeout=5400)
     check(t["status"] == "done", "任务完成", t["status"])
@@ -723,7 +723,7 @@ def case_D2(pid: int | None) -> None:
     for q in (20, 80):
         o2 = OUT / f"D2_quality_{q}"
         reset(o2)
-        t, _ = run("pdf2jpg", opts(o2, jpeg_quality=q), src, pid=pid, timeout=900)
+        t, _ = run("pdf2jpg", opts(o2, jpeg_quality=q, zip_output=True), src, pid=pid, timeout=900)
         hit = next((p for p in rel_files(o2) if p.endswith((".jpg", ".jpg.zip"))), None)
         if hit:
             sizes[q] = (o2 / hit).stat().st_size
@@ -772,11 +772,11 @@ def case_D3(pid: int | None) -> None:
 
 
 def case_D4(pid: int | None) -> None:
-    section("D4", "tiff2png：TIFF → 单页 png / 多页 zip")
+    section("D4", "tiff2png：TIFF → 单页 png / 多页 zip（显式 zip_output=True）")
     src = OUT / "D3_pdf2tiff"
     out = OUT / "D4_tiff2png"
     reset(out)
-    o = opts(out, output_format="pdf")
+    o = opts(out, output_format="pdf", zip_output=True)
     t, m = run("tiff2png", o, str(src), pid=pid, timeout=3600)
     check(t["status"] == "done", "任务完成", t["status"])
     files = rel_files(out)
@@ -977,7 +977,7 @@ def case_D10(pid: int | None) -> None:
     check(n_in == 4, "4 种来源各 1 份", sorted(p.name for p in src.iterdir()))
     out = OUT / "D10_mixed_all"
     reset(out)
-    o = opts(out, output_format="pdf")
+    o = opts(out, output_format="pdf", zip_output=True)
     t, m = run("pdf2png", o, str(src), pid=pid, timeout=1800)
     check(t["status"] == "done", "任务完成（PyMuPDF 把图像也当 1 页文档读，四类都能转）", t["status"])
     check(len(t["files"]) == 4, "4 个输入全部登记", len(t["files"]))

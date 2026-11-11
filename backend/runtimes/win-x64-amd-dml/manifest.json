@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "host_api": 1,
+  "id": "win-x64-amd-dml",
+  "name": "ONNX Runtime DirectML（Windows · AMD/Intel/NVIDIA 通用）",
+  "version": "1.24.4-dml",
+  "provider": "dml",
+  "rank": 90,
+  "isolation": "process",
+  "entry": "adapter.py:create",
+  "targets": {
+    "os": ["windows"],
+    "arch": ["x64"],
+    "vendor": ["amd", "intel", "nvidia"],
+    "min_mem_mb": 2048
+  },
+  "runtime": {
+    "python_path": ["runtime"],
+    "dll_dirs": ["runtime", "runtime/onnxruntime/capi"],
+    "env": {
+      "OV_PACK_PROVIDER": "dml"
+    }
+  },
+  "files": [],
+  "download": {
+    "package": "onnxruntime-directml",
+    "version": ">=1.17",
+    "mirrors": ["tuna", "ustc", "aliyun", "tencent", "huawei", "pypi"],
+    "hint": "scripts/install_engine_pack.py --id win-x64-amd-dml 或 POST /api/engines/install（国内镜像自动选源、断点续传、sha256 校验）"
+  },
+  "params": {
+    "device_id": 0,
+    "models": {},
+    "rec_batch_num": 64,
+    "batch_pages": 1
+  },
+  "notes": "走 DX12（DirectML），不依赖 ROCm/CUDA，随包不带模型（复用 rapidocr 内置 PP-OCRv6）。实测（7900XTX，ORT 1.24.4，6 张 200dpi 样张）：逐页 88ms/页 vs CPU 233ms/页；端到端 586 vs 652ms/页。跨页批处理（batch_pages>1）在本机为负收益（DirectML 是按算子派发，批不减少节点数），默认 1，密排页可用 scripts/check_ocr_batch.py 实测后再开。"
+}

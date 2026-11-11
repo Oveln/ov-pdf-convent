@@ -14,8 +14,12 @@ def test_system_fields(api, live):
     assert r.status_code == 200
     data = r.json()
     assert set(data) == {"engine_setting", "engine_ready", "device", "onnx_providers",
-                         "cpu_workers", "default_dpi"}
-    assert data["engine_setting"] in ("auto", "cpu")
+                         "cpu_workers", "default_dpi", "engine_packs"}
+    # 引擎设置可以是 auto / 别名（cpu、dml）/ 引擎包 id（界面切换后会变）
+    assert isinstance(data["engine_setting"], str) and data["engine_setting"]
+    packs = data["engine_packs"]
+    assert isinstance(packs, dict) and {"setting", "chosen", "packs"} <= set(packs)
+    assert any(p["id"] == "builtin-cpu" for p in packs["packs"])
     assert isinstance(data["onnx_providers"], list)
     assert data["cpu_workers"] >= 1
     assert 72 <= data["default_dpi"] <= 1200

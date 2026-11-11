@@ -62,6 +62,12 @@ def system():
         ort_providers = ort.get_available_providers()
     except Exception:
         ort_providers = []
+    try:
+        from ..core.ocr.engine_pack import describe as describe_engines
+
+        packs = describe_engines()
+    except Exception as exc:  # noqa: BLE001 - 引擎信息不该拖垮 /api/system
+        packs = {"error": f"{type(exc).__name__}: {exc}"}
     return {
         "engine_setting": settings.ENGINE,
         "engine_ready": metrics.engine,
@@ -69,7 +75,31 @@ def system():
         "onnx_providers": ort_providers,
         "cpu_workers": settings.CPU_WORKERS,
         "default_dpi": settings.DEFAULT_DPI,
+        "engine_packs": packs,
     }
+
+
+@router.get("/engines")
+def engines():
+    """可插拔引擎包清单：每个包是否可用、为什么不可用、当前会选谁。"""
+    from ..core.ocr.engine_pack import describe
+
+    return describe()
+
+
+@router.post("/engines/active")
+def set_active_engine(payload: dict):
+    """界面切换引擎：验证 -> 写 config.json -> 清缓存（下一个任务生效）。"""
+    from ..core.ocr.engine_pack.host import EngineUnavailable, UnknownEngine
+    from ..core.ocr.engine_pack.host import set_active as _set
+
+    engine_id = str((payload or {}).get("engine") or "").strip()
+    if not engine_id:
+        raise HTTPException(400, "engine 不能为空")
+    try:
+        return _set(engine_id)
+    except (UnknownEngine, EngineUnavailable) as e:
+        raise HTTPException(400, str(e)) from e
 
 
 @router.get("/metrics")
@@ -80,6 +110,46 @@ def get_metrics():
 @router.get("/config")
 def get_config():
     return {"output_dir": str(settings.get_output_dir())}
+
+
+@router.post("/engines/install")
+def install_engine(payload: dict):
+    """后台安装引擎包运行库（国内镜像优先）。立即返回 job_id，进度查下面的接口。"""
+    from ..core.ocr.engine_pack import installer
+
+    body = payload or {}
+    pack_id = str(body.get("pack_id") or "").strip()
+    if not pack_id:
+        raise HTTPException(400, "pack_id 不能为空")
+    try:
+        job_id = installer.start(
+            pack_id,
+            package=(body.get("package") or None),
+            version=(body.get("version") or None),
+            mirror=(body.get("mirror") or None),
+            whl=(body.get("whl") or None),
+        )
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e)) from e
+    return {"job_id": job_id, "pack_id": pack_id}
+
+
+@router.get("/engines/install/{job_id}")
+def engine_install_status(job_id: str):
+    from ..core.ocr.engine_pack import installer
+
+    try:
+        return installer.status(job_id)
+    except KeyError as e:
+        raise HTTPException(404, f"没有安装任务 {job_id}") from e
+
+
+@router.get("/engines/mirrors")
+def engine_mirrors(package: str = "onnxruntime-directml"):
+    """逐个镜像探活（排障用：国内网络下哪个源通）。"""
+    from ..core.ocr.engine_pack import download
+
+    return {"package": package, "mirrors": download.probe_mirrors(package)}
 
 
 @router.post("/config")
@@ -125,7 +195,7 @@ def open_output_dir():
 
 @router.post("/scan")
 def scan_folder_endpoint(payload: dict):
-    """扫本机目录成页流（不上传、不复制）。契约见 docs/操作流对齐-云鼎兰台.md §3.1。"""
+    """扫本机目录成页流（不上传、不复制）。契约见 docs/对标与对齐/操作流对齐-云鼎兰台.md §3.1。"""
     from ..core import fs as fsmod
 
     body = payload or {}

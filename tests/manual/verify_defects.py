@@ -1,8 +1,8 @@
 """Lead 独立复核（v2）：真实鼠标点击复现可疑缺陷，留截图作证据。
 
 跑法：
-    python tests/lead/verify_defects.py                 # 源码版 8010
-    $env:OV_BASE="http://127.0.0.1:8000"; python tests/lead/verify_defects.py   # 打包版
+    python tests/manual/verify_defects.py                 # 源码版 8010
+    $env:OV_BASE="http://127.0.0.1:8000"; python tests/manual/verify_defects.py   # 打包版
 
 原则：每条探针只用 UI 交互（点击 / 键入 / 上传 / 刷新），不直接调接口；
 toast 只统计「本次操作之后新出现的」文案，避免读到上一步的残留。
@@ -20,7 +20,7 @@ from playwright.sync_api import sync_playwright
 
 BASE = (os.environ.get("OV_BASE") or "http://127.0.0.1:8010").rstrip("/")
 ROOT = Path(__file__).resolve().parents[2]
-ART = ROOT / "tests" / ".artifacts" / "lead"
+ART = ROOT / "tests" / ".artifacts" / "manual"
 SAMPLES = ROOT / "backend" / "data" / "samples"
 
 results: list[dict] = []
@@ -30,7 +30,7 @@ def shot(page, name: str) -> str:
     ART.mkdir(parents=True, exist_ok=True)
     p = ART / f"{name}.png"
     page.screenshot(path=str(p), full_page=False)
-    return "tests/.artifacts/lead/" + p.name
+    return "tests/.artifacts/manual/" + p.name
 
 
 def record(pid, title, expect, actual, ok, evidence=None, note=""):
@@ -90,7 +90,7 @@ def main() -> int:
             shot(page, f"02-nav-{label}")
         record("T-02", "六页签逐个点击均能切换且标题正确", "每页有内容、标题在 header 里",
                json.dumps(heads, ensure_ascii=False)[:300], all(v.strip() for v in heads.values()),
-               [f"tests/.artifacts/lead/02-nav-{k}.png" for k in heads])
+               [f"tests/.artifacts/manual/02-nav-{k}.png" for k in heads])
 
         # ---------- T-03 设置页默认值是否真的传给分件页 ----------
         nav(page, "设置")

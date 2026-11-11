@@ -1,7 +1,11 @@
 """OCR 引擎：rapidocr v3 统一包（PP-OCRv6），CPU 单引擎。
 
 2026-11-03 按用户决策移除 GPU(DirectML) 档：本机实测 CPU 快于 GPU
-（小模型 + 逐页小批负载，见 docs/测试报告.md §3），仅保留 CPU 引擎。
+（小模型 + 逐页小批负载，见 docs/测试报告/测试报告.md §3），仅保留 CPU 引擎。
+
+2026-11-07：本类成为**内置 CPU 引擎包**（``runtimes/builtin-cpu``）的实现体，
+GPU/其它后端改为可插拔引擎包（``app/core/ocr/engine_pack``），本类保持行为不变。
+2026-11-08：新增 ``run_many``（跨页批处理），单页 ``run`` 语义完全不变。
 """
 from __future__ import annotations
 
@@ -9,20 +13,23 @@ import numpy as np
 from PIL import Image
 
 from ... import settings
-from .base import Line, Word
+from .base import Line
+from .batch import run_many as _run_many
+from .rapid_common import run_rapid
 
 
 class OnnxRapidEngine:
-    def __init__(self) -> None:
+    def __init__(self, params: dict | None = None) -> None:
         from rapidocr import RapidOCR
 
-        params: dict = {
+        self._params: dict = {
             # 实测最优默认（12400F）：更高的 det 分辨率 + 更大 rec batch
             "Det.limit_side_len": settings.OCR_DET_SIDE,
             "Det.limit_type": settings.OCR_DET_TYPE,
             "Rec.rec_batch_num": settings.OCR_REC_BATCH,
         }
-        self._ocr = RapidOCR(params=params)
+        self._params.update(params or {})
+        self._ocr = RapidOCR(params=self._params)
         self.name = "rapidocr-v3(cpu)"
         self.device = "cpu"
 
@@ -34,35 +41,9 @@ class OnnxRapidEngine:
             pass  # 预热失败不阻断启动
 
     def run(self, frame: Image.Image, use_cls: bool = True) -> list[Line]:
-        """识别一帧。
+        """识别一帧（词框配对逻辑见 :func:`app.core.ocr.rapid_common.run_rapid`）。"""
+        return run_rapid(self._ocr, frame, use_cls=use_cls)
 
-        ``use_cls=False`` 会关掉 rapidocr 的 180° 分类器（逐行自动翻正）。判向时必须关掉：
-        分类器会把「上下颠倒」的候选也翻成可读文本，导致两个候选的识别分几乎一样，
-        判向就失去判据（见 :meth:`app.pipeline.Pipeline._orient_frame`）。
-        """
-        arr = np.ascontiguousarray(np.asarray(frame.convert("RGB"))[:, :, ::-1])  # RGB→BGR
-        res = self._ocr(arr, return_word_box=True, return_single_char_box=True, use_cls=use_cls)
-        lines: list[Line] = []
-        if res is None or res.txts is None:
-            return lines
-        boxes = np.asarray(res.boxes, dtype=np.float32)
-        word_results = res.word_results or ()
-        for i, txt in enumerate(res.txts):
-            words: list[Word] | None = None
-            if i < len(word_results) and word_results[i]:
-                try:
-                    items = [(t, b) for (t, _s, b) in word_results[i] if b is not None]
-                    if items:
-                        words = [
-                            Word(text=str(t), box=np.asarray(b, dtype=np.float32))
-                            for t, b in items
-                        ]
-                except Exception:
-                    words = None
-            lines.append(Line(
-                text=str(txt),
-                score=float(res.scores[i]),
-                box=boxes[i],
-                words=words,
-            ))
-        return lines
+    def run_many(self, frames: list[Image.Image], use_cls: bool = True) -> list[list[Line]]:
+        """跨页批处理：det 逐页，cls/rec 合并成大批次（见 :mod:`app.core.ocr.batch`）。"""
+        return _run_many(self._ocr, frames, use_cls=use_cls)

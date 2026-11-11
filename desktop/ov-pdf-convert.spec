@@ -13,6 +13,10 @@ datas = [
 ]
 datas += collect_data_files("rapidocr")                          # PP-OCRv6 模型 + config.yaml
 datas += collect_dynamic_libs("onnxruntime")                     # ort 运行库
+# 引擎包：内置包随包分发（runtimes/builtin-cpu/*）；GPU 包由用户另装到 data/runtimes
+_RUNTIMES = os.path.join(BACKEND, "runtimes")
+if os.path.isdir(_RUNTIMES):
+    datas.append((_RUNTIMES, "runtimes"))
 # 原生窗口（pywebview + Edge WebView2）：包内的 js/css 必须一起带上
 try:
     datas += collect_data_files("webview")
@@ -37,7 +41,17 @@ hiddenimports = [
     "app.core.report",
     "app.core.ocr.base",
     "app.core.ocr.onnx_engine",
+    "app.core.ocr.rapid_common",
     "app.core.ocr.factory",
+    # 可插拔引擎宿主（adapter 走文件路径动态加载，这里只保证宿主自身模块齐全）
+    "app.core.ocr.engine_pack.host",
+    "app.core.ocr.engine_pack.registry",
+    "app.core.ocr.engine_pack.manifest",
+    "app.core.ocr.engine_pack.probe",
+    "app.core.ocr.engine_pack.loader",
+    "app.core.ocr.engine_pack.remote",
+    "app.core.ocr.engine_pack.worker",
+    "app.core.ocr.engine_pack.contract",
     # 原生窗口；打包不全时启动器会自动降级到 Edge/Chrome 应用窗口，不会崩
     "webview",
     "webview.platforms.edgechromium",
