@@ -9,6 +9,10 @@
 
 环境变量 `OV_WINDOW_MODE` 可强制：`auto`(默认) / `webview` / `app` / `browser`。
 命令行 `--browser` 等价于 `OV_WINDOW_MODE=browser`。
+命令行 `--version` 打印版本后直接退出；`--diagnose` 生成自检报告（`logs\\diagnose.txt`）。
+命令行 `--server-only`（等价环境变量 `OV_WINDOW_MODE=none`）只启动本地服务、不开窗口、不启动托盘，
+进程阻塞到被结束，供自动化验收/运维排障使用；不影响默认 auto 行为。
+版本号唯一来源是 `backend/app/version.py` 的 `APP_VERSION`（构建时与 `desktop/setup.iss` 交叉校验）。
 
 为什么不用 Electron / Tauri：
 - Electron 自带一整套 Chromium（安装包 +180~250MB、内存翻倍），而本软件后端是 Python，
@@ -34,6 +38,29 @@ HOST = "127.0.0.1"
 PORT = int(os.environ.get("OV_PORT", "8000"))
 URL = f"http://{HOST}:{PORT}"
 APP_TITLE = "OV 双层 PDF 转换器"
+
+
+# ---------------------------------------------------------------- 版本
+# 唯一来源：backend/app/version.py（随 PyInstaller 包一起分发，不在这里重复硬编码）
+def app_version() -> str:
+    """运行时版本号；读不到时返回「未知」而不是让程序启动失败。"""
+    try:
+        from app.version import APP_VERSION
+
+        return APP_VERSION
+    except Exception as e:  # noqa: BLE001 - 被拆包/极老产物也要能打开窗口
+        log(f"读取版本号失败：{type(e).__name__}: {e}")
+        return "未知"
+
+
+def build_channel() -> str:
+    try:
+        from app.version import BUILD_CHANNEL
+
+        return BUILD_CHANNEL
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
 
 # WebView2 Runtime 的注册表位置（Edge 与独立安装的 Runtime 都会登记在这里）
 _WEBVIEW2_KEYS = (
@@ -252,7 +279,13 @@ class Bridge:
             return False
 
     def app_info(self) -> dict:
-        return {"mode": "webview2", "title": APP_TITLE, "frozen": bool(getattr(sys, "frozen", False))}
+        return {
+            "mode": "webview2",
+            "title": APP_TITLE,
+            "version": app_version(),
+            "build_channel": build_channel(),
+            "frozen": bool(getattr(sys, "frozen", False)),
+        }
 
 
 def screen_size() -> tuple[int, int]:
@@ -471,6 +504,19 @@ def start_tray(server=None, on_quit=None):
         return None
 
 
+# ---------------------------------------------------------------- 版本命令
+def show_version() -> int:
+    """``--version``：打印版本后直接退出，不起服务、不开窗口。
+
+    打包版是窗口程序（没有控制台），``setup_env`` 已把 stdout/stderr 重定向到
+    ``logs\\app.log``，所以版本行一定能落进日志；从命令行/脚本启动时也能直接看到输出。
+    """
+    text = f"OV双层PDF转换器 {app_version()}"
+    print(text, flush=True)
+    log(f"--version：{text}")
+    return 0
+
+
 # ---------------------------------------------------------------- 诊断
 def diagnose() -> int:
     """``--diagnose``：把启动环境、端口、WebView2、依赖导入情况写进 logs/diagnose.txt 并弹窗。"""
@@ -481,6 +527,8 @@ def diagnose() -> int:
         lines.append(f"{k}: {v}")
 
     add("时间", __import__("time").strftime("%Y-%m-%d %H:%M:%S"))
+    add("版本", app_version())
+    add("发布通道", build_channel())
     add("打包态", bool(getattr(sys, "frozen", False)))
     add("exe", sys.executable)
     add("base_dir", base_dir())
@@ -587,18 +635,33 @@ def main() -> int:
         fatal("无法启动", problem)
         return 2
     setup_env()
+    if "--version" in sys.argv:
+        return show_version()
     if "--diagnose" in sys.argv:
         return diagnose()
     if "--browser" in sys.argv:
         os.environ["OV_WINDOW_MODE"] = "browser"
+    if "--server-only" in sys.argv:
+        os.environ["OV_WINDOW_MODE"] = "none"
+    server_only = (os.environ.get("OV_WINDOW_MODE") or "").strip().lower() == "none"
+    if server_only:
+        log("server-only 模式：只启动本地服务，不打开窗口、不启动托盘（结束进程即退出）")
 
     log("阶段 1/4：环境就绪")
     first = acquire_single_instance()
     url = start_url()
     log(f"阶段 2/4：单实例={first} 端口 {HOST}:{PORT} 已占用={port_open(HOST, PORT)} url={url}")
 
-    # 已有实例在跑：只开窗口连过去，不重复起服务
+    # 已有实例在跑：普通模式只开窗口连过去；server-only 模式保持阻塞（不重复起服务）
     if port_open(HOST, PORT):
+        if server_only:
+            log("server-only：端口已有服务，不重复启动；保持阻塞直到进程被结束")
+            try:
+                while True:
+                    time.sleep(0.5)
+            except KeyboardInterrupt:
+                log("server-only：收到中断，退出")
+            return 0
         log("检测到已在运行的服务，直接开窗口")
         mode = open_window(url)
         log(f"窗口模式：{mode}")
@@ -624,6 +687,24 @@ def main() -> int:
 
     owns_server = first
     log(f"阶段 3/4：服务就绪（服务归本进程：{owns_server}）")
+
+    if server_only:
+        log(
+            "阶段 4/4：server-only 模式（--server-only / OV_WINDOW_MODE=none）："
+            f"服务地址 {URL}，不打开窗口、不启动托盘；结束本进程即退出"
+        )
+        try:
+            while True:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            log("server-only：收到中断，准备退出")
+        if owns_server:
+            try:
+                server.should_exit = True
+            except Exception:
+                pass
+        return 0
+
     tray = start_tray(server=server, on_quit=None) if owns_server else None
 
     mode = open_window(url)

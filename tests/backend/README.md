@@ -92,8 +92,9 @@ openpyxl / pillow 13 / numpy / requests）。套件用 `requests`，不是 httpx
 | `test_api_routes_inprocess.py` | 14 | 路由函数直调：非对象 options / 非法 JSON / 未知 target / 分件表空、`source_folder` 是文件或不存在（DEF-2）、`scan/export` 非法入参、`preview`（非对象 options/缺源/不存在目录）、`set_config` 空值/非法路径 —— **这些入参在 8010 上会产生僵尸任务，故在进程内验证** |
 | `test_api_helpers.py` | 18 | `_safe_name`、`_file_kind`（源扩展名 vs 产物 kind）、`_file_size`（源/产物/缺失）、`_find_output`（按名/缺省/两个 404）、`_STATUS_CN` 覆盖 |
 | `test_api_e2e_convert.py` | 2 | **真 OCR 端到端**：1 页样张 → `image2pdf(searchable)` → 双层 PDF（文本层 ≥20 字、texttrace 全 type=3、图像层、metadata）、`/api/boxes` 坐标归一化、预览图、清单、`all.zip`；以及 boxes 键一致性问题 |
+| `test_robustness_errors.py` | 49 | **鲁棒性矩阵**：不存在的源目录/空目录/中文·空格·超长路径、损坏·0 字节·伪装扩展名图片（任务落 error + 中文原因 + 任务级摘要 + **导出日志含文件名/原因** + 队列回落）、输出目录被同名文件占用/不存在盘符、非法 options（dpi/质量/旋转/输出格式/布局/rows/非对象/非 JSON）、分件表 rows 与 total_pages 非法（500→400 回归）、损坏 xlsx、页号空洞·重叠回显、分件非法页号任务收尾、取消/二次提交/删除进行中任务（409）/404、全局 4xx/422 中文 detail、`humanize()` 异常映射单测；含**全部失败 / 部分失败 / 合并模式失败**三条日志回归 |
 
-合计：**471 条用例**（448 passed / 22 failed / 1 xfailed）。
+合计：**548 条用例**（在线 8010：546 passed / 2 failed；2 条失败均为沙箱禁止 `multiprocessing.Pipe` 的 `test_engine_pack` 环境限制，非源码缺陷）。
 
 ### 3.3 缺陷回归用例索引
 

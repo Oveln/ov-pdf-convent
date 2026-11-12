@@ -17,9 +17,11 @@ from fastapi.responses import FileResponse, Response
 from PIL import Image
 
 from .. import settings
+from ..core.errors import humanize
 from ..intake import intakes
 from ..metrics import metrics
-from ..pipeline import TARGETS, pipeline
+from ..pipeline import TARGETS, pipeline, validate_options
+from ..version import APP_VERSION, BUILD_CHANNEL
 
 router = APIRouter(prefix="/api")
 
@@ -54,8 +56,18 @@ async def _save_upload(uf: UploadFile, dest: Path) -> None:
             fh.write(chunk)
 
 
+# /api/system 用：进程级运行信息（本模块导入时间 ≈ 服务启动时间）
+_PROCESS_STARTED_AT = time.strftime("%Y-%m-%d %H:%M:%S")
+_PROCESS_START_TS = time.time()
+
+
 @router.get("/system")
 def system():
+    """健康检查 + 版本可见性：界面状态栏、交付验收、排障都靠它。
+
+    版本号唯一来源是 ``backend/app/version.py`` 的 ``APP_VERSION``（构建时还会与
+    ``desktop/setup.iss`` 的 MyAppVersion 交叉校验）。
+    """
     try:
         import onnxruntime as ort
 
@@ -69,7 +81,13 @@ def system():
     except Exception as exc:  # noqa: BLE001 - 引擎信息不该拖垮 /api/system
         packs = {"error": f"{type(exc).__name__}: {exc}"}
     return {
-        "engine_setting": settings.ENGINE,
+        "app_version": APP_VERSION,
+        "build_channel": BUILD_CHANNEL,
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "pid": os.getpid(),
+        "started_at": _PROCESS_STARTED_AT,
+        "uptime_seconds": round(time.time() - _PROCESS_START_TS, 1),
+        "engine_setting": settings.get_engine_setting(),
         "engine_ready": metrics.engine,
         "device": metrics.device,
         "onnx_providers": ort_providers,
@@ -155,12 +173,14 @@ def engine_mirrors(package: str = "onnxruntime-directml"):
 @router.post("/config")
 def set_config(payload: dict):
     p = (payload or {}).get("output_dir")
+    if p is not None and not isinstance(p, str):
+        raise HTTPException(400, "output_dir 必须是路径文本（例：D:\\OV输出）")
     if not p or not str(p).strip():
         raise HTTPException(400, "output_dir 不能为空")
     try:
         d = settings.set_output_dir(str(p))
     except Exception as e:
-        raise HTTPException(400, f"目录不可用: {e}") from e
+        raise HTTPException(400, f"输出目录不可用：{str(p).strip()}；{humanize(e)}") from e
     return {"output_dir": str(d)}
 
 
@@ -181,15 +201,24 @@ def open_task_folder(tid: str):
     d = Path(t.out_dir)
     if not d.exists():
         raise HTTPException(404, "输出目录不存在")
-    _open_in_explorer(d)
+    try:
+        _open_in_explorer(d)
+    except Exception as e:  # noqa: BLE001 - 打不开资源管理器不该是 500 堆栈
+        raise HTTPException(400, f"无法打开输出文件夹：{humanize(e)}") from e
     return {"ok": True, "path": str(d)}
 
 
 @router.post("/open_output")
 def open_output_dir():
     d = settings.get_output_dir()
-    d.mkdir(parents=True, exist_ok=True)
-    _open_in_explorer(d)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise HTTPException(400, f"输出目录不可用：{d}；{humanize(e)}") from e
+    try:
+        _open_in_explorer(d)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"无法打开输出文件夹：{humanize(e)}") from e
     return {"ok": True, "path": str(d)}
 
 
@@ -199,7 +228,10 @@ def scan_folder_endpoint(payload: dict):
     from ..core import fs as fsmod
 
     body = payload or {}
-    folder = str(body.get("folder") or "").strip()
+    folder = body.get("folder")
+    if folder is not None and not isinstance(folder, str):
+        raise HTTPException(400, "folder 必须是路径文本")
+    folder = str(folder or "").strip()
     if not folder:
         raise HTTPException(400, "folder 不能为空")
     try:
@@ -209,7 +241,7 @@ def scan_folder_endpoint(payload: dict):
     except NotADirectoryError as e:
         raise HTTPException(400, str(e)) from e
     except OSError as e:
-        raise HTTPException(400, f"目录不可读: {e}") from e
+        raise HTTPException(400, f"目录不可读：{humanize(e)}") from e
 
 
 @router.post("/scan/export")
@@ -278,9 +310,12 @@ def _scan_entries(folder: str, recursive: bool) -> tuple[list[tuple[str, Path]],
     except NotADirectoryError as e:
         raise HTTPException(400, str(e)) from e
     except OSError as e:
-        raise HTTPException(400, f"目录不可读: {e}") from e
+        raise HTTPException(400, f"目录不可读：{humanize(e)}") from e
     if not scan["files"]:
-        raise HTTPException(400, "目录里没有可处理的图像/PDF")
+        raise HTTPException(
+            400,
+            "目录里没有可处理的图像/PDF（支持 TIF/TIFF、PDF、PNG、JPG、BMP、WebP）",
+        )
     seen: dict[str, int] = {}
     entries: list[tuple[str, Path]] = []
     for item in scan["files"]:
@@ -312,6 +347,11 @@ async def create_task(
     if not isinstance(opts, dict):
         # 历史缺陷：options="[]"/"null" 会在 _run_task 里 AttributeError → 僵尸任务
         raise HTTPException(400, "options 必须是 JSON 对象")
+    # 选项校验也放在落盘之前：非法 dpi/格式/rows 直接 400，别先收几百 MB 再失败
+    try:
+        validate_options(target, opts)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
     # 分件表校验放在**落盘之前**：否则 400 时已上传的几百 MB 扫描件会残留在
     # data/incoming 里（P3-2）。excel 路径不存在时**不**在这里拦：让任务跑起来失败
@@ -382,6 +422,8 @@ def preview_task(payload: dict):
         raise HTTPException(400, str(e)) from e
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
+    except OSError as e:
+        raise HTTPException(400, f"预览失败：{humanize(e)}") from e
 
 
 @router.get("/tasks/{tid}/log")
@@ -407,10 +449,16 @@ async def create_intake(files: list[UploadFile] | None = File(None)):
         raise HTTPException(400, "没有文件")
     in_dir = settings.DATA_DIR / "incoming" / f"{int(time.time() * 1000)}"
     paths: list[Path] = []
-    for uf in files:
-        dest = in_dir / _safe_name(uf.filename or "file.bin")
-        await _save_upload(uf, dest)
-        paths.append(dest)
+    try:
+        for uf in files:
+            dest = in_dir / _safe_name(uf.filename or "file.bin")
+            await _save_upload(uf, dest)
+            paths.append(dest)
+    except Exception as e:  # noqa: BLE001 - 上传中断：清临时目录并给中文原因
+        import shutil
+
+        shutil.rmtree(in_dir, ignore_errors=True)
+        raise HTTPException(400, f"上传失败：{humanize(e)}") from e
     it = intakes.create(paths)
     return it.summary()
 
@@ -463,15 +511,36 @@ def export_intake(iid: str):
 
 # ---------------- 分件表 ----------------
 
+def _sheet_rows_of(body: dict) -> list:
+    """校验并取出分件表 rows：非数组 / 元素不是对象 → 400 中文（别再 500）。"""
+    rows = body.get("rows")
+    if rows is None:
+        return []
+    if not isinstance(rows, list):
+        raise HTTPException(400, "rows 必须是数组（每行一个对象）")
+    for i, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            raise HTTPException(400, f"分件表第 {i} 行不是对象，请重新导入或填写分件表")
+    return rows
+
+
+def _sheet_total_of(body: dict) -> int:
+    """校验 total_pages：非数字 / 负数 → 400 中文（历史缺陷：int("abc") 直接 500）。"""
+    raw = body.get("total_pages")
+    try:
+        total = int(raw or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(400, f"total_pages 必须是数字，收到：{raw!r}") from None
+    return max(0, total)
+
+
 @router.post("/sheet/validate")
 def sheet_validate(payload: dict):
     """回填起止页/页数/问题码，并给出空洞与重叠区间。"""
     from ..core import sheet as sheetmod
 
     body = payload or {}
-    rows = body.get("rows") or []
-    total = int(body.get("total_pages") or 0)
-    return sheetmod.resolve_rows(rows, total)
+    return sheetmod.resolve_rows(_sheet_rows_of(body), _sheet_total_of(body))
 
 
 @router.post("/sheet/parse")
@@ -483,8 +552,8 @@ async def sheet_parse(file: UploadFile = File(...)):
     await _save_upload(file, tmp)
     try:
         rows = sheetmod.read_sheet_xlsx(tmp)
-    except Exception as e:
-        raise HTTPException(400, f"分件表解析失败: {e}") from e
+    except Exception as e:  # noqa: BLE001 - 损坏/加密/非 xlsx 一律给中文原因
+        raise HTTPException(400, f"分件表解析失败：{humanize(e)}") from e
     finally:
         tmp.unlink(missing_ok=True)
     return {"rows": rows}
@@ -496,8 +565,8 @@ def sheet_export(payload: dict):
     from ..core import sheet as sheetmod
 
     body = payload or {}
-    rows = body.get("rows") or []
-    total = int(body.get("total_pages") or 0)
+    rows = _sheet_rows_of(body)
+    total = _sheet_total_of(body)
     columns = str(body.get("columns") or "sheet")
     if columns not in ("sheet", "catalog"):
         columns = "sheet"
@@ -505,7 +574,11 @@ def sheet_export(payload: dict):
     if not filename.lower().endswith(".xlsx"):
         filename += ".xlsx"
     out = _tmp_path(filename)
-    sheetmod.write_sheet_xlsx(rows, out, total_pages=total, columns=columns)
+    try:
+        sheetmod.write_sheet_xlsx(rows, out, total_pages=total, columns=columns)
+    except Exception as e:  # noqa: BLE001
+        out.unlink(missing_ok=True)
+        raise HTTPException(400, f"导出分件表失败：{humanize(e)}") from e
     return _xlsx_response(out, filename)
 
 
@@ -707,8 +780,8 @@ def preview(tid: str, file: str | None = None, page: int = 0, dpi: int = 120):
             buf = io.BytesIO()
             img.save(buf, "PNG")
             return Response(buf.getvalue(), media_type="image/png")
-        raise HTTPException(400, f"该输出类型不支持预览: {o['kind']}")
+        raise HTTPException(400, f"该输出类型不支持预览：{o['kind']}（可下载后查看）")
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(500, f"预览失败: {e}") from e
+    except Exception as e:  # noqa: BLE001 - 文件被占用/损坏：给中文可操作提示
+        raise HTTPException(500, f"预览失败：{humanize(e)}") from e

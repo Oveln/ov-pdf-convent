@@ -6,7 +6,8 @@ import { Toaster } from '@/components/ui/sonner'
 import { AppShell } from '@/components/shell/AppShell'
 import type { NavKey } from '@/components/shell/nav'
 import { api } from '@/lib/api'
-import type { MetricsSnap, TaskSummary } from '@/lib/types'
+import { friendlyError } from '@/lib/errors'
+import type { MetricsSnap, SystemInfo, TaskSummary } from '@/lib/types'
 import { ConvertPage } from '@/pages/ConvertPage'
 import { HelpPage } from '@/pages/HelpPage'
 import { ResultsPage } from '@/pages/ResultsPage'
@@ -36,6 +37,7 @@ export default function App() {
 
   const go = (k: NavKey) => setNav(k)
   const [metrics, setMetrics] = useState<MetricsSnap | null>(null)
+  const [sys, setSys] = useState<SystemInfo | null>(null)
   const [tasks, setTasks] = useState<TaskSummary[]>([])
   const [focusTask, setFocusTask] = useState<string | undefined>(undefined)
   const [outDir, setOutDir] = useState('')
@@ -73,6 +75,7 @@ export default function App() {
         })
         .catch(() => {})
       api.metrics().then(setMetrics).catch(() => {})
+      api.system().then(setSys).catch(() => {})
       api
         .getConfig()
         .then((c) => setOutDir(c.output_dir))
@@ -128,7 +131,12 @@ export default function App() {
                 },
               )
             } else if (prev && prev.status !== 'error' && d.status === 'error') {
-              toast.error(`任务失败：${d.id}（详情见任务队列）`, { duration: 8000 })
+              const reason = (d.error || '').trim()
+              toast.error(`任务失败：${reason || d.id}`, {
+                description: reason ? '完整日志可在任务队列导出；' : '详情见任务队列或导出日志；',
+                action: { label: '查看任务队列', onClick: () => setNav('tasks') },
+                duration: 12000,
+              })
             }
           }
         } catch {
@@ -151,11 +159,21 @@ export default function App() {
 
   const running = tasks.filter((t) => t.status === 'running' || t.status === 'queued').length
 
+  /** 版本展示：后端 /api/system 的 app_version；字段缺失（老版本/接口异常）显示「开发版」 */
+  const version = (sys?.app_version ?? '').trim()
+  const versionLabel = version || '开发版'
+  const channel = (sys?.build_channel ?? '').trim()
+  const versionTitle = [
+    version ? `版本 ${version}${channel && channel !== 'stable' ? `（${channel}）` : ''}` : '源码运行（开发版）',
+    sys?.frozen ? '打包版' : '源码运行',
+    '更新方式：本软件离线运行，不联网检查更新。安装版运行新版安装包覆盖安装即可（保留设置与输出）；绿色版退出后解压新包覆盖旧目录。',
+  ].join('；')
+
   const openOutput = async () => {
     try {
       await api.openOutputDir()
-    } catch {
-      toast.error('打开输出文件夹失败')
+    } catch (e) {
+      toast.error(`打开输出文件夹失败：${friendlyError(e)}`)
     }
   }
 
@@ -212,6 +230,10 @@ export default function App() {
         }
         statusRight={
           <>
+            <span className="text-muted-foreground shrink-0 cursor-help" title={versionTitle}>
+              版本 <b className="text-foreground font-medium">{versionLabel}</b>
+            </span>
+            <span className="text-border">|</span>
             <span className="max-w-[42vw] truncate" title={outDir}>
               输出：{outDir || '读取中…'}
             </span>
@@ -228,6 +250,7 @@ export default function App() {
             onOutputDirChange={setOutDir}
             onSubmitted={() => go('tasks')}
             onOpenResults={goResults}
+            onOpenHelp={() => go('help')}
           />
         )}
         {nav === 'convert' && (
@@ -237,6 +260,7 @@ export default function App() {
             onOutputDirChange={setOutDir}
             onSubmitted={() => go('tasks')}
             onOpenResults={goResults}
+            onOpenHelp={() => go('help')}
           />
         )}
         {nav === 'tasks' && (
@@ -244,7 +268,14 @@ export default function App() {
         )}
         {nav === 'results' && <ResultsPage tasks={tasks} focusTaskId={focusTask} />}
         {nav === 'settings' && <SettingsPage />}
-        {nav === 'help' && <HelpPage />}
+        {nav === 'help' && (
+          <HelpPage
+            appVersion={version}
+            buildChannel={channel}
+            frozen={!!sys?.frozen}
+            onOpenOutput={openOutput}
+          />
+        )}
       </AppShell>
       {/* 右下角：toast 放上面（top-center）会盖住路径输入框与工具条 */}
       <Toaster richColors position="bottom-right" />

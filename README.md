@@ -2,13 +2,18 @@
 
 TIFF / PNG / JPG / 双层 PDF（可搜索 PDF）互转，**外加档案场景的分件合并**。本地 Web 工具，批量处理、流水线架构，面向非技术用户（应用内含使用帮助与《[用户操作手册](docs/手册/用户操作手册.md)》）。
 
+**当前交付版本：1.1.0（Windows 10/11 64 位）**。交付物为安装包或绿色版压缩包，解压/安装即用、无需联网。
+交付状态、产物校验与验收证据见 [`docs/交付/`](docs/交付/README.md)；更新/回滚与交付包逐文件说明见
+[`docs/交付/交付包目录说明.md`](docs/交付/交付包目录说明.md)。
+
 ## 三个入口
 
 | 入口 | 适合谁 | 怎么用 |
 |---|---|---|
 | **源码方式** | 开发 / 维护 / 排障 | 双击根目录 **`启动.bat`**（独立窗口）或 **`启动-浏览器版.bat`**（浏览器打开 `http://127.0.0.1:8000`）。首次运行自动装运行环境（需联网、需先装 [uv](https://docs.astral.sh/uv/)），之后离线可用 |
-| **绿色版** | 客户现场、不想装 | 把 **`release\green\OV双层PDF转换器\` 整个目录**拷到目标机器（onedir 包，exe 不能单独拷），双击根目录 **`启动-绿色版.bat`** 或目录内 `OV双层PDF转换器.exe` |
-| **安装包** | 正式分发 | 运行 `release\installer\OV双层PDF转换器_Setup_1.0.0.exe`，按用户装到 `%LOCALAPPDATA%\Programs`，免管理员/UAC |
+| **绿色版** | 客户现场、不想装 | 把 **`release\green\OV双层PDF转换器\` 整个目录**拷到目标机器（onedir 包，exe 不能单独拷），双击根目录 **`启动-绿色版.bat`** 或目录内 `OV双层PDF转换器.exe`；分发用 `release\green\OV双层PDF转换器_1.1.0.zip`，解压即用 |
+| **安装包** | 正式分发 | 运行 `release\installer\OV双层PDF转换器_Setup_1.1.0.exe`，简体中文向导，按用户装到 `%LOCALAPPDATA%\Programs`，免管理员/UAC；同 AppId 新版覆盖升级 |
+
 
 macOS / Linux 用根目录的 `start.sh` / `start-browser.sh` / `diagnose.sh`（见[快速开始](#快速开始)）。
 
@@ -21,10 +26,13 @@ macOS / Linux 用根目录的 `start.sh` / `start-browser.sh` / `diagnose.sh`（
 | `backend/scripts/` | 开发与验收脚本（分类索引见 [`backend/scripts/README.md`](backend/scripts/README.md)，**不要搬动**） | ✅ 入库 |
 | `backend/data/` | **运行时数据**：`config.json`（用户设置）、已装引擎包、输入暂存与输出、样张、测试产物 | ❌ 不入库（gitignore），可再生 |
 | `frontend/` | React + Vite 前端源码 | ✅ 入库 |
-| `frontend/dist/` | 前端构建产物（由后端单端口托管） | ❌ 可再生（`pnpm build`） |
-| `desktop/` | 桌面形态：`launcher.py`（平台感知启动器）、`ov-pdf-convert.spec`、`setup.iss`、`build_release.py`、图标 | ✅ 入库 |
-| `tests/backend/` `tests/ui/` | pytest 后端测试、Playwright 模拟点击测试 | ✅ 入库（`tests/.artifacts/` 除外） |
+| `frontend/dist/` | 前端构建产物（由后端单端口托管） | ❌ 可再生（`pnpm build` / 受限环境 `pnpm run build:native`） |
+| `desktop/` | 桌面形态：`launcher.py`（平台感知启动器、`--version` / `--diagnose` / `--server-only`）、`ov-pdf-convert.spec`、`setup.iss`、`build_release.py`、图标、简体中文安装器语言文件 | ✅ 入库 |
+| `desktop/languages/` | 安装器简体中文语言文件（随源码分发，避免依赖本机 Inno Setup 安装目录） | ✅ 入库 |
+| `tests/backend/` `tests/ui/` `tests/delivery/` | pytest 后端测试、Playwright 模拟点击测试、交付包独立验收脚本 | ✅ 入库（`tests/.artifacts/` 除外） |
 | `docs/` | 全部文档，索引见 [`docs/README.md`](docs/README.md)；截图在 `docs/img/` | ✅ 入库 |
+| `docs/交付/` | **交付文档**：项目现状与架构（图+表）、交付包目录说明/更新机制、交付验收报告 | ✅ 入库 |
+
 | `build/` | **构建中间产物**（PyInstaller work 目录等，`build_release.py` 自动生成） | ❌ 不入库，可再生 |
 | `release/` | **交付包**：`installer/` 安装包、`green/` 绿色版目录与 zip | ❌ 不入库，由 `build_release.py` 生成 |
 | `logs/` | 源码模式运行日志（`app.log` / `crash.log` / `diagnose.txt`，首次排障时生成） | ❌ 不入库 |
@@ -62,7 +70,7 @@ bash diagnose.sh       # 诊断：环境/端口/依赖导入情况写入 logs/di
 
 分件合并的选项按参考软件补全：5 个列位置（案卷级档号/文件级档号/页号/题名/自定义各在第几列）、终止页号分隔符、
 保持文件夹结构、加文件夹名为前缀+连接符、跳过合并文件、合并覆盖、生成元数据。
-（「89 数码专用分件合并模式」已于 2026-11-05 按客户要求前后端整体移除，配置项仍接受但不再生效。）
+（「89 数码专用分件合并模式」已于 2026-11-05 按客户要求前后端整体移除，代码中已无相关实现。）
 详见 [`docs/对标与对齐/操作流对齐-云鼎兰台.md`](docs/对标与对齐/操作流对齐-云鼎兰台.md)。
 
 ### 分件表（客户既有格式）
@@ -85,7 +93,7 @@ bash diagnose.sh       # 诊断：环境/端口/依赖导入情况写入 logs/di
 浏览器 React（列表式界面：分件 / 转换 / 任务 / 结果 / 设置 / 帮助）
    │ REST + WebSocket
 FastAPI（单端口 8000，生产托管前端静态文件）
-   │ CPU 池(6T) + OCR 锁
+   │ CPU 池(6) + 编排池(3) + OCR 单锁
 raster(Pillow) → ocr(rapidocr PP-OCRv6 · 可插拔引擎包，默认 CPU) → searchable(PyMuPDF 双层组装) → render(PDF→图)
 ```
 
@@ -122,17 +130,40 @@ uv sync                                                   # 首次：Python 3.12
 
 产物（均在 `release/`，不入库）：
 
-- `release\green\OV双层PDF转换器\` —— 绿色版 onedir 文件夹（**整个目录一起用**，含 `_internal`）
-- `release\green\OV双层PDF转换器_1.0.0.zip` —— 绿色版压缩包
-- `release\installer\OV双层PDF转换器_Setup_1.0.0.exe` —— **安装包（分发用）**
+- `release\green\OV双层PDF转换器\` —— 绿色版 onedir 文件夹（**整个目录一起用**，含 `_internal`、`使用说明-先读我.txt`、`交付包目录说明.md`）
+- `release\green\OV双层PDF转换器_1.1.0.zip` —— 绿色版压缩包（解压即用）
+- `release\installer\OV双层PDF转换器_Setup_1.1.0.exe` —— **安装包（分发用，简体中文向导）**
+- `release\README.md` —— 交付说明（由 `desktop/README-release.md` 模板 + 本次构建真实数据生成）
 
 依赖与约定：
 
 - 前端构建需 Node + pnpm（`frontend/`）；应用打包与安装包需 PyInstaller（dev 依赖组）与 **Inno Setup 6**（`winget install JRSoftware.InnoSetup`，或装到 `%LOCALAPPDATA%\Programs\Inno Setup 6\`，也认环境变量 `ISCC`）。
 - **交付包必须在 Windows 上构建**（PyInstaller 产物与 Inno 安装包都面向 Windows；脚本在非 Windows 上会给出警告）。
-- 构建中间产物写 `build/pyinstaller/`（可再生）；版本号在 `desktop/setup.iss` 的 `MyAppVersion` 处修改。
-- 安装包行为：按用户安装（免管理员/免 UAC，装到 `%LOCALAPPDATA%\Programs`）；同 AppId **新版直接覆盖升级旧版**（升级前自动关闭运行中的实例）；创建开始菜单/桌面快捷方式与应用和功能卸载项。
+- 构建中间产物写 `build/pyinstaller/`（可再生）。**版本号有两处且必须一致**：`desktop/setup.iss` 的 `MyAppVersion`（产物文件名/安装器版本）与 `backend/app/version.py` 的 `APP_VERSION`（界面/`--version`/`--diagnose`/`/api/system`）；构建开始时会交叉校验，不一致直接中文报错退出。
+- 中文交付源文件（`setup.iss`、`安装前必读.txt`、`使用说明-先读我.txt`、`languages\ChineseSimplified.isl`）必须是 **UTF-8 with BOM**，否则 Inno Setup/记事本按 ANSI 解析会乱码；构建前会校验。
+- 安装包行为：按用户安装（免管理员/免 UAC，装到 `%LOCALAPPDATA%\Programs`）；简体中文向导 + 安装前《安装前必读》；同 AppId **新版直接覆盖升级旧版**（升级前自动关闭运行中的实例，保留 `data/`）；创建开始菜单/桌面快捷方式（默认勾选）与应用和功能卸载项。
+- 受限环境（沙箱/安全软件禁止 Node 管道子进程）下 Vite 会报 `spawn EPERM`，构建脚本自动回退 `pnpm run build:native`（Vite `--configLoader native`），无需手工处理。
 - 前端为兼容构建：`browserslist`（chrome/edge/firefox 90+、safari 14+）+ lightningcss 降级（oklch→rgb、@layer 展开）——老浏览器也能正常显示。
+- 详细构建/校验/回滚/逐文件说明见 [`docs/交付/交付包目录说明.md`](docs/交付/交付包目录说明.md)。
+
+
+## 更新机制（交付后如何发新版）
+
+本软件**离线运行，不做联网自动更新**；更新 = 换新版本的安装包/绿色包，程序目录与用户数据分离。
+
+| 形态 | 更新方式 | 数据是否保留 |
+|---|---|---|
+| 安装版 | 关闭程序，直接运行新版 `OV双层PDF转换器_Setup_<新版本>.exe`；AppId 固定，原地覆盖安装（安装前自动结束旧实例） | ✅ `data/`（设置、输出目录、引擎配置）、`logs/` 保留 |
+| 绿色版 | 关闭程序，把新 zip 解压到旧 `OV双层PDF转换器` 文件夹所在位置，覆盖/合并同名文件（zip 内不含 `data/`，天然保留设置） | ✅ 旧 `data/`、`logs/` 不动 |
+| 回滚 | 重新安装上一版安装包，或换回上一版绿色目录；`data/config.json` 向后兼容 | ✅ 同一份 `data/` 继续用 |
+
+发版流程（维护者）：
+
+1. 改版本号两处并保持一致：`desktop/setup.iss` 的 `MyAppVersion`、`backend/app/version.py` 的 `APP_VERSION`；
+2. 跑 `desktop/build_release.py` 全量构建（脚本自动校验版本、BOM、前端产物、zip 结构、运行残留）；
+3. 按 [`docs/交付/交付包目录说明.md`](docs/交付/交付包目录说明.md) 做产物校验（SHA256、`--diagnose`、`--server-only` + `/api/system` 版本）；
+4. 交付给用户：安装包（推荐）或绿色版 zip；旧版本安装包/绿色包保留至少一份用于回滚；
+5. 升级/回滚/排障细节与逐文件说明见上述交付包目录说明，验收证据见 [`docs/交付/交付验收报告.md`](docs/交付/交付验收报告.md)。
 
 ## 运行
 
@@ -179,7 +210,7 @@ pnpm dev        # http://localhost:5173，/api 与 /ws 自动代理到 8000
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| 双击后弹出标题为 **Error** 的小窗（或什么都没有） | onedir 包缺 `_internal`：只把 exe 拷出来 / 点到了构建中间目录里的 exe | 用完整文件夹里的 exe（绿色版 `release\green\OV双层PDF转换器\`、或安装目录），或双击根目录 **`启动-绿色版.bat`** |
+| 双击后弹出标题为 **Error** 的小窗，正文 `Failed to load Python DLL ... python312.dll` | onedir 包缺 `_internal`：只把 exe 拷出来 / 点到了构建中间目录里的 exe（PyInstaller 启动器在 Python 启动前就找不到运行库，所以没有中文提示） | 用完整文件夹里的 exe（绿色版 `release\green\OV双层PDF转换器\`、或安装目录），或双击根目录 **`启动-绿色版.bat`** |
 | 窗口开在看不见的地方 | 多显示器，窗口被放到副屏 | 已在启动器里固定居中到主屏 |
 | 双击没反应、也没有窗口 | 服务起不来 / 端口被占 / 安全软件拦截 | 双击 **`诊断.bat`**（macOS/Linux 用 `bash diagnose.sh`），把弹窗内容或 `logs\diagnose.txt` 发回；失败时启动器也会弹窗并写 `logs\crash.log` |
 
@@ -192,6 +223,9 @@ pnpm dev        # http://localhost:5173，/api 与 /ws 自动代理到 8000
 - pywebview 同样用系统 WebView2，纯 Python，直接进现有流水线，增量约 2MB，窗口体验与 Electron 基本一致。
 
 ## 主要接口
+
+> 下表是日常集成/排障最常用的接口；完整 **34 个 REST + 1 个 WebSocket** 契约见
+> [`docs/交付/项目现状与架构.md`](docs/交付/项目现状与架构.md#7-rest-与-websocket-接口)。
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
@@ -220,26 +254,38 @@ pnpm dev        # http://localhost:5173，/api 与 /ws 自动代理到 8000
 
 ```powershell
 cd backend
-# 一、后端单元 + 接口集成（pytest，485 用例，约 10s；81 条接口用例需在线服务，未起服务时跳过）
-#     需先起服务：backend> .\.venv\Scripts\python.exe -m uvicorn app.main:app --port 8010
+# 一、后端单元 + 接口集成（pytest：1.1.0 交付基线 546 passed / 2 环境失败 / 0 skipped，约 24s）
+#     81 条接口用例需要在线服务（默认 8010）；未起服务时这部分跳过。
+#     先另开窗口起服务：backend> .\.venv\Scripts\python.exe -m uvicorn app.main:app --port 8010
 .\.venv\Scripts\python.exe -m pytest tests/backend -q
+#     受限环境（沙箱/安全软件禁止命名管道、0700 临时目录不可写）用启动器：
+$env:OV_QA_TMPDIR="D:\projects\ov-pdf-convent\.tmp\qa"
+.\.venv\Scripts\python.exe tests\run_backend_pytest.py -q
+#     2 条 engine_pack Pipe 用例在受限环境会失败（WinError 5）——环境限制，正常桌面机应全过。
 
-# 二、模拟真人点击（Playwright + 系统 Edge，59 用例，约 120s；--only h 只跑引擎管理）
+# 二、模拟真人点击（Playwright + 系统 Edge，59 用例设计规模，约 120s；--only h 只跑引擎管理）
 .\.venv\Scripts\python.exe tests\ui\run_all.py
 
-# 三、既有端到端脚本（对 8010；OV_BASE 可指向 8000 的打包版）
-uv run python scripts\make_samples.py        # 造样张（中文 PNG/JPG + 双页 G4 TIFF）
-uv run python scripts\test_sheet.py          # 分件表解析/校验/导出单测（含客户模板）
-uv run python scripts\e2e.py                 # 端到端 9 用例（文本层/批量/合并/落盘/zip）
-uv run python scripts\e2e_split.py           # 分件合并端到端：40 页 → 12 件 / 3 卷 / 卷内目录
-uv run python scripts\e2e_align.py           # 操作流对齐验收：扫目录 / 直接合并 / 列号 / 预览 / 日志（87 项断言）
-uv run python scripts\e2e_rotate.py          # 旋转/判向矩阵（42 项断言）
-uv run python scripts\verify_alignment.py    # 文本层字符级对齐量化验证
-uv run python scripts\bench.py               # CPU 基准
+# 三、端到端脚本（对 8010；OV_BASE 可指向 8000 的打包版或绿色版 --server-only 实例）
+.\.venv\Scripts\python.exe scripts\make_samples.py   # 造样张（中文 PNG/JPG + 双页 G4 TIFF）
+.\.venv\Scripts\python.exe scripts\test_sheet.py     # 分件表解析/校验/导出单测（含客户模板）
+.\.venv\Scripts\python.exe scripts\e2e.py            # 端到端（文本层/批量/合并/落盘/zip）
+.\.venv\Scripts\python.exe scripts\e2e_convert.py    # 转换矩阵（1.1.0 基线 40/40）
+.\.venv\Scripts\python.exe scripts\e2e_split.py      # 分件合并：40 页 → 12 件 / 3 卷 / 卷内目录
+.\.venv\Scripts\python.exe scripts\e2e_naming.py     # 命名契约（1.1.0 基线 38/38）
+.\.venv\Scripts\python.exe scripts\e2e_align.py      # 操作流对齐（87 项断言）
+.\.venv\Scripts\python.exe scripts\e2e_rotate.py     # 旋转/判向矩阵（42 项断言）
+.\.venv\Scripts\python.exe scripts\verify_alignment.py  # 文本层字符级对齐量化验证
+.\.venv\Scripts\python.exe scripts\bench.py          # CPU 基准
+
+# 四、交付包独立验收（安装/升级/卸载/绿色版/错误路径；详见 tests/delivery/）
+.\.venv\Scripts\python.exe tests\delivery\run_acceptance.py --help
 ```
 
 - 全部脚本（25 个）的用途与命令按分组整理在 [`backend/scripts/README.md`](backend/scripts/README.md)。
-- 测试报告与证据见 [`docs/README.md`](docs/README.md) 的「测试报告」分组。
+- 测试报告与证据见 [`docs/README.md`](docs/README.md) 的「测试报告」分组；1.1.0 交付验收见
+  [`docs/交付/交付验收报告.md`](docs/交付/交付验收报告.md)。
+
 
 ## 引擎路线
 
@@ -249,7 +295,7 @@ uv run python scripts\bench.py               # CPU 基准
 | 档位 | 状态 | 说明 |
 |---|---|---|
 | CPU（PP-OCRv6, rapidocr v3） | ✅ 默认 + 兜底 | 端到端 ≈650ms/页（含解码/组装）；det 1280/max + rec batch16。`runtimes/builtin-cpu` |
-| **DirectML**（`runtimes/win-x64-amd-dml`） | ✅ 已实装（ORT 1.24.4） | 走 DX12，AMD/Intel/NVIDIA 通吃；实测 OCR 88ms/页 vs CPU 233ms/页，端到端 586 vs 652ms/页（7900XTX）。装好即可用，换 GPU 只换这个目录 |
+| **DirectML**（`runtimes/win-x64-amd-dml`） | 🧩 适配器已实装，运行库需另装 | 走 DX12，AMD/Intel/NVIDIA 通吃；实测 OCR 88ms/页 vs CPU 233ms/页，端到端 586 vs 652ms/页（7900XTX）。交付包只带 manifest+adapter，在「设置 → 引擎」或 `POST /api/engines/install` 装 onnxruntime-directml 后可用；换 GPU 只换这个目录 |
 | WebGPU / ROCm / Vulkan / CUDA | 🧩 同一契约待接入 | 新增后端=加目录+写 `adapter.py`，宿主零改动 |
 
 ```powershell
@@ -287,22 +333,30 @@ cd backend
 | `OV_DATA_DIR` | backend/data | 输入暂存与输出目录 |
 
 窗口相关：`OV_WINDOW_MODE=auto|webview|app|browser`、`OV_PORT`（默认 8000）。
+排障/自动化：`--server-only`（或 `OV_WINDOW_MODE=none`）只起本地服务、不开窗口/托盘，阻塞到进程结束；
+`--version` 打印版本；`--diagnose` 生成 `logs\diagnose.txt`。打包版的实际窗口模式与降级结果写在 `logs\app.log`。
 
 ## 已知边界
 
-- 结果预览仅支持 PDF 输出（图像输出直接下载）
+- 结果预览支持 PDF 与常见图像（PNG/JPG/TIFF/BMP/WebP）缩略图；不支持的格式可下载后查看
 - OCR 当前为 PP-OCRv6 small（rapidocr v3 内置模型）；更高精度档位（server 大模型/VL）按引擎适配器同一接口扩展
 - 分件合并的「本卷页数」在末行未给显式区间时按总页数推算；页流与分件表不匹配时会在界面标空洞/重叠，请先修正分件表再执行
 - 卷合并只在同卷 ≥2 件时产出（单件卷合并没有意义）
 - 单批建议 ≤100 文件；多页 TIFF 超 500 帧自动截断保护
 - macOS/Linux 入口尚未实机验证；原生窗口只在 Windows（WebView2）生效，POSIX 自动降级默认浏览器；绿色版/安装包目前只有 Windows 构建
+- 安装版/绿色版均为**当前用户**安装/运行：多用户共用一台电脑时各自一份数据；卸载不删 `data/`、`logs/`（有意保留设置）
+- 安装器的注册表/开始菜单/快捷方式行为需在普通桌面会话验收；受限容器（低完整性/禁止注册表写入）里安装会失败并回滚，属环境限制，见验收报告
 
 ## 文档
 
 | 文档 | 内容 |
 |---|---|
+| [`docs/交付/README.md`](docs/交付/README.md) | **交付文档索引**：项目现状/架构、交付包目录与更新机制、交付验收报告 |
+| [`docs/交付/项目现状与架构.md`](docs/交付/项目现状与架构.md) | 项目现状、架构图、模块地图、核心流程、接口、**外部依赖图与依赖清单** |
+| [`docs/交付/交付包目录说明.md`](docs/交付/交付包目录说明.md) | **交付包逐文件说明**、数据/日志位置、安装/覆盖升级/卸载、绿色版更新、版本修改与构建、回滚、校验排障 |
+| [`docs/交付/交付验收报告.md`](docs/交付/交付验收报告.md) | 1.1.0 交付验收：安装/升级/卸载、绿色版、功能、错误路径、SHA256 与证据 |
 | [`docs/README.md`](docs/README.md) | **文档总索引**（按角色 / 按主题） |
-| [`docs/手册/用户操作手册.md`](docs/手册/用户操作手册.md) | 面向使用者：打开软件 / 批量合并 / 通用转换 / 任务结果 / 设置 / 常见问题 |
+| [`docs/手册/用户操作手册.md`](docs/手册/用户操作手册.md) | 面向使用者：第一次使用三步 / 批量合并 / 通用转换 / 任务结果 / 版本更新 / 常见问题 |
 | [`docs/设计/分件合并设计.md`](docs/设计/分件合并设计.md) | 分件合并设计契约：数据模型 / API 契约 / 视觉规范 / 模块地图 |
 | [`docs/设计/可插拔引擎-设计.md`](docs/设计/可插拔引擎-设计.md) | 引擎包机制、DirectML/CPU 实测、批处理结论、路线图 |
 | [`docs/设计/转换输出选项设计-20261110.md`](docs/设计/转换输出选项设计-20261110.md) | PDF→图片「逐页落盘 vs ZIP」的决策与实施结果 |

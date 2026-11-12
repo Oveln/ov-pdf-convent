@@ -45,12 +45,22 @@ export interface MetricsSnap {
 }
 
 export interface SystemInfo {
+  /** 版本号（唯一来源 backend/app/version.py）；老版本/接口异常时可能缺失 */
+  app_version?: string
+  /** stable / dev 等渠道 */
+  build_channel?: string
+  /** 是否打包态（安装版/绿色版为 true，源码运行为 false） */
+  frozen?: boolean
+  pid?: number
+  started_at?: string
+  uptime_seconds?: number
   engine_setting: string
   engine_ready: string
   device: string
   onnx_providers: string[]
   cpu_workers: number
   default_dpi: number
+  engine_packs?: unknown
 }
 
 export interface BoxLine {

@@ -22,12 +22,16 @@
     # 只构建绿色版，不装 Inno Setup 的机器也能用
     python desktop/build_release.py --skip-installer
 
-产物（版本号取自 ``desktop/setup.iss`` 的 ``MyAppVersion``，不在此处重复硬编码）::
+产物（版本号取自 ``desktop/setup.iss`` 的 ``MyAppVersion``，且必须与
+``backend/app/version.py`` 的 ``APP_VERSION`` 一致，构建前会交叉校验）::
 
     release/installer/OV双层PDF转换器_Setup_<版本>.exe    Inno Setup 安装包
     release/green/OV双层PDF转换器/                        PyInstaller onedir 绿色版目录
     release/green/OV双层PDF转换器_<版本>.zip              整个绿色版目录的压缩包（可直接分发）
     release/README.md                                     交付说明
+
+绿色版根目录（exe 同级）会放入 ``使用说明-先读我.txt``：模板是 ``desktop/使用说明-先读我.txt``，
+构建前校验编码与关键内容，随后随 zip 和安装包一起分发。
 
 构建中间产物统一放 ``build/pyinstaller/``（PyInstaller workpath + 构建缓存），可留可删。
 ``release/README.md`` 由 ``desktop/README-release.md`` 模板 + 本次构建的真实版本/大小/时间生成。
@@ -63,6 +67,34 @@ PYI_CACHE = WORKPATH / "cache"
 # 交付说明：模板随源码入库，构建时把版本/大小/时间渲染成 release/README.md
 README_TEMPLATE = DESKTOP / "README-release.md"
 RELEASE_README = RELEASE / "README.md"
+
+# 版本号第二来源（程序内显示）：必须与 setup.iss 的 MyAppVersion 一致，构建前交叉校验
+VERSION_PY = ROOT / "backend" / "app" / "version.py"
+
+# 首次使用说明：模板随源码入库，构建时复制到绿色版根目录（exe 同级）→ 随 zip/安装包分发
+GUIDE_TEMPLATE = DESKTOP / "使用说明-先读我.txt"
+GUIDE_NAME = "使用说明-先读我.txt"
+GUIDE_REQUIRED_MARKERS = (
+    "怎么打开",
+    "第一步做什么",
+    "结果在哪里",
+    "打不开",
+    "版本与更新",
+    "不要只把",
+    "_internal",
+    "整个文件夹",
+)
+
+# 安装前必读（InfoBeforeFile，嵌入安装包；必须 UTF-8 with BOM，否则中文按 ANSI 解析会乱码）
+INFO_BEFORE_NAME = "安装前必读.txt"
+INFO_BEFORE_TEMPLATE = DESKTOP / INFO_BEFORE_NAME
+
+# 简体中文语言文件（[Languages] 的相对路径以 .iss 所在目录为基准）
+ISL_FILE = DESKTOP / "languages" / "ChineseSimplified.isl"
+
+# 交付目录/更新/回退说明：构建时复制到绿色版根目录，用户与技术支持可在包内直接查阅
+DELIVERY_DOC = ROOT / "docs" / "交付" / "交付包目录说明.md"
+DELIVERY_DOC_NAME = "交付包目录说明.md"
 
 TOTAL_STEPS = 4
 _STARTED = time.time()
@@ -195,12 +227,108 @@ def read_iss_defines() -> dict:
     """从 setup.iss 读 #define：版本号 / 应用名 / 可执行文件名以该文件为唯一来源。"""
     if not SETUP_ISS.is_file():
         fail(f"找不到安装脚本：{SETUP_ISS}")
-    text = SETUP_ISS.read_text(encoding="utf-8-sig")
+    raw = SETUP_ISS.read_bytes()
+    if not raw.startswith(b"\xef\xbb\xbf"):
+        fail(
+            f"desktop/setup.iss 不是 UTF-8 with BOM：{SETUP_ISS}\n"
+            "  Inno Setup 会把没有 BOM 的脚本按 ANSI（本机代码页）解析，中文字符串会乱码或编译异常。\n"
+            "  处理：用编辑器「另存为 → UTF-8 with BOM」保存后重试。"
+        )
+    text = raw.decode("utf-8-sig")
     defines = dict(re.findall(r'^\s*#define\s+(\w+)\s+"([^"]*)"', text, re.MULTILINE))
     missing = [k for k in ("MyAppName", "MyAppVersion", "MyAppExeName") if not defines.get(k)]
     if missing:
         fail(f"desktop/setup.iss 缺少定义：{', '.join(missing)}（期望形如 #define MyAppVersion \"1.0.0\"）")
     return defines
+
+
+def check_delivery_sources() -> None:
+    """构建前置校验：与中文显示相关的源文件必须是 UTF-8 with BOM，且安装脚本配置齐全。
+
+    原因：Inno Setup 编译器与 InfoBeforeFile 的 txt 在不带 BOM 时会按 ANSI（中文机器为
+    GBK/936）解析，UTF-8 中文要么乱码、要么直接编译报错；.isl 语言文件同理。
+    """
+    targets = (
+        ("安装脚本", SETUP_ISS),
+        ("安装前必读", INFO_BEFORE_TEMPLATE),
+        ("首次使用说明", GUIDE_TEMPLATE),
+        ("简体中文语言文件", ISL_FILE),
+    )
+    for label, path in targets:
+        if not path.is_file():
+            fail(
+                f"找不到{label}：{path}\n"
+                "  该文件是交付包中文体验的必需文件，请从仓库恢复后重试。"
+            )
+        if not path.read_bytes().startswith(b"\xef\xbb\xbf"):
+            fail(
+                f"{label}不是 UTF-8 with BOM：{path}\n"
+                "  Inno Setup / 记事本会把无 BOM 文件按 ANSI（本机代码页）解析，中文会成乱码。\n"
+                "  处理：用编辑器「另存为 → UTF-8 with BOM」保存后重试。"
+            )
+
+    isl_text = ISL_FILE.read_text(encoding="utf-8-sig")
+    for marker in ("[LangOptions]", "LanguageName="):
+        if marker not in isl_text:
+            fail(f"简体中文语言文件内容不完整，缺少 {marker}：{ISL_FILE}")
+
+    iss_text = SETUP_ISS.read_text(encoding="utf-8-sig")
+    if not re.search(r"^\[Languages\]\s*$", iss_text, re.MULTILINE):
+        fail("desktop/setup.iss 缺少 [Languages] 段：安装向导会退回英文界面。")
+    if "ChineseSimplified.isl" not in iss_text:
+        fail("desktop/setup.iss 的 [Languages] 没有引用 ChineseSimplified.isl：简体中文向导会失效。")
+    match = re.search(r"^InfoBeforeFile\s*=\s*(.+?)\s*$", iss_text, re.MULTILINE)
+    if not match:
+        fail(f"desktop/setup.iss 缺少 InfoBeforeFile={INFO_BEFORE_NAME}（安装前必读页）。")
+    declared = match.group(1).strip().replace("/", "\\")
+    if declared != INFO_BEFORE_NAME:
+        fail(
+            f"desktop/setup.iss 的 InfoBeforeFile={declared} 与构建脚本预期"
+            f"「{INFO_BEFORE_NAME}」不一致（相对路径以 desktop/ 为基准）。"
+        )
+    if not DELIVERY_DOC.is_file():
+        fail(f"找不到交付目录说明：{DELIVERY_DOC}\n  构建时会把它复制到绿色版根目录（随包分发）。")
+    ok("中文交付源文件校验通过：setup.iss / 安装前必读 / 使用说明 / 简体中文语言文件 均为 UTF-8 BOM")
+
+
+def read_app_version() -> tuple[str, str]:
+    """从 backend/app/version.py 读 APP_VERSION / BUILD_CHANNEL（正则解析，不 import 执行）。"""
+    if not VERSION_PY.is_file():
+        fail(
+            f"找不到版本文件：{VERSION_PY}\n"
+            '  该文件是程序内版本号的唯一来源（APP_VERSION = "x.y.z"），请从仓库恢复后重试。'
+        )
+    text = VERSION_PY.read_text(encoding="utf-8-sig")
+    match = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    if not match:
+        fail(
+            f"{VERSION_PY} 里找不到 `APP_VERSION = \"x.y.z\"`。\n"
+            '  请写成一行：APP_VERSION = "1.1.0"（版本号必须带引号）'
+        )
+    channel = re.search(r'^BUILD_CHANNEL\s*=\s*"([^"]*)"', text, re.MULTILINE)
+    return match.group(1).strip(), (channel.group(1).strip() if channel else "")
+
+
+def check_version_consistency(defines: dict) -> tuple[str, str]:
+    """构建前置校验：安装包版本（setup.iss）与程序内版本（version.py）必须一致。"""
+    iss_version = defines["MyAppVersion"]
+    app_version, channel = read_app_version()
+    if iss_version != app_version:
+        fail(
+            "版本号不一致，已停止构建（避免安装包叫一个版本、程序里却显示另一个版本）：\n"
+            f'  - desktop/setup.iss        #define MyAppVersion = "{iss_version}"\n'
+            f'  - backend/app/version.py   APP_VERSION      = "{app_version}"\n'
+            "修复：把这两处改成同一个版本号后重跑。\n"
+            "  版本号只有这两个来源：setup.iss 决定安装包与产物文件名；version.py 决定界面、"
+            "--version、--diagnose 与 /api/system 的显示。"
+        )
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?", iss_version):
+        fail(
+            f'版本号格式不正确："{iss_version}"。\n'
+            "  请使用 1.1.0 这样的三段数字（Windows 文件版本资源只接受数字与点）；"
+            "预发布标记请放到 backend/app/version.py 的 BUILD_CHANNEL。"
+        )
+    return app_version, channel
 
 
 def find_pnpm() -> str:
@@ -302,20 +430,34 @@ def step_frontend() -> None:
         run([pnpm, "build"], cwd=FRONTEND, capture=True)
     except BuildError as exc:
         # 受限环境（DSH 沙箱 / 部分安全软件）会禁止 Node 用管道 stdio 创建子进程，
-        # Vite 在 Windows 上会 exec("net use") 探测网络盘，于是抛 spawn EPERM。
-        if "spawn EPERM" in f"{exc}\n{exc.output}":
+        # Vite 默认的 JS 配置加载会 exec("net use") 探测网络盘，于是抛 spawn EPERM。
+        if "spawn EPERM" not in f"{exc}\n{exc.output}":
+            raise
+        warn(
+            "检测到 spawn EPERM（当前环境禁止 Node 创建管道子进程），不是源码问题；"
+            "自动改用 native 配置加载重试：pnpm run build:native"
+        )
+        try:
+            run([pnpm, "run", "build:native"], cwd=FRONTEND, capture=True)
+        except BuildError as retry:
             fail(
                 "前端构建失败：当前环境禁止 Node 创建管道子进程（spawn EPERM，常见于受限沙箱/安全软件），"
-                "不是源码问题。\n"
-                "  处理：换普通终端重跑，或加 --skip-frontend 复用已构建好的 frontend/dist。"
+                "且自动回退 `pnpm run build:native` 也失败了。\n"
+                "  受限环境将自动改用 native 配置加载（实验性），无需手工处理；"
+                "若仍失败，请换普通终端重跑，或加 --skip-frontend 复用已构建好的 frontend/dist。\n"
+                f"  native 重试输出（末尾）：\n{(retry.output or '').strip()[-1500:]}"
             )
-        raise
 
     index = FRONTEND / "dist" / "index.html"
     if not index.is_file():
         fail(f"前端构建结束，但 {index} 不存在（检查 pnpm build 是否真的产出 dist/）")
+    js_files = sorted(p.name for p in (FRONTEND / "dist" / "assets").glob("*.js")) if (FRONTEND / "dist" / "assets").is_dir() else []
+    if not js_files:
+        fail(f"前端构建结束，但 {FRONTEND / 'dist' / 'assets'} 下没有 JS 产物（界面会白屏）")
     files = [f for f in (FRONTEND / "dist").rglob("*") if f.is_file()]
     ok(f"frontend/dist 就绪：{fmt_size(sum(f.stat().st_size for f in files))}，{len(files)} 个文件，{fmt_mtime(index)}")
+    shown = "、".join(js_files[:3]) + (" …" if len(js_files) > 3 else "")
+    ok(f"前端 JS 产物：{shown}（共 {len(js_files)} 个）")
 
 
 # ------------------------------------------------------------------ 步骤 2：应用包
@@ -361,6 +503,8 @@ def step_app(defines: dict) -> Path:
     files = [f for f in app_dir.rglob("*") if f.is_file()]
     ok(f"应用包就绪：{exe_path}")
     ok(f"目录大小：{fmt_size(sum(f.stat().st_size for f in files))}，{len(files)} 个文件，{fmt_mtime(exe_path)}")
+    # PyInstaller 完成后立刻清一次运行残留：避免「构建已产出目录、但还没走到打包步骤」时中断残留
+    clean_green_runtime(app_dir)
     return exe_path
 
 
@@ -392,6 +536,61 @@ def assert_green_runtime_clean(app_dir: Path) -> None:
         )
 
 
+def read_user_guide() -> str:
+    """读取并校验首次使用说明模板：UTF-8 编码 + 关键内容齐全。"""
+    if not GUIDE_TEMPLATE.is_file():
+        fail(
+            f"找不到首次使用说明模板：{GUIDE_TEMPLATE}\n"
+            "  该文件会复制到绿色版根目录（与 exe 同级）并随 zip/安装包分发，请从仓库恢复后重试。"
+        )
+    try:
+        text = GUIDE_TEMPLATE.read_bytes().decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        fail(f"首次使用说明不是 UTF-8 编码：{GUIDE_TEMPLATE}（{exc}）\n  请用 UTF-8 重新保存后重试。")
+    if "\ufffd" in text:
+        fail(f"首次使用说明里有乱码字符（U+FFFD）：{GUIDE_TEMPLATE}，请用 UTF-8 重新保存后重试。")
+    missing = [m for m in GUIDE_REQUIRED_MARKERS if m not in text]
+    if missing:
+        fail(
+            "首次使用说明内容不完整，缺少这些关键内容：" + "、".join(missing) + "\n"
+            f"  文件：{GUIDE_TEMPLATE}\n"
+            "  指南面向非技术档案用户，必须覆盖：怎么打开、第一步做什么、结果在哪里、"
+            "打不开怎么办、版本与更新、不要只拷 exe（_internal）、整个文件夹使用。"
+        )
+    return text
+
+
+def install_user_guide(app_dir: Path) -> Path:
+    """把首次使用说明复制到绿色版根目录（与 exe 同级），zip 与安装包都会自动带上。"""
+    text = read_user_guide()
+    dest = app_dir / GUIDE_NAME
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # 带 BOM：旧版记事本也能正确识别中文，避免用户看到乱码
+        dest.write_bytes(text.encode("utf-8-sig"))
+    except OSError as exc:
+        fail(f"写入首次使用说明失败：{dest}：{exc}（是否还有程序在运行、占用该目录？）")
+    raw = dest.read_bytes()
+    if not raw.startswith(b"\xef\xbb\xbf"):
+        fail(f"首次使用说明写入后缺少 UTF-8 BOM：{dest}")
+    ok(f"首次使用说明就绪：{dest.relative_to(ROOT)}（{fmt_size(len(raw))}）")
+    return dest
+
+
+def install_delivery_doc(app_dir: Path) -> Path:
+    """把交付目录/更新/回退说明复制到绿色版根目录，用户与技术支持在包内即可查阅。"""
+    if not DELIVERY_DOC.is_file():
+        fail(f"找不到交付目录说明：{DELIVERY_DOC}（构建时会复制到绿色版根目录）")
+    dest = app_dir / DELIVERY_DOC_NAME
+    try:
+        text = DELIVERY_DOC.read_text(encoding="utf-8-sig")
+        dest.write_bytes(text.encode("utf-8-sig"))  # 带 BOM：旧版记事本打开中文不乱码
+    except OSError as exc:
+        fail(f"写入交付目录说明失败：{dest}：{exc}（是否还有程序在运行、占用该目录？）")
+    ok(f"交付目录说明就绪：{dest.relative_to(ROOT)}（{fmt_size(dest.stat().st_size)}）")
+    return dest
+
+
 def step_zip(defines: dict) -> Path:
     step(3, "打包绿色版 zip（整个目录 → release/green/*.zip）")
     app_name = defines["MyAppName"]
@@ -401,6 +600,8 @@ def step_zip(defines: dict) -> Path:
         fail(f"绿色版目录不存在：{src}（先构建应用包，或去掉 --skip-app）")
 
     clean_green_runtime(src)  # 冒烟产物决不能进 zip / 安装包
+    install_user_guide(src)  # 首次使用说明放进绿色版根目录（exe 同级），随 zip / 安装包分发
+    install_delivery_doc(src)  # 目录/升级/回退说明：用户与技术支持可在包内直接查
     zip_path = GREEN / f"{app_name}_{version}.zip"
     tmp_path = zip_path.with_name(zip_path.name + ".tmp")
     files = sorted(f for f in src.rglob("*") if f.is_file())
@@ -424,6 +625,24 @@ def step_zip(defines: dict) -> Path:
     elapsed = time.time() - t0
     ok(f"压缩包就绪：{zip_path}")
     ok(f"压缩包大小：{fmt_size(zip_path.stat().st_size)}（{fmt_elapsed(elapsed)}），{fmt_mtime(zip_path)}")
+
+    # 回读校验：交付包必须「解压即用」——顶层目录正确、含使用说明、无运行残留
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            names = zf.namelist()
+    except OSError as exc:
+        fail(f"压缩包已生成但无法回读校验：{zip_path}：{exc}")
+    required = (f"{app_name}/{GUIDE_NAME}", f"{app_name}/{DELIVERY_DOC_NAME}")
+    missing = [entry for entry in required if entry not in names]
+    if missing:
+        fail(
+            "压缩包内缺少交付必需文件：" + "、".join(missing) + "\n"
+            "  使用说明与交付目录说明应在打包前复制到绿色版根目录（见 install_user_guide / install_delivery_doc）。"
+        )
+    leftover = [n for n in names if n.startswith(f"{app_name}/logs/") or n.startswith(f"{app_name}/data/")]
+    if leftover:
+        fail(f"压缩包里混进了运行残留（logs/data）：{leftover[:5]}，交付包必须为首次运行前状态")
+    ok(f"压缩包结构校验通过：{len(names)} 个条目，含使用说明/交付目录说明，无 logs/data 残留")
     return zip_path
 
 
@@ -436,6 +655,15 @@ def step_installer(defines: dict, iscc: str | None = None) -> Path:
     info(f"ISCC：{iscc}")
     app_dir = GREEN / app_name
     assert_green_runtime_clean(app_dir)  # 双保险：安装包不能带上 logs/data
+    guide = app_dir / GUIDE_NAME
+    delivery_doc = app_dir / DELIVERY_DOC_NAME
+    missing_docs = [p.name for p in (guide, delivery_doc) if not p.is_file()]
+    if missing_docs:
+        fail(
+            f"绿色版根目录缺少交付必需文件：{'、'.join(missing_docs)}。\n"
+            "  安装包会把整个绿色版目录装进 {app}，缺了用户就看不到使用说明/目录说明。\n"
+            "  请完整构建（步骤③会复制进去），或先去掉 --skip-app 重跑。"
+        )
     INSTALLER.mkdir(parents=True, exist_ok=True)
 
     expected = INSTALLER / f"{app_name}_Setup_{version}.exe"
@@ -472,7 +700,8 @@ def summarize(items: list[tuple[str, Path | None, bool]]) -> None:
         print(f"      大小 {size} | 修改时间 {fmt_mtime(path)}{flag}", flush=True)
     print(flush=True)
     print(f"[完成] 总耗时 {fmt_elapsed(time.time() - _STARTED)}", flush=True)
-    print("  提示：运行 release\\green\\OV双层PDF转换器\\OV双层PDF转换器.exe --diagnose 可自检打包结果。", flush=True)
+    print("  提示：运行 release\\green\\OV双层PDF转换器\\OV双层PDF转换器.exe --version 可查看版本，", flush=True)
+    print("        --diagnose 可自检打包结果（报告在 logs\\diagnose.txt）。", flush=True)
 
 
 # ------------------------------------------------------------------ 交付说明
@@ -535,6 +764,14 @@ def render_release_readme(defines: dict) -> Path | None:
 
 
 # ------------------------------------------------------------------ 主流程
+def _abort(exc: BuildError) -> int:
+    """统一的构建失败出口：中文原因 + 修复提示（不打印 Traceback 吓用户）。"""
+    print(flush=True)
+    print(f"[失败] {exc}", flush=True)
+    print(f"  已耗时 {fmt_elapsed(time.time() - _STARTED)}；修复后可直接重跑（支持 --skip-* 分段构建）。", flush=True)
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     _utf8_stdout()
     parser = argparse.ArgumentParser(
@@ -556,8 +793,16 @@ def main(argv: list[str] | None = None) -> int:
     print(f"仓库根：{ROOT}", flush=True)
     print(f"开始时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
 
-    defines = read_iss_defines()
-    info(f"版本：{defines['MyAppVersion']}（来自 desktop/setup.iss）")
+    defines: dict = {}
+    try:
+        defines = read_iss_defines()
+        app_version, channel = check_version_consistency(defines)
+    except BuildError as exc:
+        return _abort(exc)
+    info(
+        f"版本：{defines['MyAppVersion']}（setup.iss 与 backend/app/version.py 一致，"
+        f"发布通道 {channel or '未设置'}）"
+    )
     info(f"应用名：{defines['MyAppName']} / 可执行文件：{defines['MyAppExeName']}")
     if os.name != "nt":
         warn("当前不是 Windows：PyInstaller 产物与 Inno Setup 安装包均面向 Windows，请在 Windows 上构建交付包。")
@@ -565,6 +810,10 @@ def main(argv: list[str] | None = None) -> int:
     app_dir = GREEN / defines["MyAppName"]
     built_app = built_zip = built_installer = False
     try:
+        # 预检：中文相关源文件必须 UTF-8 with BOM（否则 Inno/记事本按 ANSI 解析会乱码）
+        check_delivery_sources()
+        # 预检：版本一致性已校验；首次使用说明模板内容也提前校验，避免构建完前端/应用包才发现缺失
+        read_user_guide()
         # 预检：缺工具（ISCC）这类几秒钟就能发现的问题提前暴露，别等应用包构建完才失败
         iscc: str | None = None
         if not args.skip_installer:
@@ -595,12 +844,12 @@ def main(argv: list[str] | None = None) -> int:
             step_installer(defines, iscc)
             built_installer = True
 
+        # 收尾：交付目录必须是「首次运行前」状态（构建期间有人手滑跑过程序也要拦下来）
+        clean_green_runtime(app_dir)
+        assert_green_runtime_clean(app_dir)
         readme_path = render_release_readme(defines)
     except BuildError as exc:
-        print(flush=True)
-        print(f"[失败] {exc}", flush=True)
-        print(f"  已耗时 {fmt_elapsed(time.time() - _STARTED)}；修复后可直接重跑（支持 --skip-* 分段构建）。", flush=True)
-        return 1
+        return _abort(exc)
     except KeyboardInterrupt:
         print("\n[中断] 用户取消构建。", flush=True)
         return 130

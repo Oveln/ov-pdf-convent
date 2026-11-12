@@ -52,6 +52,8 @@ hiddenimports = [
     "app.core.ocr.engine_pack.remote",
     "app.core.ocr.engine_pack.worker",
     "app.core.ocr.engine_pack.contract",
+    # 版本号唯一来源（launcher --version / --diagnose、/api/system 都要用）
+    "app.version",
     # 原生窗口；打包不全时启动器会自动降级到 Edge/Chrome 应用窗口，不会崩
     "webview",
     "webview.platforms.edgechromium",

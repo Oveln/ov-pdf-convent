@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 
 import { FileTree } from '@/components/archive/FileTree'
 import type { TreeSelection } from '@/components/archive/FileTree'
+import { EmptyHint } from '@/components/dense/EmptyHint'
 import { PageToolbar } from '@/components/shell/PageToolbar'
 import { Button } from '@/components/ui/button'
 import { api } from '@/lib/api'
@@ -103,11 +104,20 @@ export function ResultsPage({ tasks, focusTaskId }: ResultsPageProps) {
             pageCount={pageCount}
             onPageChange={setPage}
           />
-        ) : (
+        ) : previewable.length > 0 ? (
           <div className="text-muted-foreground flex flex-1 flex-col items-center justify-center gap-2">
             <FolderTree className="size-4 shrink-0" />
             <span className="text-[12px]">左侧选择一个输出文件进行预览</span>
+            <span className="text-muted-foreground/70 text-[11px]">
+              绿框 = 识别可靠；红框 = 建议人工复核（可对照 PDF 原文）
+            </span>
           </div>
+        ) : (
+          <EmptyHint
+            icon={FolderTree}
+            title="还没有可预览的结果"
+            hint="先在「分件合并」或「通用转换」页提交任务；完成后这里显示页面图与文本层，也能下载或打包。"
+          />
         )}
       </div>
     </div>

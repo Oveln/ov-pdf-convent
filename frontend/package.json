@@ -12,6 +12,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:native": "tsc -b && vite build --configLoader native",
     "lint": "oxlint",
     "preview": "vite preview"
   },

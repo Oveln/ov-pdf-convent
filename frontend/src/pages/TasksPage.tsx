@@ -12,12 +12,14 @@ import {
   FolderOpen,
   PackageOpen,
   Search,
+  ScrollText,
   Trash,
   TriangleAlert,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 
+import { errText } from '@/components/archive/format'
 import { DenseTable, type DenseCol } from '@/components/dense/DenseTable'
 import { EmptyHint } from '@/components/dense/EmptyHint'
 import { ProgressCell } from '@/components/dense/ProgressCell'
@@ -60,10 +62,6 @@ const COLS: DenseCol[] = [
 
 const isActive = (t: TaskSummary) => t.status === 'queued' || t.status === 'running'
 const hasOutput = (t: TaskSummary) => t.files.some((f) => f.outputs.length > 0)
-
-function errText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e)
-}
 
 function IconBtn({
   title,
@@ -136,7 +134,7 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
   const cancelTask = async (id: string) => {
     try {
       await api.cancel(id)
-      toast.success(`已请求取消 ${id}`)
+      toast.success('已请求停止：当前批次结束后停止，已产出文件保留（不可续跑）')
     } catch (e) {
       toast.error(`取消失败：${errText(e)}`)
     }
@@ -167,6 +165,23 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
       toast.success('已导出任务清单')
     } catch (e) {
       toast.error(`导出失败：${errText(e)}`)
+    }
+  }
+
+  /** 导出运行日志（排障用）：失败原因、每一步落盘记录都在里面 */
+  const downloadLog = async (id: string) => {
+    try {
+      const text = await api.taskLog(id)
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${id}.log`
+      a.click()
+      URL.revokeObjectURL(url)
+      toast.success('已导出运行日志')
+    } catch (e) {
+      toast.error(`导出日志失败：${errText(e)}`)
     }
   }
 
@@ -252,7 +267,7 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
             hint={
               q.trim() || filter !== 'all'
                 ? '换个关键词，或切回「全部」'
-                : '去「分件」或「转换」页提交任务，进度会实时出现在这里'
+                : '去「分件合并」或「通用转换」页提交任务，进度会实时出现在这里；失败原因显示在行内，可点右侧「导出运行日志」'
             }
           />
         }
@@ -327,8 +342,8 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
                         <span className="text-muted-foreground shrink-0 text-[10px]">+{f.outputs.length - 3}</span>
                       )}
                       {f.error && (
-                        <span className="text-destructive truncate text-[10px]" title={f.error}>
-                          {f.error}
+                        <span className="text-destructive truncate text-[11px]" title={f.error}>
+                          原因：{f.error}
                         </span>
                       )}
                     </div>
@@ -340,8 +355,8 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
                   )}
                   {t.files.length === 0 && <span className="text-muted-foreground text-[11px]">—</span>}
                   {t.error && (
-                    <span className="text-destructive truncate text-[10px]" title={t.error}>
-                      任务错误：{t.error}
+                    <span className="text-destructive truncate text-[11px]" title={t.error}>
+                      原因：{t.error}
                     </span>
                   )}
                 </div>
@@ -376,6 +391,11 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
                   {(t.status === 'done' || t.status === 'error') && (
                     <IconBtn title="导出清单（文件名 → 页数）" onClick={() => exportList(t.id)}>
                       <FileSpreadsheet className="size-3.5" />
+                    </IconBtn>
+                  )}
+                  {(t.status === 'done' || t.status === 'error') && (
+                    <IconBtn title="导出运行日志（排障用：失败原因在最后几行）" onClick={() => downloadLog(t.id)}>
+                      <ScrollText className="size-3.5" />
                     </IconBtn>
                   )}
                   {!active && (

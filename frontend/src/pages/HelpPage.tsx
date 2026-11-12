@@ -1,13 +1,18 @@
 import { useState } from 'react'
 import type { ReactNode } from 'react'
+import { FolderOpen } from 'lucide-react'
 
+import { Button } from '@/components/ui/button'
 import { cn } from 'cn'
 
 const SECTIONS = [
+  { id: 'start', label: '第一次使用' },
   { id: 'split', label: '分件合并' },
   { id: 'convert', label: '通用转换' },
   { id: 'tasks', label: '任务与结果' },
-  { id: 'faq', label: '常见问题' },
+  { id: 'update', label: '更新软件' },
+  { id: 'data', label: '数据与日志' },
+  { id: 'faq', label: '常见故障' },
 ] as const
 
 type SectionId = (typeof SECTIONS)[number]['id']
@@ -35,13 +40,28 @@ function Code({ children }: { children: ReactNode }) {
 }
 
 /** 帮助：左侧锚点目录（180px sticky）+ 右侧纯文本正文 */
-export function HelpPage() {
-  const [active, setActive] = useState<SectionId>('split')
+export interface HelpPageProps {
+  /** /api/system 的 app_version；缺失时显示「开发版」 */
+  appVersion?: string
+  buildChannel?: string
+  frozen?: boolean
+  /** 打开当前输出根目录 */
+  onOpenOutput?: () => void
+}
+
+export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: HelpPageProps) {
+  const [active, setActive] = useState<SectionId>('start')
 
   const go = (id: SectionId) => {
     setActive(id)
     document.getElementById(`help-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
+
+  const version = (appVersion ?? '').trim()
+  const channel = (buildChannel ?? '').trim()
+  const versionText = version
+    ? `版本 ${version}${channel && channel !== 'stable' ? `（${channel}）` : ''}`
+    : '开发版（源码运行）'
 
   return (
     <div className="flex min-h-0 flex-1">
@@ -66,7 +86,36 @@ export function HelpPage() {
 
       <div className="min-w-0 flex-1 overflow-auto">
         <article className="px-4 py-3">
-          <section id="help-split" className="scroll-mt-2 border-b pb-3">
+          <section id="help-start" className="scroll-mt-2 border-b pb-3">
+            <H2>第一次使用：三步上手</H2>
+            <P>
+              <b>1 选原图像文件夹 → 2 选输出文件夹 → 3 看清单点「开始」</b>。第一次建议先点一次「预览」
+              核对会产出什么（不写盘、不做 OCR），确认没问题再开始。
+            </P>
+            <UL>
+              <li>
+                <b>原图像存储文件夹</b>：扫描件（TIF / PDF / PNG / JPG / BMP / WebP）所在目录。桌面窗口点「选择」
+                直接读本机目录，也可以把文件夹拖到窗口上；浏览器模式会退化为上传。
+              </li>
+              <li>
+                <b>输出根目录</b>：产物存放位置。每次运行会在它下面新建
+                <Code>{'<时间戳>_<任务号>'}</Code> 子目录，跑多次也不会互相覆盖；状态栏「输出」显示当前值。
+              </li>
+              <li>
+                <b>合并清单</b>：扫描完成后自动列出将产出哪些文件。<b>分件合并</b>还要先导入 Excel
+                分件表（或点「按页流自动分件」再逐行补档号）。
+              </li>
+              <li>
+                <b>开始</b>后可在「任务队列」看进度；完成后行内即可打开文件夹、预览、打包下载。
+              </li>
+            </UL>
+            <P>
+              顶栏若显示<b>「离线」</b>：表示本地服务连接断开（软件正在启动或刚重启），一般等 2–5 秒自动恢复；
+              一直不恢复就关掉窗口重新打开。
+            </P>
+          </section>
+
+          <section id="help-split" className="scroll-mt-2 border-y py-3">
             <H2>批量合并（直接合并 / 分件合并）</H2>
             <P>
               操作顺序与云鼎兰台一致：<b>选原图像存储文件夹 → 选输出根目录 → 看合并清单 → 预览 → 开始</b>。
@@ -211,10 +260,78 @@ export function HelpPage() {
             </P>
           </section>
 
-          <section id="help-faq" className="scroll-mt-2 pt-3">
-            <H2>常见问题</H2>
+          <section id="help-update" className="scroll-mt-2 border-b py-3">
+            <H2>更新软件（离线，不联网检查更新）</H2>
+            <P>
+              本软件完全离线运行，<b>不会联网检查更新</b>。需要新版本时由管理员把新版安装包/绿色包发给你：
+            </P>
+            <UL>
+              <li>
+                <b>安装版</b>：先等当前任务结束 → 关闭程序 → 运行新版安装包，<b>直接覆盖安装</b>即可；
+                设置、输出目录、已安装的引擎包都会保留。
+              </li>
+              <li>
+                <b>绿色版</b>：关闭程序 → 解压新包 → 覆盖旧目录（保留程序目录下的 <Code>data\</Code> 与
+                <Code>logs\</Code>）。
+              </li>
+              <li>
+                当前版本：窗口右下角状态栏「版本」；本页最下方也会显示。升级后版本号应随之变化。
+              </li>
+              <li>卸载只会删除程序文件，<Code>data\</Code>、<Code>logs\</Code> 不删；要彻底清理请手动删除。</li>
+            </UL>
+          </section>
 
-            <P className="font-medium">识别慢怎么办？</P>
+          <section id="help-data" className="scroll-mt-2 border-b py-3">
+            <H2>数据、日志与排障位置</H2>
+            <UL>
+              <li>
+                <b>程序数据</b>：程序目录下的 <Code>data\</Code> —— <Code>config.json</Code>（输出目录/引擎设置）、
+                <Code>runtimes\</Code>（引擎包）、<Code>incoming\</Code>（上传临时件，可清理）、<Code>tmp\</Code>。
+              </li>
+              <li>
+                <b>运行日志</b>：程序目录下的 <Code>logs\</Code> —— <Code>app.log</Code>（启动与运行日志）、
+                <Code>crash.log</Code>（崩溃信息，双击没反应时先看它）、<Code>diagnose.txt</Code>（自检报告，
+                运行「诊断.bat」或 <Code>OV双层PDF转换器.exe --diagnose</Code> 生成）。
+              </li>
+              <li>
+                <b>单个任务的日志</b>：任务队列行右侧「导出运行日志」按钮（失败任务的最后几行通常就是失败原因）；
+                分件合并 / 通用转换工具条上也有「导出日志」。
+              </li>
+              <li>
+                排障顺序：先看 <Code>app.log</Code> / <Code>crash.log</Code> → 跑一次「诊断.bat」→ 仍解决不了，
+                把整个 <Code>logs\</Code> 文件夹打包发给技术支持（里面不含档案原文）。
+              </li>
+            </UL>
+          </section>
+
+          <section id="help-faq" className="scroll-mt-2 pt-3">
+            <H2>常见故障</H2>
+
+            <P className="font-medium">双击没反应 / 窗口一闪就没？</P>
+            <P>
+              先把整个程序文件夹加入杀毒软件信任（首次启动被拦截最常见），再看程序目录
+              <Code>logs\app.log</Code> 与 <Code>logs\crash.log</Code>；仍打不开就运行「诊断.bat」，
+              把 <Code>logs\diagnose.txt</Code> 发给技术支持。
+            </P>
+
+            <P className="mt-2 font-medium">提示缺少 _internal 或某些文件？</P>
+            <P>
+              多半是压缩包没解压完就被运行（或只拷了 exe）。<b>绿色版要先完整解压到一个文件夹再双击 exe</b>，
+              程序目录里必须同时有 <Code>_internal\</Code>、<Code>OV双层PDF转换器.exe</Code>；
+              安装版则重新运行安装包修复一次即可。
+            </P>
+
+            <P className="mt-2 font-medium">任务失败，怎么知道原因？</P>
+            <UL>
+              <li>任务队列的「文件 · 输出」列会直接显示<b>中文原因</b>（如「图片文件损坏」「输出目录不可用」）。</li>
+              <li>点该行右侧的「导出运行日志」，最后几行就是失败原因与位置。</li>
+              <li>
+                常见原因：文件损坏/0 字节（重新扫描该页）、路径不存在（检查 U 盘/移动硬盘是否插好）、
+                输出目录不可写（换目录或提前建好）、磁盘满（清理后重试）。
+              </li>
+            </UL>
+
+            <P className="mt-2 font-medium">识别慢怎么办？</P>
             <P>
               单页耗时主要在 OCR，队列里 OCR 是串行执行的（保护引擎），文件多时会排队。想快就降低 DPI（如 200）；想准就保持 300
               以上。状态栏能看到吞吐（页/秒）与 CPU 占用，曲线高说明正在满负荷工作，属正常现象。
@@ -236,6 +353,20 @@ export function HelpPage() {
             <P className="mt-2 font-medium">输出文件为什么很小？</P>
             <P>黑白扫描页自动用无损压缩（CCITT G4 / PNG），灰彩页才用 JPEG，所以体积小但字仍然清晰。</P>
           </section>
+
+          <footer className="text-muted-foreground mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 border-t pt-2 text-[11px]">
+            <span>
+              {versionText} · {frozen ? '安装/绿色版（打包态）' : '源码运行'}
+            </span>
+            <span className="text-border">|</span>
+            <span>离线运行，更新 = 运行新版安装包覆盖安装（绿色版解压覆盖），不联网检查更新。</span>
+            {onOpenOutput && (
+              <Button size="xs" variant="ghost" className="h-6 px-1.5" onClick={onOpenOutput}>
+                <FolderOpen className="size-3.5" />
+                打开输出文件夹
+              </Button>
+            )}
+          </footer>
         </article>
       </div>
     </div>

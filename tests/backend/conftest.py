@@ -18,6 +18,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -29,7 +30,24 @@ for _p in (str(BACKEND_ROOT), str(TESTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-_SESSION_DATA = Path(tempfile.mkdtemp(prefix="ovqa_data_"))
+def _session_data_dir() -> Path:
+    """会话临时数据目录。
+
+    默认走系统临时目录（``tempfile.mkdtemp``）；受限环境（沙箱/安全软件）里
+    ``mkdtemp`` 建出来的目录可能拒绝在其内部再建子目录，此时用 ``OV_QA_TMPDIR``
+    指定一个可写的父目录，改用普通 ``mkdir`` 逐级创建（行为与 mkdtemp 等价：唯一、隔离）。
+    """
+    override = os.environ.get("OV_QA_TMPDIR", "").strip()
+    if not override:
+        return Path(tempfile.mkdtemp(prefix="ovqa_data_"))
+    base = Path(override)
+    base.mkdir(parents=True, exist_ok=True)
+    unique = base / f"ovqa_data_{os.getpid()}_{int(time.time() * 1000)}"
+    unique.mkdir(parents=True, exist_ok=False)
+    return unique
+
+
+_SESSION_DATA = _session_data_dir()
 _SESSION_OUT = _SESSION_DATA / "outputs"
 _SESSION_OUT.mkdir(parents=True, exist_ok=True)
 os.environ["OV_DATA_DIR"] = str(_SESSION_DATA)

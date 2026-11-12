@@ -19,6 +19,7 @@ from .core import orient
 from .core import raster
 from .core import render as pdfrender
 from .core import searchable
+from .core.errors import humanize
 from .metrics import metrics
 
 TARGETS = (
@@ -52,6 +53,19 @@ def _log(t: Task, level: str, msg: str) -> None:
     bus.publish("log", {"task_id": t.id, "level": level, "msg": msg})
 
 
+def _print_trace_exc() -> None:
+    """把当前异常堆栈打到 stderr，但**绝不允许它反过来影响任务**。
+
+    受限环境（服务方式启动、stdout/stderr 管道被关闭、日志句柄失效）里
+    ``traceback.print_exc()`` 自己会抛 ``OSError [Errno 22]``/``ValueError``；
+    那会把真正的中文失败原因覆盖成「读写文件失败」，用户反而看不到原因。
+    """
+    try:
+        traceback.print_exc()
+    except Exception:  # noqa: BLE001 - 打印堆栈失败不影响任务错误处理
+        pass
+
+
 def _out_status(path: Path, options: dict) -> str:
     """预览用：目标文件已存在时给 skip / overwrite，否则 new。"""
     if not path.exists():
@@ -77,6 +91,116 @@ def _output_format(options: dict) -> tuple[str, bool, str]:
         fmt = "searchable"
     needs_ocr, ext = _OUTPUT_FORMATS[fmt]
     return fmt, needs_ocr, ext
+
+
+#: 目标允许的产物格式（分件/直接合并支持 TIF；图像→PDF 只有两种 PDF）
+_FORMATS_BY_TARGET: dict[str, tuple[str, ...]] = {
+    "split_merge": ("searchable", "pdf", "tif"),
+    "direct_merge": ("searchable", "pdf", "tif"),
+    "image2pdf": ("searchable", "pdf"),
+}
+
+
+def _opt_int(options: dict, key: str, label: str, lo: int, hi: int) -> None:
+    """校验整型选项：非数字 / 超范围都转成中文 ValueError（路由层 → 400）。"""
+    if key not in options or options[key] is None:
+        return
+    raw = options[key]
+    if isinstance(raw, bool):  # JSON true/false 不当数字用
+        raise ValueError(f"{label}必须是数字，不能是 true/false")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label}必须是数字，收到：{raw!r}") from None
+    if val < lo or val > hi:
+        raise ValueError(f"{label}应在 {lo}–{hi} 之间，收到：{val}")
+
+
+def validate_options(target: str, options: dict) -> dict:
+    """建任务 / 预览前的选项校验（中文报错，供路由层转 HTTP 400）。
+
+    **只校验不改值**：合法选项原样返回，避免影响已有调用方与测试。
+    历史行为：非法 ``dpi`` 会等到任务开跑才在 worker 里抛 ``ValueError``，
+    前端只看到「任务失败」且错误是英文堆栈；这里在收文件/落盘之前就拦掉。
+    """
+    if not isinstance(options, dict):
+        raise ValueError("options 必须是 JSON 对象")
+    opts = options
+
+    _opt_int(opts, "dpi", "DPI", 72, 600)
+    _opt_int(opts, "jpeg_quality", "JPEG 质量", 50, 95)
+    _opt_int(opts, "rotate_deg", "旋转角度", 0, 270)
+    raw_deg = opts.get("rotate_deg")
+    if raw_deg is not None and str(raw_deg).strip() not in ("0", "90", "180", "270"):
+        raise ValueError("旋转角度只能是 0 / 90 / 180 / 270 度")
+
+    if "output_format" in opts and opts["output_format"] is not None:
+        fmt = str(opts["output_format"]).strip().lower()
+        allowed = _FORMATS_BY_TARGET.get(target)
+        if allowed and fmt not in allowed:
+            labels = {"searchable": "双层PDF（可搜索）", "pdf": "普通PDF（仅图像）", "tif": "多页TIF"}
+            allow_text = " / ".join(labels.get(x, x) for x in allowed)
+            raise ValueError(f"输出格式不支持：{fmt}（本方向只能选 {allow_text}）")
+
+    if "layout" in opts and opts["layout"] is not None:
+        if str(opts["layout"]) not in ("by_volume", "flat"):
+            raise ValueError("布局只能是 by_volume（按案卷）或 flat（平铺）")
+
+    if "page_sep" in opts and opts["page_sep"] is not None:
+        if not isinstance(opts["page_sep"], str) or not opts["page_sep"].strip():
+            raise ValueError("终止页号分隔符不能为空（默认是 -）")
+
+    if "name_pattern" in opts and opts["name_pattern"] is not None:
+        pattern = opts["name_pattern"]
+        if not isinstance(pattern, str):
+            raise ValueError("命名模板必须是文本，例如 {file_no}_{title}")
+        if "/" in pattern or "\\" in pattern:
+            raise ValueError("命名模板不能包含路径分隔符 \\ 或 /")
+
+    if "rows" in opts and opts["rows"] is not None:
+        rows = opts["rows"]
+        if not isinstance(rows, list):
+            raise ValueError("分件表 rows 必须是数组（每行一个对象）")
+        for i, row in enumerate(rows, 1):
+            if not isinstance(row, dict):
+                raise ValueError(f"分件表第 {i} 行不是对象，请重新导入或填写分件表")
+
+    if "columns" in opts and opts["columns"] is not None:
+        cols = opts["columns"]
+        if not isinstance(cols, dict):
+            raise ValueError("分件表列位置 columns 必须是对象（如 {\"volume_no\": 1}）")
+        for key, label in (
+            ("volume_no", "案卷级档号列"),
+            ("file_no", "文件级档号列"),
+            ("page_spec", "页号列"),
+            ("title", "题名列"),
+            ("extra", "自定义列"),
+        ):
+            if key not in cols or cols[key] is None:
+                continue
+            if isinstance(cols[key], bool):
+                raise ValueError(f"分件表{label}必须是数字（0 = 自动识别）")
+            try:
+                int(cols[key])
+            except (TypeError, ValueError):
+                raise ValueError(f"分件表{label}必须是数字（0 = 自动识别），收到：{cols[key]!r}") from None
+
+    if "excel" in opts and opts["excel"] is not None:
+        excel = opts["excel"]
+        if not isinstance(excel, str):
+            raise ValueError("Excel 分件表路径必须是文本")
+        if excel.strip() and Path(excel.strip()).suffix.lower() not in (".xlsx", ".xls"):
+            raise ValueError(f"Excel 分件表必须是 .xlsx / .xls 文件：{excel}")
+
+    if "output_dir" in opts and opts["output_dir"] is not None:
+        out = opts["output_dir"]
+        if not isinstance(out, str):
+            raise ValueError("输出目录必须是路径文本")
+        if out.strip() and any(ch in out for ch in "\x00"):
+            raise ValueError("输出目录包含非法字符，请重新选择")
+
+    return opts
+
 
 
 def _rel_dir(d: Path, root: Path | None) -> str:
@@ -502,6 +626,7 @@ class Pipeline:
         带 ``source_folder`` 时按源相对目录填 ``t.rel``（通用转换要保持目录结构）；
         上传 / intake 模式一律 ``""``（产物落输出根，与旧行为一致）。
         """
+        options = validate_options(target, options) if isinstance(options, dict) else options
         tid = uuid.uuid4().hex[:12]
         t = Task(id=tid, target=target, options=options, source_folder=source_folder)
         root = Path(source_folder) if source_folder else None
@@ -529,7 +654,7 @@ class Pipeline:
             exc = fut.exception()
         except BaseException as e:  # noqa: BLE001 - CancelledError 等
             exc = e
-        t.error = f"{type(exc).__name__}: {exc}" if exc is not None else (t.error or "任务异常结束")
+        t.error = humanize(exc) if exc is not None else (t.error or "任务异常结束")
         _log(t, "error", f"任务异常：{t.error}")
         if t.status in _ACTIVE:
             t.status = "cancelled" if t.cancelled else "error"
@@ -613,20 +738,34 @@ class Pipeline:
             else:
                 t.status = "error"
         except Exception as e:  # noqa: BLE001 - 任何异常都必须落到任务状态里
-            t.error = f"{type(e).__name__}: {e}"
+            t.error = humanize(e)
             _log(t, "error", f"任务异常：{t.error}")
             t.status = "cancelled" if t.cancelled else "error"
         finally:
             self._finish_task(t)
 
     def _finish_task(self, t: Task) -> None:
-        """收尾（幂等）：``_run_task`` 与 future 兜底回调都可能走到这里。"""
+        """收尾（幂等）：``_run_task`` 与 future 兜底回调都可能走到这里。
+
+        失败任务在 ``t.error`` 为空时补一条**可读摘要**（第一个失败文件的中文原因），
+        任务队列行因此不必点开日志就能看出失败原因。
+        """
         if t.finished:
             return
         t.finished = time.time()
         metrics.queue_depth = max(0, metrics.queue_depth - 1)
         done = sum(1 for f in t.files if f.status == "done")
         skipped = sum(1 for f in t.files if f.status == "skipped")
+        if t.status == "error" and not t.error:
+            bad = [f for f in t.files if f.status == "error"]
+            if bad:
+                first = bad[0]
+                reason = first.error or "未知原因"
+                t.error = (
+                    f"{len(bad)} 个文件处理失败：{first.name} {reason}；详情见运行日志"
+                )
+            else:
+                t.error = "任务失败：没有生成任何输出文件；详情见运行日志"
         _log(t, "info", f"任务结束：{t.status}（完成 {done} 跳过 {skipped} 共 {len(t.files)}）")
         bus.publish("task_update", t.summary())
 
@@ -679,7 +818,7 @@ class Pipeline:
         source_folder: str = "",
     ) -> dict:
         """算出将会产出什么，供「预览」按钮使用；与真跑共用同一套分组函数。"""
-        opts = dict(options or {})
+        opts = validate_options(target, dict(options or {}))
         explicit = str(opts.get("output_dir") or "").strip()
         out_root = Path(explicit) if explicit else settings.get_output_dir()
         total_pages = sum(_page_count(p) for _n, p in entries)
@@ -920,9 +1059,9 @@ class Pipeline:
                     )
                 except Exception as e:
                     fs.status = "error"
-                    fs.error = f"{type(e).__name__}: {e}"
-                    traceback.print_exc()
+                    fs.error = humanize(e)
                     _log(t, "error", f"[{idx}/{len(rows)}] {fs.name} 失败：{fs.error}")
+                    _print_trace_exc()
                 finally:
                     frames.clear()
                     lines.clear()
@@ -1105,9 +1244,9 @@ class Pipeline:
                 )
             except Exception as e:
                 fs.status = "error"
-                fs.error = f"{type(e).__name__}: {e}"
-                traceback.print_exc()
+                fs.error = humanize(e)
                 _log(t, "error", f"[{idx}/{len(planned)}] {g['name']} 失败：{e}")
+                _print_trace_exc()
             finally:
                 stream.close()
                 frames.clear()
@@ -1210,10 +1349,11 @@ class Pipeline:
                     f.pages_done = len(frames)
             except Exception as e:
                 f.status = "error"
-                f.error = f"{type(e).__name__}: {e}"
-                traceback.print_exc()
+                f.error = humanize(e)
                 done_ok = False
-                bus.publish("log", {"task_id": t.id, "level": "error", "msg": f"{f.name}: {f.error}"})
+                # 同 _safe_file：写进任务日志，导出日志才能看到「文件名 + 中文原因」
+                _log(t, "error", f"{f.name} 处理失败：{f.error}")
+                _print_trace_exc()
                 continue
             f.status = "done" if not t.cancelled else "cancelled"
             bus.publish("task_update", t.summary())
@@ -1276,9 +1416,11 @@ class Pipeline:
             self._dispatch(t, f)
         except Exception as e:
             f.status = "error"
-            f.error = f"{type(e).__name__}: {e}"
-            traceback.print_exc()
-            bus.publish("log", {"task_id": t.id, "level": "error", "msg": f"{f.name}: {f.error}"})
+            f.error = humanize(e)
+            # 必须写进 t.logs：导出日志（/api/tasks/{tid}/log）里要能看到「文件名 + 中文原因」，
+            # 只发 WebSocket 事件的话任务结束、页面刷新后日志里就没有失败原因了（QA FAIL-2）。
+            _log(t, "error", f"{f.name} 处理失败：{f.error}")
+            _print_trace_exc()
             bus.publish("task_update", t.summary())
             return
         f.status = "cancelled" if t.cancelled else "done"

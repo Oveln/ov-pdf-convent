@@ -40,6 +40,7 @@ import type { PanelRow, RowOpts } from '@/components/archive/panel'
 import { directRows, lastSeg, overlayPreview, segments, sheetRows } from '@/components/archive/panel'
 import { errText, isScanFile, toRanges } from '@/components/archive/format'
 import { PREF, readBoolPref, readNumPref, readPref } from '@/components/dense/prefs'
+import { FirstRunGuide } from '@/components/shell/FirstRunGuide'
 import { PageToolbar } from '@/components/shell/PageToolbar'
 import { Section } from '@/components/shell/Section'
 import { Button, buttonVariants } from '@/components/ui/button'
@@ -65,6 +66,8 @@ export interface SplitPageProps {
   onOutputDirChange: (d: string) => void
   onSubmitted: (taskId: string) => void
   onOpenResults: (taskId?: string) => void
+  /** 跳到「使用帮助」页（首次使用引导里的入口） */
+  onOpenHelp?: () => void
 }
 
 type Mode = 'direct' | 'split'
@@ -115,6 +118,7 @@ export function SplitPage({
   onOutputDirChange,
   onSubmitted,
   onOpenResults,
+  onOpenHelp,
 }: SplitPageProps) {
   /* ---------------- 面板（切页签后从 lib/tabState 复原） ---------------- */
   // 只读一次：loadTab 会摸 localStorage，别在每次渲染里都读
@@ -309,9 +313,13 @@ export function SplitPage({
       const r = await api.scanFolder(f, true)
       setScan(r)
       setPreview(null)
-      toast.success(
-        `扫描完成：${r.files.length} 个文件 / ${r.total_pages} 页 / ${r.folders.length} 个目录`,
-      )
+      if (r.files.length === 0) {
+        toast.warning('没找到可处理的图像/PDF：支持 TIF/TIFF、PDF、PNG、JPG、BMP、WebP，请确认目录选对')
+      } else {
+        toast.success(
+          `扫描完成：${r.files.length} 个文件 / ${r.total_pages} 页 / ${r.folders.length} 个目录`,
+        )
+      }
     } catch (e) {
       // 扫描失败就是失败：清单清空、开始按钮禁用，绝不拿假数据顶上
       setScan(null)
@@ -961,6 +969,8 @@ export function SplitPage({
           </Button>
         </div>
       </PageToolbar>
+
+      <FirstRunGuide onOpenHelp={onOpenHelp} />
 
       <FolderBar
         source={srcFolder}

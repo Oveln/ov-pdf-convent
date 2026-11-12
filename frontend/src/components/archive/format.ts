@@ -1,4 +1,5 @@
 /** 密集列表用的小格式化工具（纯函数，无 React 依赖） */
+import { friendlyError } from '@/lib/errors'
 import { ISSUE_LABELS } from '@/lib/types'
 
 export function fmtBytes(n: number): string {
@@ -63,8 +64,7 @@ export function statusTone(status: string): string {
 }
 
 export function errText(e: unknown): string {
-  if (e instanceof Error) return e.message
-  return String(e)
+  return friendlyError(e)
 }
 
 export function extOf(name: string): string {

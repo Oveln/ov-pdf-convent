@@ -1,6 +1,8 @@
 """系统 / 指标 / 配置端点（真发 HTTP 到 8010）。"""
 from __future__ import annotations
 
+import re
+
 import pytest
 
 pytestmark = pytest.mark.usefixtures("live")
@@ -13,8 +15,19 @@ def test_system_fields(api, live):
     r = api.get(f"{live}/api/system", timeout=10)
     assert r.status_code == 200
     data = r.json()
-    assert set(data) == {"engine_setting", "engine_ready", "device", "onnx_providers",
-                         "cpu_workers", "default_dpi", "engine_packs"}
+    # 子集断言：1.1.0 起新增 app_version/build_channel/frozen/pid/started_at/uptime_seconds，
+    # 后续还可能继续加字段；原有字段必须一直存在。
+    assert {"engine_setting", "engine_ready", "device", "onnx_providers",
+            "cpu_workers", "default_dpi", "engine_packs"} <= set(data)
+    # 版本可见性（唯一来源 backend/app/version.py）
+    assert isinstance(data["app_version"], str) and re.fullmatch(
+        r"\d+\.\d+\.\d+", data["app_version"]
+    ), f"app_version 格式应为 x.y.z：{data.get('app_version')!r}"
+    assert isinstance(data["build_channel"], str) and data["build_channel"]
+    assert isinstance(data["frozen"], bool)
+    assert isinstance(data["pid"], int) and data["pid"] > 0
+    assert isinstance(data["started_at"], str) and data["started_at"]
+    assert isinstance(data["uptime_seconds"], (int, float))
     # 引擎设置可以是 auto / 别名（cpu、dml）/ 引擎包 id（界面切换后会变）
     assert isinstance(data["engine_setting"], str) and data["engine_setting"]
     packs = data["engine_packs"]

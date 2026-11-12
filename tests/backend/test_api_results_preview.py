@@ -89,7 +89,9 @@ def test_preview_tiff_output(api, live, run_task, tmp_path, sample_png):
 
 
 def test_preview_zip_output_rejected(api, live, run_task, tmp_path, sample_tiff):
-    detail = run_task("tiff2png", [("m.tiff", sample_tiff)], {"output_dir": str(tmp_path / "out")})
+    # 多页逐页出图默认是散页落盘；要出 .zip 必须显式给 zip_output=True
+    detail = run_task("tiff2png", [("m.tiff", sample_tiff)],
+                      {"output_dir": str(tmp_path / "out"), "zip_output": True})
     name = detail["files"][0]["outputs"][0]
     assert name.endswith(".zip")
     r = api.get(f"{live}/api/preview/{detail['id']}", params={"file": name}, timeout=30)

@@ -22,6 +22,7 @@ import { FolderBar } from '@/components/archive/FolderBar'
 import { ResultList } from '@/components/archive/ResultList'
 import { errText } from '@/components/archive/format'
 import { PageToolbar } from '@/components/shell/PageToolbar'
+import { FirstRunGuide } from '@/components/shell/FirstRunGuide'
 import { Section } from '@/components/shell/Section'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -187,6 +188,8 @@ export interface ConvertPageProps {
   onOutputDirChange: (d: string) => void
   onSubmitted: (taskId: string) => void
   onOpenResults: (taskId?: string) => void
+  /** 跳到「使用帮助」页（首次使用引导里的入口） */
+  onOpenHelp?: () => void
 }
 
 /** 「停止」的二次确认窗口：4 秒内再点一次才真的取消任务 */
@@ -235,6 +238,7 @@ export function ConvertPage({
   onOutputDirChange,
   onSubmitted,
   onOpenResults,
+  onOpenHelp,
 }: ConvertPageProps) {
   // 只读一次：loadTab 会摸 localStorage，别在每次渲染里都读
   const initRef = useRef<Record<string, unknown> | null | undefined>(undefined)
@@ -496,9 +500,13 @@ export function ConvertPage({
       setScan(r)
       setFiles([])
       setPreview(null)
-      toast.success(
-        `扫描完成：${r.files.length} 个文件 / ${r.total_pages} 页 / ${r.folders.length} 个目录`,
-      )
+      if (r.files.length === 0) {
+        toast.warning('没找到可处理的图像/PDF：支持 TIF/TIFF、PDF、PNG、JPG、BMP、WebP，请确认目录选对')
+      } else {
+        toast.success(
+          `扫描完成：${r.files.length} 个文件 / ${r.total_pages} 页 / ${r.folders.length} 个目录`,
+        )
+      }
     } catch (e) {
       toast.error(`扫描失败：${errText(e)}`)
     } finally {
@@ -851,6 +859,8 @@ export function ConvertPage({
           className="h-6 w-[62px] shrink-0 rounded-[3px] px-1.5 py-0 text-[12px] md:text-[12px]"
         />
       </PageToolbar>
+
+      <FirstRunGuide onOpenHelp={onOpenHelp} />
 
       <FolderBar
         source={folder}
