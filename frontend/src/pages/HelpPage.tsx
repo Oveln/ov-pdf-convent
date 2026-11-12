@@ -220,9 +220,11 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
                 文件名取源文件夹名。
               </li>
               <li>
-                <b>PDF → PNG / JPG / TIFF</b>：按页渲染成图片。PNG/JPG 单页直接是 <Code>原名.png</Code>；
-                多页源默认<b>逐页落盘到输出文件夹</b>（<Code>原名_p001.png</Code>、<Code>_p002.png</Code>…），
-                勾选「压缩成 ZIP」才打包成 <Code>原名.png.zip</Code>。TIFF 始终合成一个多页文件。
+                <b>PDF → PNG / JPG / TIFF</b>：按页渲染成图片。PNG/JPG 默认<b>每份 PDF 单独建一个同名文件夹</b>
+                逐页落盘（<Code>原名\p001.png</Code>、<Code>原名\p002.png</Code>…，单页 PDF 也一样），
+                与「分件合并」按件/按卷分目录对称；勾选「压缩成 ZIP」才打包成 <Code>原名.png.zip</Code>
+                （解压后同样是 <Code>原名\p001.png</Code>…，多份 zip 解到同一处不会撞名）。
+                TIFF 始终合成一个多页文件。
               </li>
               <li>
                 <b>TIFF ↔ PNG</b>：多页 TIFF 拆分，或把多张 PNG 合成一个 TIFF。
@@ -231,6 +233,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
             <P>
               落盘规则：<b>保持源目录结构 + 原文件名，只换扩展名</b>。例如
               <Code>扫描A\项目01\001-002-0001\p01.png</Code> → <Code>输出\项目01\001-002-0001\p01.tiff</Code>；
+              逐页出图（PDF→PNG/JPG、TIFF→PNG）则在原文件名上再套一层同名文件夹，页名统一 <Code>p001</Code>、<Code>p002</Code>…；
               取消「保持文件夹结构」才会把全部产物平铺到输出根（同名自动加 <Code>_2</Code>，不会互相覆盖）。
             </P>
             <P>

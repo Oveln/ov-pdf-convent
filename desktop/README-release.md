@@ -96,7 +96,7 @@ Windows 桌面程序：把扫描件（图片 / 多页 TIFF / PDF）转成**双�
 
 ## 版本可见性与更新
 
-- 界面状态栏显示 `版本 1.1.0`（读取 `GET /api/system` 的 `app_version`）。
+- 界面状态栏显示 `版本 1.2.0`（读取 `GET /api/system` 的 `app_version`）。
 - 命令行查看：
   ```powershell
   .\OV双层PDF转换器.exe --version     # 打印版本；窗口程序无控制台时输出写入 logs\app.log

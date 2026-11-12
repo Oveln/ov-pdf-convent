@@ -88,17 +88,18 @@ def test_convert_out_dir_keep_structure(tmp_path):
 
 
 def test_convert_out_path_zip_for_multipage(tmp_path):
-    # 默认（zip_output 缺省 False）= 文件夹逐页落盘，产物路径取第一页
-    assert _convert_out_path("pdf2png", tmp_path, "", "doc", 3, {}).name == "doc_p001.png"
-    assert _convert_out_path("pdf2png", tmp_path, "", "doc", 1, {}).name == "doc.png"
+    # 默认（zip_output 缺省 False）= 一个源文件一个同名文件夹，产物路径取第一页
+    assert _convert_out_path("pdf2png", tmp_path, "", "doc", 3, {}) == tmp_path / "doc" / "p001.png"
+    assert _convert_out_path("pdf2png", tmp_path, "", "doc", 1, {}) == tmp_path / "doc" / "p001.png"
     assert _convert_out_path("png2tiff", tmp_path, "", "doc", 3, {}).name == "doc.tiff"
-    # 勾「压缩成 ZIP」→ 多页源出 zip
+    # 勾「压缩成 ZIP」→ 多页源出 zip；单页源仍是一张单页图
     assert _convert_out_path("pdf2png", tmp_path, "", "doc", 3,
                              {"zip_output": True}).name == "doc.png.zip"
     assert _convert_out_path("pdf2png", tmp_path, "", "doc", 1,
                              {"zip_output": True}).name == "doc.png"
-    # 目录随 rel 变化
+    # 目录随 rel 变化（逐页出图的页文件夹再往下一层）
     assert _convert_out_path("image2pdf", tmp_path, "sub", "doc", 1, {}).parent.name == "sub"
+    assert _convert_out_path("pdf2png", tmp_path, "sub", "doc", 3, {}).parent.name == "doc"
 
 
 # ---------------------------------------------------------------- 直接合并分组
@@ -276,11 +277,12 @@ def test_plan_convert_groups_keeps_structure(tree, tmp_path):
 
 
 def test_plan_convert_groups_multipage_folder_default_and_zip(tmp_path, sample_tiff):
-    """默认文件夹逐页落盘（路径取第一页代表）；zip_output=True 才打 zip。"""
+    """默认一个源文件一个同名文件夹（路径取第一页代表）；zip_output=True 才打 zip。"""
     entries = [("multi.tiff", sample_tiff)]
     groups = plan_convert_groups("tiff2png", entries, {}, tmp_path, None)
     assert groups[0]["pages"] >= 2
-    assert groups[0]["out_path"].name == "sample_multi_p001.png"
+    assert groups[0]["out_path"].name == "p001.png"
+    assert groups[0]["out_path"].parent.name == "sample_multi"
 
     groups_zip = plan_convert_groups("tiff2png", entries, {"zip_output": True}, tmp_path, None)
     assert groups_zip[0]["out_path"].name == "sample_multi.png.zip"

@@ -63,7 +63,7 @@ const EXT: Record<TargetKey, string> = {
   tiff2png: '.png',
   png2tiff: '.tiff',
 }
-/** 逐页出图的方向：多页源默认逐页散页；勾「压缩成 ZIP」才打成 `<stem>.<ext>.zip` */
+/** 逐页出图的方向：默认每个源文件一个同名文件夹（`<原名>\p001.png`…）；勾「压缩成 ZIP」才打成 `<stem>.<ext>.zip` */
 const ZIP_DIRS = new Set<TargetKey>(['pdf2png', 'pdf2jpg', 'tiff2png'])
 /** 单帧图片：页数可直接判定；PDF / 多页 TIFF 的页数由后端解析 */
 const ONE_PAGE = new Set(['png', 'jpg', 'jpeg', 'bmp', 'webp'])
@@ -143,12 +143,15 @@ function predictOut(
 ): string {
   if (target === 'image2pdf' && opts.mergeOn) return opts.mergedName || '合并文档'
   const ext = EXT[target]
-  const multi = ZIP_DIRS.has(target) && r.pages > 1
-  const name = multi
+  const stem = stemOf(r.name)
+  // 逐页出图：默认每个源文件一个同名文件夹、页名 p001…；勾 ZIP 时多页出 zip、单页仍单图
+  const name = ZIP_DIRS.has(target)
     ? opts.zipOutput
-      ? `${stemOf(r.name)}${ext}.zip`
-      : `${stemOf(r.name)}_p001${ext}`
-    : `${stemOf(r.name)}${ext}`
+      ? r.pages > 1
+        ? `${stem}${ext}.zip`
+        : `${stem}${ext}`
+      : `${stem}\\p001${ext}`
+    : `${stem}${ext}`
   const dir = opts.keep ? dirOf(r.rel) : ''
   return dir ? `${dir}\\${name}` : name
 }
@@ -206,7 +209,7 @@ interface ConvertOpt {
   keepStructure: boolean
   skipExisting: boolean
   overwrite: boolean
-  /** 逐页出图方向多页源是否打 zip；默认 false = 按文件夹逐页落盘 */
+  /** 逐页出图方向是否打 zip；默认 false = 每个源文件一个同名文件夹 */
   zipOutput: boolean
 }
 
@@ -744,7 +747,7 @@ export function ConvertPage({
 
   const outHint = EXT[target]
     ? `${DIR_LABELS[target]} · 产物 ${EXT[target]}${
-        ZIP_DIRS.has(target) ? (zipOutput ? '（多页打包 zip）' : '（多页逐页落盘）') : ''
+        ZIP_DIRS.has(target) ? (zipOutput ? '（多页打包 zip）' : '（每份源文件一个文件夹）') : ''
       }`
     : ''
 
@@ -992,7 +995,7 @@ export function ConvertPage({
         {ZIP_DIRS.has(target) && (
           <label
             className="flex shrink-0 items-center gap-1"
-            title="多页源逐页出图时打成 <原名>.png.zip；不勾选则逐页落盘到输出文件夹（<原名>_p001.png…）"
+            title="逐页出图（PDF→PNG/JPG、TIFF→PNG）：不勾选时每个源文件单独建一个同名文件夹（<原名>\p001.png…）；勾选后多页源打成一个 <原名>.png.zip（解压同样是 <原名>\p001.png…），单页源仍是一张图"
           >
             <input
               type="checkbox"
@@ -1026,7 +1029,7 @@ export function ConvertPage({
           覆盖
         </label>
         <span className="text-muted-foreground ml-auto shrink-0 text-[11px]">
-          {outHint} · 文件名与目录结构保持原样
+          {outHint} · 目录结构保持原样
         </span>
       </div>
 

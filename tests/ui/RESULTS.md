@@ -1,16 +1,16 @@
 # OV 双层 PDF 转换器 · 浏览器版 UI 验收报告
 
-- 运行时间：2026-11-10 14:36:53（用时 14.1s）
+- 运行时间：2026-11-12 12:55:37（用时 7.4s）
 - 目标：http://127.0.0.1:8010（源码版托管 frontend/dist）
 - 浏览器：Playwright 1.64.1 + 系统 Edge（channel=msedge, headless）
 - 视口：1440x900（主）/ 1024x768（G7 小窗）
-- 输出目录夹具：`D:\projects\ov-pdf-convent\tests\.artifacts\out`；运行结束后已恢复原输出目录 `C:\Users\Oveln\Documents\OV-PDF输出`
+- 输出目录夹具：`D:\projects\ov-pdf-convent\tests\.artifacts\out`；运行结束后已恢复原输出目录 `D:\projects\ov-pdf-convent\.tmp\dev-out`
 - 复现命令：`python tests/ui/run_all.py`（本报告由该命令自动重写；截图目录 `tests/.artifacts/ui/`）
 
 ## 结果总览
 
 - 用例总数 **7**，通过 **7**，失败 **0**，通过率 **100.0%**
-- B 转换页（`b-convert`）：7/7 通过，用时 14.0s
+- B 转换页（`b-convert`）：7/7 通过，用时 7.4s
 
 ## 用例判定与已知环境噪音
 
@@ -31,10 +31,10 @@
 | B1 | 上传三份样张并核对待转换清单 / 合计 | 转换页 → 选择文件（sample1.png / sample2.png / sample_multi.tiff）→ 读清单表格与底部合计 | 清单 3 行且文件名、类型、大小齐全；单页图像页数=1、多页 TIFF 上传阶段显示「—」；汇总条「3 个 · 上传模式」；底部「共 3 个文件」；开始转换按钮可用 | 底部合计行：共 3 个文件 | ✅ | [图1](../.artifacts/ui/b-convert/01-b1-upload-list.png) |
 | B2 | 切换转换方向并核对选项行联动 | 点方向下拉 → 选「PDF → PNG」→ 再选回「图像 → PDF」 | 切到 PDF→PNG 后「输出格式」行消失、底部方向变「PDF → PNG（手动）」；选回后「输出格式」行重新出现、底部变「图像 → PDF · 双层PDF（可搜索）（手动）」 | 与期望一致 | ✅ | [图1](../.artifacts/ui/b-convert/02-b2-direction-pdf2png.png) [图2](../.artifacts/ui/b-convert/03-b2-direction-back.png) |
 | B3 | 上传模式下点「预览」的提示 | 点工具条「预览」 | 浏览器上传模式不能干跑预览，应给出 info 级提示「预览需要本机文件夹路径…」且不提交任务 | toast 原文：预览需要本机文件夹路径（浏览器上传模式在提交后由后端解析） | ✅ | [图1](../.artifacts/ui/b-convert/04-b3-preview-hint.png) |
-| B4 | 开始转换 → 本次结果面板 → 任务状态流转 → 产出落盘 | 点「开始转换」→ 读 toast → 本次结果面板 → 任务页连续采样状态徽标 → 核对磁盘产物 | toast「已开始转换」；面板出现 12 位任务 id；状态序列含进行中且终态已完成、进度 5/5 页；输出目录出现 sample1.pdf / sample2.pdf / sample_multi.pdf | 任务 9e1ebce211cd；面板汇总「9e1ebce211cd · 进行中 · 3 件 / 0 页」；状态序列 进行中→已完成；产物 ['sample1.pdf', 'sample2.pdf', 'sample_multi.pdf'] | ✅ | [图1](../.artifacts/ui/b-convert/05-b4-task-done.png) |
+| B4 | 开始转换 → 本次结果面板 → 任务状态流转 → 产出落盘 | 点「开始转换」→ 读 toast → 本次结果面板 → 任务页连续采样状态徽标 → 核对磁盘产物 | toast「已开始转换」；面板出现 12 位任务 id；状态序列含进行中且终态已完成、进度 5/5 页；输出目录出现 sample1.pdf / sample2.pdf / sample_multi.pdf | 任务 0ea9c3f6bd5c；面板汇总「0ea9c3f6bd5c · 进行中 · 3 件 / 0 页」；状态序列 进行中→已完成；产物 ['sample1.pdf', 'sample2.pdf', 'sample_multi.pdf'] | ✅ | [图1](../.artifacts/ui/b-convert/05-b4-task-done.png) |
 | B5 | 结果页：树选中 → 预览图加载 → 翻页 | 点侧栏「结果」→ 确认结果树含本次任务 → 点该批次下的 sample_multi.tiff → 等预览图 → 点「下一页」 | 结果树里出现本次任务对应的批次节点（批次名是「时间 · 目标 · N 件」，任务 id 在节点 title 里）；预览工具条显示输出名 sample_multi.pdf 与「/ 3」；页面图 naturalWidth>0 且 alt=第 1 页；翻页后页码=2、图换为第 2 页（期望已按修复后行为更新：批次名不再显示 12 位任务 id） | 与期望一致 | ✅ | [图1](../.artifacts/ui/b-convert/06-b5-preview-page1.png) [图2](../.artifacts/ui/b-convert/07-b5-preview-page2.png) |
 | B6 | 从结果页返回转换页：已选文件仍在（切页签不丢清单） | 点侧栏「转换」回转换页，读清单与本次结果面板 | 返回后转换页可用，并且**已选的 3 个文件仍在清单里**（切页签不再清空）；「本次结果」面板不恢复（taskId 不入缓存）——期望已按修复后行为更新（原断言是「清单清空」） | 期望已按修复后行为更新：切页签后转换页清单仍在（3 个文件）；本次结果面板不恢复 | ✅ | [图1](../.artifacts/ui/b-convert/08-b6-back-to-convert-kept.png) |
-| B7 | 逐页出图方向：压缩成 ZIP 勾选框默认关，产物按文件夹散页落盘 | 转换页选方向「TIFF → PNG」→ 读「压缩成 ZIP」勾选框 → 默认不勾直接跑 → 看磁盘；再勾上跑一次 → 看磁盘 | 勾选框只在逐页方向（PDF→PNG/JPG、TIFF→PNG）出现、默认未勾选；不勾时多页源逐页散页 <名>_p001.png…；勾上后出 <名>.png.zip | 默认模式产物 ['sample_multi_p001.png', 'sample_multi_p002.png', 'sample_multi_p003.png'] | ✅ | [图1](../.artifacts/ui/b-convert/09-b7-zip-unchecked.png) [图2](../.artifacts/ui/b-convert/10-b7-loose-outputs.png) [图3](../.artifacts/ui/b-convert/11-b7-zip-output.png) |
+| B7 | 逐页出图方向：压缩成 ZIP 勾选框默认关，产物按源文件分文件夹落盘 | 转换页选方向「TIFF → PNG」→ 读「压缩成 ZIP」勾选框 → 默认不勾直接跑 → 看磁盘；再勾上跑一次 → 看磁盘 | 勾选框只在逐页方向（PDF→PNG/JPG、TIFF→PNG）出现、默认未勾选；不勾时每个源文件一个同名文件夹（<名>\p001.png…）；勾上后出 <名>.png.zip | 默认模式产物 sample_multi\['p001.png', 'p002.png', 'p003.png'] | ✅ | [图1](../.artifacts/ui/b-convert/09-b7-zip-unchecked.png) [图2](../.artifacts/ui/b-convert/10-b7-loose-outputs.png) [图3](../.artifacts/ui/b-convert/11-b7-zip-output.png) |
 
 ## 缺陷清单
 

@@ -46,6 +46,22 @@ def test_download_all_zip(api, live, run_task, tmp_path, sample_png, sample_png2
     assert "zip" in r.headers["content-type"]
 
 
+def test_download_pagewise_output_with_folder_name(api, live, run_task, tmp_path, sample_tiff):
+    """1.2.0：逐页出图的产物名带目录（``<原名>/p001.png``）——下载路由要接住，
+    且不能被它抢走固定的 ``/results/{tid}/all/all.zip``。"""
+    detail = run_task("tiff2png", [("m.tiff", sample_tiff)],
+                      {"output_dir": str(tmp_path / "out")})
+    outputs = detail["files"][0]["outputs"]
+    assert outputs and outputs[0].endswith("/p001.png"), outputs
+    r = api.get(f"{live}/api/results/{detail['id']}/{outputs[0]}", timeout=30)
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "image/png" and r.content.startswith(b"\x89PNG")
+    rz = api.get(f"{live}/api/results/{detail['id']}/all/all.zip", timeout=30)
+    assert rz.status_code == 200 and "zip" in rz.headers["content-type"]
+    # 打包下载保留 <原名>/ 目录（zip 内用 / 分隔），解压后不会平铺成一堆 p001.png
+    assert sorted(zipfile.ZipFile(io.BytesIO(rz.content)).namelist()) == sorted(outputs)
+
+
 def test_boxes_empty_without_ocr(api, live, run_task, tmp_path, sample_png):
     detail = run_task("image2pdf", [("a.png", sample_png)], _no_ocr_options(tmp_path / "out"))
     name = detail["files"][0]["outputs"][0]

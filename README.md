@@ -2,17 +2,25 @@
 
 TIFF / PNG / JPG / 双层 PDF（可搜索 PDF）互转，**外加档案场景的分件合并**。本地 Web 工具，批量处理、流水线架构，面向非技术用户（应用内含使用帮助与《[用户操作手册](docs/手册/用户操作手册.md)》）。
 
-**当前交付版本：1.1.0（Windows 10/11 64 位）**。交付物为安装包或绿色版压缩包，解压/安装即用、无需联网。
+**当前交付版本：1.2.0（Windows 10/11 64 位）**。交付物为安装包或绿色版压缩包，解压/安装即用、无需联网。
 交付状态、产物校验与验收证据见 [`docs/交付/`](docs/交付/README.md)；更新/回滚与交付包逐文件说明见
 [`docs/交付/交付包目录说明.md`](docs/交付/交付包目录说明.md)。
+
+## 1.2.0 更新（2026-11）
+
+- **PDF → PNG/JPG（以及 TIFF → PNG）默认改为「一个源文件一个同名文件夹」**：页文件统一命名为 `p001.png`、`p002.png`…，例如 `扫描A\项目01\001.pdf` → `输出\项目01\001\p001.png`…；单页源同样建同名文件夹。**不再**使用 `<原文件名>_p001.png` 这种「把文件名当页名前缀」的命名。
+- **勾「压缩成 ZIP」**：多页源打成一个 `<原文件名>.png.zip`（JPG 为 `.jpg.zip`），压缩包里同样是 `<原文件名>/p001.png`…；解压后与不压缩时的目录结构一致，多份 zip 解到同一处不会撞名。单页源仍是一张 `<原文件名>.png`。
+- **预览、跳过已存在、打包下载**都按新结构工作：预览的「输出文件」列显示每份源文件的同名文件夹（代表文件 `p001`），「跳过已存在」按同一规则判定，打包下载保留 `<原文件名>/p001.png` 这样的相对路径。
+- **其余方向不变**：图像 → PDF、PDF → TIFF、PNG → TIFF、直接合并、分件合并的落盘规则都保持原样；1.1.0 及更早任务的旧产物仍可正常预览/下载。
+- 这样改是为了与分件合并「一件一个名字、按件/按卷分目录」的组织方式对称，不再给每页套一层文件名前缀。
 
 ## 三个入口
 
 | 入口 | 适合谁 | 怎么用 |
 |---|---|---|
 | **源码方式** | 开发 / 维护 / 排障 | 双击根目录 **`启动.bat`**（独立窗口）或 **`启动-浏览器版.bat`**（浏览器打开 `http://127.0.0.1:8000`）。首次运行自动装运行环境（需联网、需先装 [uv](https://docs.astral.sh/uv/)），之后离线可用 |
-| **绿色版** | 客户现场、不想装 | 把 **`release\green\OV双层PDF转换器\` 整个目录**拷到目标机器（onedir 包，exe 不能单独拷），双击根目录 **`启动-绿色版.bat`** 或目录内 `OV双层PDF转换器.exe`；分发用 `release\green\OV双层PDF转换器_1.1.0.zip`，解压即用 |
-| **安装包** | 正式分发 | 运行 `release\installer\OV双层PDF转换器_Setup_1.1.0.exe`，简体中文向导，按用户装到 `%LOCALAPPDATA%\Programs`，免管理员/UAC；同 AppId 新版覆盖升级 |
+| **绿色版** | 客户现场、不想装 | 把 **`release\green\OV双层PDF转换器\` 整个目录**拷到目标机器（onedir 包，exe 不能单独拷），双击根目录 **`启动-绿色版.bat`** 或目录内 `OV双层PDF转换器.exe`；分发用 `release\green\OV双层PDF转换器_1.2.0.zip`，解压即用 |
+| **安装包** | 正式分发 | 运行 `release\installer\OV双层PDF转换器_Setup_1.2.0.exe`，简体中文向导，按用户装到 `%LOCALAPPDATA%\Programs`，免管理员/UAC；同 AppId 新版覆盖升级 |
 
 
 macOS / Linux 用根目录的 `start.sh` / `start-browser.sh` / `diagnose.sh`（见[快速开始](#快速开始)）。
@@ -108,7 +116,7 @@ raster(Pillow) → ocr(rapidocr PP-OCRv6 · 可插拔引擎包，默认 CPU) →
 - **批量**：多文件 / 整个文件夹（webkitdirectory）/ 一键打包 zip 下载
 - **本地免下载**：结果直接写入用户输出文件夹（默认 `文档\OV-PDF输出\`，可在界面修改，持久化于 `data/config.json`）
 - **PDF→图像**：优先直抽内嵌原图（零重采样快路径），否则按 DPI 渲染
-- **多页 TIFF**：全黑白存 CCITT G4，否则 LZW；多页图像输出默认逐页落盘（`<原名>_p001.png`…），勾「压缩成 ZIP」才打 zip 包（`zip_output`）
+- **多页 TIFF**：全黑白存 CCITT G4，否则 LZW；逐页出图（PDF→PNG/JPG、TIFF→PNG）默认一个源文件一个同名文件夹（`<原文件名>/p001.png`…），勾「压缩成 ZIP」才打 zip 包（`zip_output`，包内同样是 `<原文件名>/p001.png`…）
 
 ## 构建交付包
 
@@ -131,8 +139,8 @@ uv sync                                                   # 首次：Python 3.12
 产物（均在 `release/`，不入库）：
 
 - `release\green\OV双层PDF转换器\` —— 绿色版 onedir 文件夹（**整个目录一起用**，含 `_internal`、`使用说明-先读我.txt`、`交付包目录说明.md`）
-- `release\green\OV双层PDF转换器_1.1.0.zip` —— 绿色版压缩包（解压即用）
-- `release\installer\OV双层PDF转换器_Setup_1.1.0.exe` —— **安装包（分发用，简体中文向导）**
+- `release\green\OV双层PDF转换器_1.2.0.zip` —— 绿色版压缩包（解压即用）
+- `release\installer\OV双层PDF转换器_Setup_1.2.0.exe` —— **安装包（分发用，简体中文向导）**
 - `release\README.md` —— 交付说明（由 `desktop/README-release.md` 模板 + 本次构建真实数据生成）
 
 依赖与约定：
@@ -254,7 +262,7 @@ pnpm dev        # http://localhost:5173，/api 与 /ws 自动代理到 8000
 
 ```powershell
 cd backend
-# 一、后端单元 + 接口集成（pytest：1.1.0 交付基线 546 passed / 2 环境失败 / 0 skipped，约 24s）
+# 一、后端单元 + 接口集成（pytest：1.2.0 交付基线 549 passed，需 8010 服务在线）
 #     81 条接口用例需要在线服务（默认 8010）；未起服务时这部分跳过。
 #     先另开窗口起服务：backend> .\.venv\Scripts\python.exe -m uvicorn app.main:app --port 8010
 .\.venv\Scripts\python.exe -m pytest tests/backend -q
@@ -270,9 +278,9 @@ $env:OV_QA_TMPDIR="D:\projects\ov-pdf-convent\.tmp\qa"
 .\.venv\Scripts\python.exe scripts\make_samples.py   # 造样张（中文 PNG/JPG + 双页 G4 TIFF）
 .\.venv\Scripts\python.exe scripts\test_sheet.py     # 分件表解析/校验/导出单测（含客户模板）
 .\.venv\Scripts\python.exe scripts\e2e.py            # 端到端（文本层/批量/合并/落盘/zip）
-.\.venv\Scripts\python.exe scripts\e2e_convert.py    # 转换矩阵（1.1.0 基线 40/40）
+.\.venv\Scripts\python.exe scripts\e2e_convert.py    # 转换矩阵（1.2.0 基线 40/40）
 .\.venv\Scripts\python.exe scripts\e2e_split.py      # 分件合并：40 页 → 12 件 / 3 卷 / 卷内目录
-.\.venv\Scripts\python.exe scripts\e2e_naming.py     # 命名契约（1.1.0 基线 38/38）
+.\.venv\Scripts\python.exe scripts\e2e_naming.py     # 命名契约（1.2.0 基线 38/38）
 .\.venv\Scripts\python.exe scripts\e2e_align.py      # 操作流对齐（87 项断言）
 .\.venv\Scripts\python.exe scripts\e2e_rotate.py     # 旋转/判向矩阵（42 项断言）
 .\.venv\Scripts\python.exe scripts\verify_alignment.py  # 文本层字符级对齐量化验证
@@ -359,7 +367,7 @@ cd backend
 | [`docs/手册/用户操作手册.md`](docs/手册/用户操作手册.md) | 面向使用者：第一次使用三步 / 批量合并 / 通用转换 / 任务结果 / 版本更新 / 常见问题 |
 | [`docs/设计/分件合并设计.md`](docs/设计/分件合并设计.md) | 分件合并设计契约：数据模型 / API 契约 / 视觉规范 / 模块地图 |
 | [`docs/设计/可插拔引擎-设计.md`](docs/设计/可插拔引擎-设计.md) | 引擎包机制、DirectML/CPU 实测、批处理结论、路线图 |
-| [`docs/设计/转换输出选项设计-20261110.md`](docs/设计/转换输出选项设计-20261110.md) | PDF→图片「逐页落盘 vs ZIP」的决策与实施结果 |
+| [`docs/设计/转换输出选项设计-20261110.md`](docs/设计/转换输出选项设计-20261110.md) | PDF→图片输出方式「同名文件夹 vs 压缩成 ZIP」的决策与实施结果，含 1.2.0 命名调整 |
 | [`docs/对标与对齐/操作流对齐-云鼎兰台.md`](docs/对标与对齐/操作流对齐-云鼎兰台.md) | 参考软件调查 / 差距表 / 新接口 / 面板结构 |
 | [`docs/对标与对齐/对标分析-云鼎兰台V2.0.md`](docs/对标与对齐/对标分析-云鼎兰台V2.0.md) | 云鼎兰台 V2.0 全貌与逐项对比、证据索引 |
 | [`docs/对标与对齐/操作流评审与改进建议-20261106.md`](docs/对标与对齐/操作流评审与改进建议-20261106.md) | 31 条操作流改进建议 |

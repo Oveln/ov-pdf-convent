@@ -363,8 +363,19 @@ _CONVERT_ZIP_DIRS = ("pdf2png", "pdf2jpg", "tiff2png")
 
 
 def _zip_output(options: dict) -> bool:
-    """多页逐页出图是否打 zip：默认 False = 按文件夹逐页落盘 ``<stem>_p001.<ext>``。"""
+    """逐页出图是否打 zip：默认 False = 一个源文件一个同名文件夹（``<stem>/p001.<ext>``）。"""
     return bool(options.get("zip_output", False))
+
+
+def _page_dir(out_dir: Path, stem: str) -> Path:
+    """逐页出图的产物文件夹：一个源文件一个同名文件夹（1.2.0 起的默认落盘方式）。
+
+    与分件合并「一件/一卷一个名字、不再套文件名前缀」对称：``<输出目录>/<原名>/
+    p001.png``、``p002.png``…，而不是把原名拼成每页文件的前缀。
+    """
+    d = out_dir / stem
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def _convert_out_dir(
@@ -382,16 +393,20 @@ def _convert_out_path(
 ) -> Path:
     """单个输入的产物路径（预览、跳过判定、真跑共用同一套命名）。
 
-    逐页出图方向（``_CONVERT_ZIP_DIRS``）多页源：``zip_output=True`` 出
-    ``<stem>.<ext>.zip``；默认（False）按文件夹逐页落盘，取第一页
-    ``<stem>_p001.<ext>`` 作代表路径（预览显示与跳过判定用）。
+    逐页出图方向（``_CONVERT_ZIP_DIRS``）：
+
+    - ``zip_output=True``：多页源出 ``<stem>.<ext>.zip``（单页源仍是一张 ``<stem>.<ext>``）；
+    - 默认（False）：每个源文件一个同名文件夹，取第一页 ``<stem>/p001.<ext>`` 作代表路径
+      （预览显示与跳过判定用）。
     """
     ext = _CONVERT_EXT.get(target, "")
     base = _convert_out_dir(out_root, rel, options)
-    if target in _CONVERT_ZIP_DIRS and pages > 1:
+    if target in _CONVERT_ZIP_DIRS:
         if _zip_output(options):
-            return base / f"{stem}{ext}.zip"
-        return base / f"{stem}_p001{ext}"
+            if pages > 1:
+                return base / f"{stem}{ext}.zip"
+            return base / f"{stem}{ext}"
+        return base / stem / f"p001{ext}"
     return base / f"{stem}{ext}"
 
 
@@ -405,10 +420,12 @@ def plan_convert_groups(
     """规划通用转换的产物（预览与真跑共用，§6.1）。
 
     落盘规则：``out/<源相对目录>/<原文件名>.<新扩展名>`` —— 目录与文件名都保持原样，
-    只换扩展名；``keep_structure=false`` 时全部平铺到 out 根。多页源（PDF / 多页 TIFF）
-    逐页出图时：``zip_output=True`` 打成一个 ``<stem>.<ext>.zip``（与 ``_save_pngs`` /
-    ``_save_jpgs`` 一致），默认按文件夹逐页落盘 ``<stem>_p001.<ext>``…，产物路径取第一页。
-    ``image2pdf + merge`` 是整批合成一份，名字取源目录名（上传模式仍「合并文档」）。
+    只换扩展名；``keep_structure=false`` 时全部平铺到 out 根。逐页出图方向（PDF→PNG/JPG、
+    多页 TIFF→PNG）：默认一个源文件一个同名文件夹 ``<原文件名>/p001.<ext>``…（不再是
+    ``<原文件名>_p001.<ext>`` 这种「文件名当前缀」）；``zip_output=True`` 多页源打成一个
+    ``<原文件名>.<ext>.zip``（内含 ``<原文件名>/p001.<ext>``…），单页源仍是一张
+    ``<原文件名>.<ext>``。``image2pdf + merge`` 是整批合成一份，名字取源目录名
+    （上传模式仍「合并文档」）。
     """
     if target == "image2pdf" and bool(options.get("merge")):
         from .core import catalog
@@ -1694,41 +1711,54 @@ class Pipeline:
     # ---------- 输出 ----------
     def _save_pngs(self, frames, out_dir: Path, stem: str, dpi: int,
                    zip_output: bool = False) -> list[dict]:
-        if len(frames) == 1:
-            out = out_dir / f"{stem}.png"
-            raster.save_png(frames[0], out, dpi)
-            return [{"name": out.name, "path": str(out), "kind": "png"}]
+        """逐页落盘：默认 ``<stem>/p001.png``…；``zip_output`` 时多页打 ``<stem>.png.zip``。
+
+        ``zip_output=True`` 且只有一页仍是一张 ``<stem>.png``（一张图没必要打包）。
+        zip 内含 ``<stem>/p001.png``…：解压后与「不压缩」的目录结构一致，多个源文件
+        的 zip 解到同一个文件夹也不会互相覆盖。
+        """
+        if not frames:
+            return []
         if zip_output:
+            if len(frames) == 1:
+                out = out_dir / f"{stem}.png"
+                raster.save_png(frames[0], out, dpi)
+                return [{"name": out.name, "path": str(out), "kind": "png"}]
             base = out_dir / f"{stem}.png.zip"
             with zipfile.ZipFile(base, "w", zipfile.ZIP_DEFLATED) as zf:
                 for i, fr in enumerate(frames, 1):
-                    zf.writestr(f"{stem}_p{i:03d}.png", raster.png_bytes(fr, dpi))
+                    zf.writestr(f"{stem}/p{i:03d}.png", raster.png_bytes(fr, dpi))
             return [{"name": base.name, "path": str(base), "kind": "zip"}]
+        sub = _page_dir(out_dir, stem)
         outs = []
         for i, fr in enumerate(frames, 1):
-            out = out_dir / f"{stem}_p{i:03d}.png"
+            out = sub / f"p{i:03d}.png"
             raster.save_png(fr, out, dpi)
-            outs.append({"name": out.name, "path": str(out), "kind": "png"})
+            outs.append({"name": f"{stem}/p{i:03d}.png", "path": str(out), "kind": "png"})
         return outs
 
     def _save_jpgs(self, frames, out_dir: Path, stem: str, dpi: int,
                    quality: int | None = None, zip_output: bool = False) -> list[dict]:
+        """逐页落盘：默认 ``<stem>/p001.jpg``…；``zip_output`` 时多页打 ``<stem>.jpg.zip``。"""
         quality = int(settings.JPEG_QUALITY if quality is None else quality)
-        if len(frames) == 1:
-            out = out_dir / f"{stem}.jpg"
-            raster.save_jpg(frames[0], out, quality)
-            return [{"name": out.name, "path": str(out), "kind": "jpg"}]
+        if not frames:
+            return []
         if zip_output:
+            if len(frames) == 1:
+                out = out_dir / f"{stem}.jpg"
+                raster.save_jpg(frames[0], out, quality)
+                return [{"name": out.name, "path": str(out), "kind": "jpg"}]
             base = out_dir / f"{stem}.jpg.zip"
             with zipfile.ZipFile(base, "w", zipfile.ZIP_DEFLATED) as zf:
                 for i, fr in enumerate(frames, 1):
-                    zf.writestr(f"{stem}_p{i:03d}.jpg", raster.jpg_bytes(fr, quality, dpi))
+                    zf.writestr(f"{stem}/p{i:03d}.jpg", raster.jpg_bytes(fr, quality, dpi))
             return [{"name": base.name, "path": str(base), "kind": "zip"}]
+        sub = _page_dir(out_dir, stem)
         outs = []
         for i, fr in enumerate(frames, 1):
-            out = out_dir / f"{stem}_p{i:03d}.jpg"
+            out = sub / f"p{i:03d}.jpg"
             raster.save_jpg(fr, out, quality)
-            outs.append({"name": out.name, "path": str(out), "kind": "jpg"})
+            outs.append({"name": f"{stem}/p{i:03d}.jpg", "path": str(out), "kind": "jpg"})
         return outs
 
     def _save_tiff(self, frames, out_dir: Path, stem: str, dpi: int) -> dict:

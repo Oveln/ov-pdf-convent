@@ -14,7 +14,8 @@
 4. image2pdf + merge → 单份 out/扫描A.pdf（17 页），预览同路径
 5. keep_structure=false → 全部平铺到输出根
 6. skip_existing=true 二次运行 → 全部跳过（status=done，产物不改）
-7. pdf2png：默认逐页散页 <stem>_p001.png…；勾 zip_output 才出 <stem>.png.zip（预览同规则）
+7. pdf2png：默认每个源文件一个同名文件夹（<stem>/p001.png…）；勾 zip_output 才出 <stem>.png.zip
+   （zip 内同样是 <stem>/p001.png…，预览同规则）
 8. 上传模式（无 source_folder）→ 落输出根、保持原名（旧行为不变）
 9. 预览的 skipped / out_root 字段与实际输出目录一致
 """
@@ -302,7 +303,7 @@ def case6_skip_existing() -> None:
 
 
 def case7_pdf2png() -> None:
-    section("用例7：pdf2png —— 默认逐页散页 _p001；勾 zip_output 才打包")
+    section("用例7：pdf2png —— 默认每个 PDF 一个同名文件夹；勾 zip_output 才打包")
     OUT6.mkdir(parents=True, exist_ok=True)
     src_dir = OUT6 / "src"
     shutil.rmtree(src_dir, ignore_errors=True)
@@ -321,16 +322,16 @@ def case7_pdf2png() -> None:
     doc.save(str(src_dir / "multi.pdf"))
     doc.close()
 
-    want_loose = ["multi_p001.png", "multi_p002.png", "multi_p003.png", "single.png"]
+    want_loose = ["multi/p001.png", "multi/p002.png", "multi/p003.png", "single/p001.png"]
 
-    # ① 默认（zip_output 缺省 False）：多页源逐页散页落盘
+    # ① 默认（zip_output 缺省 False）：每个 PDF 一个同名文件夹、页名 p001…
     out = OUT6 / "out"
     shutil.rmtree(out, ignore_errors=True)
     o = opts(out)
     pv = preview("pdf2png", o, str(src_dir))
     # 预览每个输入文件只报 1 条 → 多页源取第一页作代表路径
-    check(preview_paths(pv, out) == ["multi_p001.png", "single.png"],
-          "预览：默认取第一页作代表", preview_paths(pv, out))
+    check(preview_paths(pv, out) == ["multi/p001.png", "single/p001.png"],
+          "预览：每个源文件一个文件夹、取第一页作代表", preview_paths(pv, out))
     tid = create_task("pdf2png", o, str(src_dir))
     t = wait_task(tid)
     check(t["status"] == "done", "任务完成", t["status"])
@@ -350,7 +351,8 @@ def case7_pdf2png() -> None:
           rel_files(out_zip))
     with zipfile.ZipFile(out_zip / "multi.png.zip") as zf:
         names = sorted(zf.namelist())
-    check(names == ["multi_p001.png", "multi_p002.png", "multi_p003.png"], "zip 内 3 张图", names)
+    check(names == ["multi/p001.png", "multi/p002.png", "multi/p003.png"],
+          "zip 内 3 张图（与不压缩时同结构）", names)
 
 
 def case8_upload() -> None:

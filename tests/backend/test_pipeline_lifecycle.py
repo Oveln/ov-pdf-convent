@@ -240,13 +240,13 @@ def test_dispatch_png2tiff(pipe, sample_png, tmp_path):
 
 
 def test_dispatch_pdf2png_multipage_folder_default(pipe, tmp_path):
-    """默认（zip_output=False）多页 PDF 逐页落盘散页；zip_output=True 才出 zip。"""
+    """默认（zip_output=False）每个 PDF 一个同名文件夹、页名 p001…；zip_output=True 才出 zip。"""
     pdf = _noise_pdf(tmp_path / "doc.pdf", pages=2)
     t = Task(id="t", target="pdf2png", options={"dpi": 72}, out_dir=str(tmp_path))
     t.paths["doc.pdf"] = str(pdf)
     fs = FileState(name="doc.pdf")
     pipe._dispatch(t, fs)
-    assert [o["name"] for o in fs.outputs] == ["doc_p001.png", "doc_p002.png"]
+    assert [o["name"] for o in fs.outputs] == ["doc/p001.png", "doc/p002.png"]
     assert fs.pages == 2
     assert fs.stage_ms.get("fastpath_extracted") == 2.0
     assert all((tmp_path / o["name"]).is_file() for o in fs.outputs)
@@ -273,7 +273,7 @@ def test_dispatch_pdf2jpg_uses_option_quality(pipe, tmp_path):
                  options={"dpi": 72, "jpeg_quality": quality}, out_dir=str(out_dir))
         t.paths["q.pdf"] = str(pdf)
         pipe._dispatch(t, FileState(name="q.pdf"))
-        sizes[quality] = (out_dir / "q.jpg").stat().st_size
+        sizes[quality] = (out_dir / "q" / "p001.jpg").stat().st_size
     assert sizes[95] > sizes[5] * 1.5, f"jpeg_quality 未生效：{sizes}"
 
 

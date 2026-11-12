@@ -715,15 +715,6 @@ def _find_output(tid: str, name: str | None):
     raise HTTPException(404, "未找到输出文件")
 
 
-@router.get("/results/{tid}/{name}")
-def download(tid: str, name: str):
-    _t, _f, o = _find_output(tid, name)
-    p = Path(o["path"])
-    if not p.exists():
-        raise HTTPException(404, "文件已被清理")
-    return FileResponse(p, filename=o["name"])
-
-
 @router.get("/results/{tid}/all/all.zip")
 def download_all(tid: str):
     """一键打包：任务全部输出打成一个 zip。"""
@@ -735,17 +726,30 @@ def download_all(tid: str):
     paths = [Path(o["path"]) for f in t.files for o in f.outputs if Path(o["path"]).exists()]
     if not paths:
         raise HTTPException(404, "没有可下载的输出")
-    # 分件合并的输出按案卷分目录，打包时保留相对路径，避免同名互相覆盖
+    # 分件合并按案卷分目录、逐页出图按源文件分文件夹：打包时保留相对路径，避免同名互相覆盖
     root = Path(t.out_dir) if t.out_dir else paths[0].parent
     zip_path = root / "_all.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for p in paths:
             try:
-                arc = str(p.relative_to(root))
+                # zip 内一律用 /（Windows 的 \ 在 zip 里不是目录分隔符，解压会变成一个怪名字）
+                arc = p.relative_to(root).as_posix()
             except ValueError:
                 arc = p.name
             zf.write(p, arcname=arc)
     return FileResponse(zip_path, filename=f"{tid}_outputs.zip")
+
+
+# 注意：本路由必须定义在 ``/results/{tid}/all/all.zip`` **之后** —— ``{name:path}`` 会
+# 吞掉多段路径（逐页出图的产物名是 ``<原文件名>/p001.png`` 这种带目录的名字，1.2.0 起）。
+@router.get("/results/{tid}/{name:path}")
+def download(tid: str, name: str):
+    _t, _f, o = _find_output(tid, name)
+    p = Path(o["path"])
+    if not p.exists():
+        raise HTTPException(404, "文件已被清理")
+    # 产物名可能带目录前缀（``<原名>/p001.png``）：下载文件名只取最后一段
+    return FileResponse(p, filename=Path(o["path"]).name)
 
 
 @router.get("/boxes/{tid}")

@@ -814,7 +814,7 @@ def case_D5(pid: int | None) -> None:
             shutil.copy2(p, src / p.name)
         elif z.is_file():
             with zipfile.ZipFile(z) as zf:
-                zf.extractall(src / base)
+                zf.extractall(src)          # zip 内自带 <base>/ 目录（1.2.0 起）
     for s in SUBSET[3:]:
         base = s.replace(".pdf", "")
         z = OUT / "D2_pdf2jpg" / f"{base}.jpg.zip"
@@ -823,7 +823,7 @@ def case_D5(pid: int | None) -> None:
             shutil.copy2(j, src / j.name)
         elif z.is_file():
             with zipfile.ZipFile(z) as zf:
-                zf.extractall(src / base)
+                zf.extractall(src)          # 同上
     n_in = sum(1 for _ in src.rglob("*") if _.is_file())
     o = opts(out, output_format="pdf")
     t, m = run("png2tiff", o, str(src), pid=pid, timeout=1800)
@@ -855,7 +855,7 @@ def case_D6(pid: int | None) -> None:
         if p.name.endswith(".png.zip"):
             base = rel.name[: -len(".png.zip")]
             with zipfile.ZipFile(p) as zf:
-                zf.extractall(src / rel.parent / base)
+                zf.extractall(src / rel.parent)   # zip 内自带 <base>/ 目录（1.2.0 起）
         else:
             dst = src / rel
             dst.parent.mkdir(parents=True, exist_ok=True)

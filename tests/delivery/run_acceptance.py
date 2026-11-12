@@ -939,14 +939,16 @@ def functional_suite(app: AppHolder, version: str, work: Path, ev: Path,
         })
         tid = r.json().get("task_id") if r.status_code == 200 else ""
         det = poll_task(app, tid) if tid else {}
-        pngs = sorted((dirs["out"] / "pdf2png").glob("in_image_p*.png"))
+        pngs = sorted((dirs["out"] / "pdf2png").glob("in_image/p*.png"))
         ok = (r.status_code == 200 and det.get("status") == "done"
               and len(pngs) == 2 and all(p.stat().st_size > 1000 for p in pngs))
         for p in pngs[:2]:
             shutil.copy2(p, ev / p.name)
-        rec.add("G07", "pdf2png：2 页 PDF → 逐页 PNG", "PASS" if ok else "FAIL",
+        rec.add("G07", "pdf2png：2 页 PDF → 每个 PDF 一个文件夹、逐页 PNG",
+                "PASS" if ok else "FAIL",
                 f"{time.time() - t0:.1f}s status={det.get('status')} "
-                f"png={[(p.name, p.stat().st_size) for p in pngs]} err={det.get('error') or ''}",
+                f"png={[(p.parent.name + '/' + p.name, p.stat().st_size) for p in pngs]} "
+                f"err={det.get('error') or ''}",
                 str(ev))
     except Exception as e:  # noqa: BLE001
         rec.add("G07", "pdf2png：2 页 PDF → 逐页 PNG", "FAIL",

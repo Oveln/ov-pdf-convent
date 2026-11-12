@@ -6,7 +6,7 @@
 ; desktop/build_release.py 构建前会交叉校验，不一致会直接以中文报错停止构建。
 
 #define MyAppName "OV双层PDF转换器"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "OV"
 #define MyAppExeName "OV双层PDF转换器.exe"
 #define MyAppComments "把扫描件 / 图片 / PDF 转成可搜索的双层 PDF（可复制文字），本机离线运行、不联网。"

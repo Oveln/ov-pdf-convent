@@ -95,7 +95,7 @@ def test_b2(app: L.App) -> None:
     L.has_text(main, '方向 PDF → PNG（手动）', '底部方向（手动）')
     L.not_has_text(main, '输出格式', 'PDF→PNG 时不应显示「输出格式」')
     L.has_text(main, 'PDF → PNG · 产物 .png', '产物提示')
-    L.has_text(main, '→ sample1.png', '清单预测输出扩展名')
+    L.has_text(main, '→ sample1\\p001.png', '清单预测输出（每份源文件一个文件夹）')
     app.shot('b2-direction-pdf2png')
 
     L.pick_select(page, trig, '图像 → PDF')
@@ -244,11 +244,11 @@ def test_b6(app: L.App) -> None:
     app.shot('b6-back-to-convert-kept')
 
 
-@L.case('B7', '逐页出图方向：压缩成 ZIP 勾选框默认关，产物按文件夹散页落盘',
+@L.case('B7', '逐页出图方向：压缩成 ZIP 勾选框默认关，产物按源文件分文件夹落盘',
        steps='转换页选方向「TIFF → PNG」→ 读「压缩成 ZIP」勾选框 → 默认不勾直接跑 → 看磁盘；'
              '再勾上跑一次 → 看磁盘',
        expect='勾选框只在逐页方向（PDF→PNG/JPG、TIFF→PNG）出现、默认未勾选；'
-              '不勾时多页源逐页散页 <名>_p001.png…；勾上后出 <名>.png.zip')
+              '不勾时每个源文件一个同名文件夹（<名>\\p001.png…）；勾上后出 <名>.png.zip')
 def test_b7(app: L.App) -> None:
     page = _open_convert(app)
     trig = _direction_trigger(page)
@@ -283,12 +283,12 @@ def test_b7(app: L.App) -> None:
 
     d1 = _out_dir(tid1)
     L.check(d1 is not None, '找不到本任务的输出目录')
-    loose = sorted(p.name for p in d1.glob('sample_multi_p*.png')) if d1 else []
-    L.eq(loose, ['sample_multi_p001.png', 'sample_multi_p002.png', 'sample_multi_p003.png'],
-         '默认模式下的逐页散页产物')
+    loose = sorted(p.name for p in (d1 / 'sample_multi').glob('p*.png')) if d1 else []
+    L.eq(loose, ['p001.png', 'p002.png', 'p003.png'],
+         '默认模式下每个源文件一个同名文件夹、页名 p001…')
     L.check(d1 is not None and not (d1 / 'sample_multi.png.zip').exists(),
             '默认模式不应产出 zip')
-    L.note(f'默认模式产物 {loose}')
+    L.note(f'默认模式产物 sample_multi\\{loose}')
     app.shot('b7-loose-outputs')
 
     # ② 勾上：同一份多页 TIFF 打 zip
