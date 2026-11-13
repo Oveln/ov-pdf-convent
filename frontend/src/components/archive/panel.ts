@@ -11,8 +11,10 @@ export interface PanelRow {
   key: string
   /** 档号：直接合并=末层文件夹名（或前缀链），分件合并=文件级档号 */
   code: string
-  /** 页号显示：起止页或分件表的页区间 */
+  /** 页号显示：起止页或分件表的页区间（卷内页码） */
   pageLabel: string
+  /** 页号 tooltip：全局页流区间（卷内页码换算后的真实切页位置） */
+  pageLabelTitle?: string
   /** pending / running / done / skipped / error / cancelled */
   status: string
   /** 图像文件路径（相对路径，tooltip 给绝对路径） */
@@ -162,9 +164,16 @@ export function directRows(folders: ScanFolder[], o: RowOpts): PanelRow[] {
 
 /** 分件合并：分件表一行 = 一份产物（output_format=tif 时为 .tif） */
 export function sheetRows(rows: EditableRow[], files: ScanFile[], o: RowOpts): PanelRow[] {
-  const pattern = o.namePattern?.trim() || '{file_no}_{title}'
+  // 与后端缺省一致（默认 {title}）
+  const pattern = o.namePattern?.trim() || '{title}'
   return rows.map((r, i) => {
-    const covered = r.pages > 0 ? filesForRange(files, r.start, r.end) : []
+    // 页流定位优先用全局页号 g_start/g_end（服务端回填或本地按卷 offset 换算）：
+    // 卷内 start/end 是「本卷第几张」，拿它当扁平页流下标会把后面的卷全部错位。
+    // 只在拿不到全局页号时（旧服务端）才退回 start/end 兜底。
+    const gs = r.g_start ?? 0
+    const ge = r.g_end ?? 0
+    const hasG = gs >= 1 && ge >= gs
+    const covered = r.pages > 0 ? filesForRange(files, hasG ? gs : r.start, hasG ? ge : r.end) : []
     const code = r.file_no || r.volume_no || `件${i + 1}`
     const rendered =
       renderName(pattern, {
@@ -180,6 +189,7 @@ export function sheetRows(rows: EditableRow[], files: ScanFile[], o: RowOpts): P
       key: `r${r.uid}`,
       code,
       pageLabel: r.pages > 0 ? `${r.start}-${r.end}` : r.page_spec || '—',
+      pageLabelTitle: hasG ? `卷内 ${r.start}-${r.end} · 全局页流 ${gs}-${ge}` : undefined,
       status: 'pending',
       pathLabel: pathLabelOf(covered),
       pathTitle: pathTitleOf(covered),

@@ -1,0 +1,257 @@
+"""按案卷目录分卷：把「根目录 / 案卷目录 / 若干图片」的扫描件组织成逐卷页流。
+
+客户真实数据形态与分件表含义（2026-11-13 确认）：
+
+- 根目录下的一级子目录 = 一个案卷；分件表「案卷级档号」就是该目录名，
+  用来**定位**这个案卷的图片目录；
+- 分件表「页号」是该案卷目录内第几张图片到第几张图片（卷内页码）；
+- 分件表「文件级档号」不参与切片，只在生成产物文件名时用到。
+
+因此 split_merge 不能把整棵树拍平成一条页流再按表推导卷边界（任何一卷页数偏差
+都会让后面所有卷错位，且校验发现不了）。本模块负责：
+
+1. ``build_volume_streams``：把扫描条目按一级子目录分组，得到逐卷页流；
+2. ``bind_volumes``：把分件表的卷（按表内顺序）绑定到目录（先按目录名精确匹配，
+   匹配不到再按顺序兜底并 warn），逐卷对账「目录实际页数 vs 表引用最大页」；
+3. ``span_map``：把各卷在扁平页流中的起始页算出来（按目录自然顺序），供
+   ``sheet.resolve_rows`` 生成全局页号 ``g_start/g_end``。
+
+纯逻辑模块：只数页（``archive.page_count`` 只读元数据），不解码像素。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable, Mapping, Sequence
+
+from . import archive
+from . import fs as fsmod
+
+
+@dataclass
+class VolumeStream:
+    """一个案卷目录 = 一条独立页流。"""
+
+    #: 磁盘上的一级子目录名（相对根目录的第一段）
+    name: str
+    #: 相对根目录的路径文本（通常等于 name；多级时保留第一段）
+    rel: str
+    #: 卷内文件（任务内文件名, 绝对路径），按相对路径自然排序
+    entries: list[tuple[str, Path]] = field(default_factory=list)
+    #: 卷内总页数（多页 PDF/TIFF 按实际页数）
+    pages: int = 0
+
+    @property
+    def paths(self) -> list[Path]:
+        return [p for _n, p in self.entries]
+
+
+def _first_segment(rel: str) -> str:
+    """相对路径的第一段目录名；没有分隔符返回空串（文件直接在根目录）。"""
+    text = (rel or "").replace("\\", "/").strip("/")
+    if "/" not in text:
+        return ""
+    return text.split("/", 1)[0]
+
+
+def build_volume_streams(
+    entries: Sequence[tuple[str, Path]],
+    source_root: str | Path | None,
+) -> list[VolumeStream] | None:
+    """扫描条目 → 逐卷页流（按目录自然顺序）。
+
+    仅当**每个文件都位于根目录下的一级子目录里**时返回卷列表；否则返回 ``None``，
+    调用方沿用旧的「整棵树一条扁平页流」逻辑（例如 120 考卷那种根目录直接放 PDF、
+    或上传时没有目录信息的情况）。
+
+    目录名取自相对路径的第一段；卷内文件按相对路径自然排序（1,2,10 不会排成
+    1,10,2），与 ``fs.scan_folder`` 的页流顺序一致。
+    """
+    if source_root is None:
+        return None
+    root = Path(source_root)
+    rows: list[tuple[str, Path, str]] = []
+    for name, path in entries:
+        rel = fsmod.relative_of(path, root)
+        if not rel or rel == name and Path(path).parent == Path(root) and "/" not in rel:
+            # 文件就在根目录下（rel 为空/等于文件名）→ 不是「根/卷/图」结构
+            return None
+        top = _first_segment(rel)
+        if not top:
+            return None
+        rows.append((name, path, rel))
+    if not rows:
+        return None
+    rows.sort(key=lambda item: archive.natural_key(item[2].replace("\\", "/")))
+
+    streams: dict[str, VolumeStream] = {}
+    for name, path, rel in rows:
+        top = _first_segment(rel)
+        stream = streams.get(top)
+        if stream is None:
+            stream = VolumeStream(name=top, rel=top)
+            streams[top] = stream
+        stream.entries.append((name, path))
+    for stream in streams.values():
+        stream.pages = sum(archive.page_count(p) for _n, p in stream.entries)
+    return list(streams.values())
+
+
+def span_map(streams: Sequence[VolumeStream]) -> dict[str, tuple[int, int]]:
+    """各卷在扁平页流中的 ``(起始页 1 基, 页数)``，按目录自然顺序累加。"""
+    out: dict[str, tuple[int, int]] = {}
+    cursor = 1
+    for stream in streams:
+        out[stream.name] = (cursor, stream.pages)
+        cursor += stream.pages
+    return out
+
+
+def _norm(name: str) -> str:
+    """目录名/档号归一化：去空白、大小写不敏感（Windows 路径语义）。"""
+    return str(name or "").strip().casefold()
+
+
+@dataclass
+class VolumeBinding:
+    """分件表的一卷 ↔ 一个目录。"""
+
+    volume_no: str
+    stream: VolumeStream
+    required_pages: int = 0
+    rows: int = 0
+    matched_by: str = "name"  # name | order
+
+
+@dataclass
+class VolumePlan:
+    """分卷结果 + 对账信息（预览/任务/校验共用）。"""
+
+    streams: list[VolumeStream]
+    bindings: dict[str, VolumeBinding]
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    #: 分件表卷序里的对账行（含未绑定的卷 / 未使用的目录）
+    volumes: list[dict] = field(default_factory=list)
+    total_pages: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+
+def bind_volumes(
+    volume_groups: Sequence[tuple[str, int, int]],
+    streams: Sequence[VolumeStream],
+) -> VolumePlan:
+    """分件表的卷（表内顺序）绑定到目录，并逐卷对账。
+
+    ``volume_groups``：``[(案卷级档号, 表引用最大页, 行数)]``，按表内连续分组顺序。
+    绑定规则：
+
+    1. 目录名与档号归一化后完全相同 → 直接绑定（``matched_by="name"``）；
+    2. 否则按目录自然顺序取下一个未使用目录（``matched_by="order"``），并记 warning；
+    3. 没有目录可绑 → error（fail-closed）。
+
+    对账：目录实际页数 < 表引用最大页 → error（该卷的件切不出来）；
+    目录多出的页（卷尾未纳入分件表的页）只记 info，不阻塞。
+    """
+    by_name = {_norm(s.name): s for s in streams}
+    used: set[str] = set()
+    bindings: dict[str, VolumeBinding] = {}
+    rows_out: list[dict] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+    order_cursor = 0
+
+    for volume_no, required, row_count in volume_groups:
+        key = _norm(volume_no)
+        stream = None
+        matched_by = "name"
+        if not key:
+            errors.append(
+                f"分件表有 {row_count} 行的案卷级档号为空，无法定位案卷目录"
+            )
+            rows_out.append({
+                "name": volume_no, "actual_pages": 0, "required_pages": required,
+                "sheet_pages": required, "ok": False, "extra_pages": 0,
+                "rows": row_count, "used": False, "dir": "", "matched_by": "",
+            })
+            continue
+        if key in by_name and by_name[key].name not in used:
+            stream = by_name[key]
+        else:
+            while order_cursor < len(streams) and streams[order_cursor].name in used:
+                order_cursor += 1
+            if order_cursor < len(streams):
+                stream = streams[order_cursor]
+                matched_by = "order"
+                warnings.append(
+                    f"案卷 {volume_no} 没有同名目录，按目录顺序对应到 {stream.name}"
+                )
+        if stream is None:
+            errors.append(
+                f"案卷 {volume_no} 找不到对应的目录（根目录下共 {len(streams)} 个目录）"
+            )
+            rows_out.append({
+                "name": volume_no, "actual_pages": 0, "required_pages": required,
+                "sheet_pages": required, "ok": False, "extra_pages": 0,
+                "rows": row_count, "used": False, "dir": "", "matched_by": "",
+            })
+            continue
+        used.add(stream.name)
+        binding = VolumeBinding(
+            volume_no=volume_no, stream=stream, required_pages=required,
+            rows=row_count, matched_by=matched_by,
+        )
+        bindings.setdefault(volume_no, binding)
+        actual = stream.pages
+        ok = actual >= required
+        if not ok:
+            errors.append(
+                f"案卷 {volume_no}（目录 {stream.name}）只有 {actual} 页，"
+                f"分件表引用到第 {required} 页"
+            )
+        if actual > required:
+            warnings.append(
+                f"案卷 {volume_no} 卷尾有 {actual - required} 页未纳入分件表"
+                f"（第 {required + 1}-{actual} 页，不参与切片）"
+            )
+        rows_out.append({
+            "name": volume_no,
+            "dir": stream.name,
+            "actual_pages": actual,
+            "required_pages": required,
+            "sheet_pages": required,
+            "ok": ok,
+            "extra_pages": max(0, actual - required),
+            "rows": row_count,
+            "used": True,
+            "matched_by": matched_by,
+        })
+
+    for stream in streams:
+        if stream.name not in used:
+            warnings.append(f"目录 {stream.name}（{stream.pages} 页）没有出现在分件表中，已忽略")
+            rows_out.append({
+                "name": stream.name,
+                "dir": stream.name,
+                "actual_pages": stream.pages,
+                "required_pages": 0,
+                "sheet_pages": 0,
+                "ok": True,
+                "extra_pages": stream.pages,
+                "rows": 0,
+                "used": False,
+                "matched_by": "",
+            })
+
+    total = sum(s.pages for s in streams)
+    return VolumePlan(
+        streams=list(streams),
+        bindings=bindings,
+        errors=errors,
+        warnings=warnings,
+        volumes=rows_out,
+        total_pages=total,
+    )

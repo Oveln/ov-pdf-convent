@@ -57,3 +57,18 @@ export function readBoolPref(key: string, fallback: boolean): boolean {
 export function writeBoolPref(key: string, value: boolean): void {
   writePref(key, value ? '1' : '0')
 }
+
+/** 分件合并产物命名模板默认值（与后端 catalog.DEFAULT_NAME_PATTERN 一致） */
+export const NAME_PATTERN_DEFAULT = '{title}'
+/** 旧版默认值：缓存/偏好里恰好等于它视为「从没手动改过」，读取时一次性升级 */
+const NAME_PATTERN_LEGACY = '{file_no}_{title}'
+
+/** 读默认命名模板偏好；存量值等于旧默认时升级为新默认（显式改过的其它模板不受影响） */
+export function readNamePatternPref(): string {
+  const v = readPref(PREF.namePattern, NAME_PATTERN_DEFAULT)
+  if (v === NAME_PATTERN_LEGACY) {
+    writePref(PREF.namePattern, NAME_PATTERN_DEFAULT) // bumpPrefsRev：页签缓存按新默认重建
+    return NAME_PATTERN_DEFAULT
+  }
+  return v
+}

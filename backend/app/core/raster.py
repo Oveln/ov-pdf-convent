@@ -44,6 +44,7 @@ def save_png(img: Image.Image, path: Path, dpi: int) -> None:
 
 
 def save_jpg(img: Image.Image, path: Path, quality: int = 85) -> None:
+    _ensure_jpeg_encodable(img)
     if img.mode not in ("RGB", "L"):
         img = img.convert("RGB")
     kwargs: dict = {"quality": quality}
@@ -55,6 +56,7 @@ def save_jpg(img: Image.Image, path: Path, quality: int = 85) -> None:
 
 
 def jpg_bytes(img: Image.Image, quality: int = 85, dpi: int = 300) -> bytes:
+    _ensure_jpeg_encodable(img)
     if img.mode not in ("RGB", "L"):
         img = img.convert("RGB")
     buf = BytesIO()
@@ -79,14 +81,37 @@ def png_bytes(img: Image.Image, dpi: int) -> bytes:
     return buf.getvalue()
 
 
+#: libjpeg 单边像素硬上限（帧头 16 位字段再留安全余量）；超出即拒绝编码
+JPEG_MAX_DIMENSION = 65500
+
+
+def _ensure_jpeg_encodable(img: Image.Image) -> None:
+    """JPEG 输出前检查单边尺寸，超限抛中文 ValueError（humanize 原样透出）。
+
+    不做前置检查时，Pillow 会把 libjpeg 的尺寸拒绝包装成一句误导性的
+    「OSError: broken data stream when writing image file」（真实原因被吞掉），
+    上层再误报成「图片文件损坏」。
+    """
+    long_side = max(img.width, img.height)
+    if long_side > JPEG_MAX_DIMENSION:
+        raise ValueError(
+            f"图片单边 {long_side} 像素，超过 JPEG 上限 {JPEG_MAX_DIMENSION}："
+            "请改用 PDF/PNG/TIFF 输出，或降低 DPI 后重试"
+        )
+
+
 def encode_for_pdf(img: Image.Image, quality: int = 80) -> tuple[bytes, str]:
-    """黑白 → PNG(Flate)，灰/彩 → JPEG。返回 (数据, 扩展名)。"""
-    if img.mode == "1":
-        buf = BytesIO()
-        img.save(buf, "PNG")
-        return buf.getvalue(), "png"
-    if img.mode not in ("RGB", "L"):
+    """一律 PNG(Flate) 无损编码，返回 (数据, 扩展名)。
+
+    曾按「黑白 → PNG，灰/彩 → JPEG」编码；全部改走 PNG 的原因：
+    - libjpeg 单边上限 65500 像素，扫描坏 MediaBox 出的超宽页（如实测
+      71162×3635）在 JPEG 编码下必然失败，且 Pillow 把编码器失败统一误报成
+      「broken data stream when writing image file」，前端再误报「图片损坏」；
+    - 档案产物要求保真，无损 PNG 的体积代价可接受。
+    quality 参数保留仅为兼容旧调用签名；PNG 不支持的模式（如 CMYK）转 RGB。
+    """
+    if img.mode not in ("1", "L", "P", "LA", "RGB", "RGBA"):
         img = img.convert("RGB")
     buf = BytesIO()
-    img.save(buf, "JPEG", quality=quality)
-    return buf.getvalue(), "jpeg"
+    img.save(buf, "PNG")
+    return buf.getvalue(), "png"

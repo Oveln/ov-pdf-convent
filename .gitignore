@@ -30,8 +30,8 @@ backend/data/
 *.log
 tests/.artifacts/
 
-# ---- 测试临时目录（pytest basetemp 兜底落到仓库根时） ----
-/pytest-of-*/
+# ---- 测试临时目录（pytest basetemp 可能落到仓库根或 backend/） ----
+pytest-of-*/
 pytest-cache-files-*/
 /.tmp/
 **/.tmp/

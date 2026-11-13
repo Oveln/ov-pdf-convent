@@ -194,3 +194,151 @@ def write_files_xlsx(
     wb.save(str(out))
     wb.close()
     return out
+
+
+#: 元数据导出列（扫描完成即可导出，不必等转换）：案卷分组 + 卷内起止页
+META_COLUMNS: tuple[tuple[str, str, int, str], ...] = (
+    ("seq", "序号", 6, "center"),
+    ("volume", "案卷", 26, "left"),
+    ("name", "文件名", 40, "left"),
+    ("kind", "类型", 10, "center"),
+    ("pages", "页数", 8, "center"),
+    ("start", "卷内起始页", 11, "center"),
+    ("end", "卷内结束页", 11, "center"),
+    ("size", "大小(KB)", 11, "center"),
+)
+
+#: 分件表附表列（导入分件表时追加「分件表」工作表）
+SHEET_META_COLUMNS: tuple[tuple[str, str, int, str], ...] = (
+    ("seq", "序号", 6, "center"),
+    ("volume_no", "案卷级档号", 26, "left"),
+    ("file_no", "文件级档号", 30, "left"),
+    ("title", "题名", 40, "left"),
+    ("page_spec", "页号", 14, "center"),
+    ("pages", "页数", 8, "center"),
+    ("status", "状态", 12, "center"),
+)
+
+
+def _first_segment(rel: str) -> str:
+    """相对路径的一级目录名（案卷目录）；文件直接在根下时为空串。"""
+    text = str(rel or "").replace("\\", "/").strip("/")
+    return text.split("/", 1)[0] if "/" in text else ""
+
+
+def write_meta_xlsx(
+    files: Sequence[Mapping[str, Any]],
+    out_path: str | Path,
+    *,
+    rows: Sequence[Mapping[str, Any]] | None = None,
+    title: str = "元数据",
+) -> Path:
+    """扫描完成即可导出的元数据（不转换、不读文件内容）。
+
+    ``files``：前端扫描结果（``name / rel / pages / size / kind``），``rel`` 是相对
+    原图根目录的路径 —— 其一级目录即案卷目录，卷内起止页在该案卷内累加。
+
+    ``rows`` 给定时（分件表已导入）追加第二个工作表「分件表」：文件级档号 / 题名 /
+    页号 / 页数，状态列为「待转换」（导出时尚未转换）。
+    """
+    items: list[dict[str, Any]] = [dict(f) for f in (files or []) if isinstance(f, Mapping)]
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = _sheet_title(title)
+
+    for col, (_key, header, width, _align) in enumerate(META_COLUMNS, start=1):
+        cell = ws.cell(row=1, column=col, value=header)
+        cell.font = _HEADER_FONT
+        cell.fill = _HEADER_FILL
+        cell.alignment = _CENTER
+        cell.border = _BORDER
+        ws.column_dimensions[get_column_letter(col)].width = width
+    ws.row_dimensions[1].height = 20
+
+    # 按案卷分组（保持页流顺序），卷内页号在各卷内累加
+    order: list[str] = []
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        vol = _first_segment(_as_text(item.get("rel")) or _as_text(item.get("name")))
+        if vol not in buckets:
+            buckets[vol] = []
+            order.append(vol)
+        buckets[vol].append(item)
+
+    r = 2
+    seq = 1
+    total_pages = 0
+    total_kb = 0.0
+    for vol in order:
+        cursor = 0
+        for item in buckets[vol]:
+            pages = max(0, _as_int(item.get("pages")))
+            size_kb = _kb(item.get("size"))
+            start, end = (cursor + 1, cursor + pages) if pages > 0 else (_EMPTY, _EMPTY)
+            cursor += pages
+            total_pages += pages
+            total_kb += size_kb
+            values: dict[str, Any] = {
+                "seq": seq,
+                "volume": vol,
+                "name": _as_text(item.get("name")),
+                "kind": _as_text(item.get("kind")),
+                "pages": pages,
+                "start": start,
+                "end": end,
+                "size": size_kb,
+            }
+            for col, (key, _header, _width, align) in enumerate(META_COLUMNS, start=1):
+                _put(ws, r, col, values[key], align=align)
+            r += 1
+            seq += 1
+
+    total_values: dict[str, Any] = {
+        "seq": "合计",
+        "volume": f"{len(order)} 卷" if len(order) > 1 else "",
+        "name": _EMPTY,
+        "kind": _EMPTY,
+        "pages": total_pages,
+        "start": "",
+        "end": "",
+        "size": round(total_kb, 1),
+    }
+    for col, (key, _header, _width, align) in enumerate(META_COLUMNS, start=1):
+        _put(ws, r, col, total_values[key], align=align, bold=True)
+    ws.freeze_panes = "A2"
+
+    if rows:
+        ws2 = wb.create_sheet("分件表")
+        for col, (_key, header, width, _align) in enumerate(SHEET_META_COLUMNS, start=1):
+            cell = ws2.cell(row=1, column=col, value=header)
+            cell.font = _HEADER_FONT
+            cell.fill = _HEADER_FILL
+            cell.alignment = _CENTER
+            cell.border = _BORDER
+            ws2.column_dimensions[get_column_letter(col)].width = width
+        ws2.row_dimensions[1].height = 20
+        rr = 2
+        for i, row in enumerate(rows):
+            if not isinstance(row, Mapping):
+                continue
+            values = {
+                "seq": i + 1,
+                "volume_no": _as_text(row.get("volume_no")),
+                "file_no": _as_text(row.get("file_no")),
+                "title": _as_text(row.get("title")),
+                "page_spec": _as_text(row.get("page_spec")),
+                "pages": max(0, _as_int(row.get("pages"))),
+                "status": "待转换",
+            }
+            for col, (key, _header, _width, align) in enumerate(SHEET_META_COLUMNS, start=1):
+                _put(ws2, rr, col, values[key], align=align)
+            rr += 1
+        ws2.freeze_panes = "A2"
+
+    out = Path(out_path)
+    if out.parent and not out.parent.exists():
+        out.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(out))
+    wb.close()
+    return out

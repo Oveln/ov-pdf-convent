@@ -25,8 +25,8 @@ DEFAULT_MAX_LEN = 120
 #: 全部字段为空时的兜底名
 DEFAULT_FALLBACK = "未命名"
 
-#: 缺省命名模板（与设计文档 §1.5 一致）
-DEFAULT_NAME_PATTERN = "{file_no}_{title}"
+#: 缺省命名模板（与设计文档 §1.5 一致）；由 {file_no}_{title} 改为仅 {title}
+DEFAULT_NAME_PATTERN = "{title}"
 
 
 def _as_row(item: "SheetRow | Mapping[str, Any] | Any") -> SheetRow:

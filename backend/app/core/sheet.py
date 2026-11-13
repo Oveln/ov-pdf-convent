@@ -41,6 +41,8 @@ ISSUE_OVERLAP = "overlap"
 ISSUE_DUP_FILE_NO = "dup_file_no"
 ISSUE_EMPTY_TITLE = "empty_title"
 ISSUE_PAGE_SPEC_UNPARSED = "page_spec_unparsed"
+#: 按案卷目录分卷时，表里引用的页超出了本卷目录的实际页数（卷内页码越界）
+ISSUE_VOLUME_PAGE_OUT = "volume_page_out"
 
 ISSUE_CODES: tuple[str, ...] = (
     ISSUE_START_LT_1,
@@ -51,6 +53,7 @@ ISSUE_CODES: tuple[str, ...] = (
     ISSUE_DUP_FILE_NO,
     ISSUE_EMPTY_TITLE,
     ISSUE_PAGE_SPEC_UNPARSED,
+    ISSUE_VOLUME_PAGE_OUT,
 )
 
 #: 分件表列顺序（xlsx 无表头时按 A–E 位置映射）
@@ -375,22 +378,78 @@ def _resolve_global(rows: Sequence[SheetRow], starts: Sequence[int | None], tota
         row.g_start, row.g_end = start, end
 
 
-def _resolve_volume(
-    rows: Sequence[SheetRow], starts: Sequence[int | None], total: int
-) -> list[bool]:
-    """卷内页号：逐卷推算本卷页数后组内解析，再换算全局页号。
+def _normalize_volume_spans(
+    volumes: Sequence[Mapping[str, Any]] | None,
+) -> dict[str, tuple[int, int]] | None:
+    """``[{name, pages}]``（扁平页流顺序）→ ``{归一化目录名: (起始页 1 基, 页数)}``。
 
-    返回与 ``rows`` 等长的标记，表示该行所在卷「页数被压缩到最小需求」而需
-    补 ``start_gt_total``。
+    约定：``volumes`` 的顺序 = 各案卷目录在**扁平页流**里的顺序（``fs.scan_folder``
+    的自然排序），据此累加出每卷的起始页。返回 ``None`` 表示没有卷目录信息，
+    调用方沿用旧的「按表推导卷页数」逻辑。
+    """
+    if not volumes:
+        return None
+    spans: dict[str, tuple[int, int]] = {}
+    cursor = 1
+    for item in volumes:
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("name") or "").strip()
+        pages = _as_int(item.get("pages"))
+        if not name or pages < 0:
+            continue
+        key = name.casefold()
+        if key in spans:  # 同名目录只认第一个
+            continue
+        spans[key] = (cursor, pages)
+        cursor += pages
+    return spans or None
+
+
+def _span_of(
+    spans: Mapping[str, tuple[int, int]] | None, name: str
+) -> tuple[int, int] | None:
+    """按目录名查 ``(起始页, 页数)``；大小写/首尾空白不敏感。"""
+    if not spans:
+        return None
+    return spans.get(str(name or "").strip().casefold())
+
+
+def _resolve_volume(
+    rows: Sequence[SheetRow],
+    starts: Sequence[int | None],
+    total: int,
+    spans: Mapping[str, tuple[int, int]] | None = None,
+) -> tuple[list[bool], list[bool], list[dict[str, Any]]]:
+    """卷内页号：组内解析后换算全局页号。
+
+    ``spans`` 给定时（源是「根 / 案卷目录 / 图片」树）：每卷页数取**目录实际页数**、
+    全局偏移取该目录在扁平页流里的起始页 —— 卷边界不再靠表末行区间猜。表里引用的
+    页超过本卷目录页数时，该行标记 ``vol_out``（→ ``volume_page_out``）。
+
+    返回 ``(overflow, vol_out, group_info)``：
+
+    - ``overflow``：该行所在卷「页数被压缩到最小需求」而需补 ``start_gt_total``；
+    - ``vol_out``：该行卷内页码超出本卷目录实际页数；
+    - ``group_info``：逐卷 ``{volume_no, offset, pages, required}``（覆盖统计用）。
     """
     overflow = [False] * len(rows)
+    vol_out = [False] * len(rows)
     groups = _consecutive_groups(rows)
 
-    # 1) 每组本卷页数：末行显式区间 → 已知；否则记最小需求待分配
+    # 1) 每组本卷页数：有目录实际页数用实际页数；否则末行显式区间 → 已知；
+    #    再否则记最小需求待分配（旧逻辑）
     pages_of: dict[int, int] = {}
     needs: dict[int, int] = {}
+    group_span: dict[int, tuple[int, int]] = {}
     known_sum = 0
     for gi, (a, b) in enumerate(groups):
+        span = _span_of(spans, rows[a].volume_no)
+        if span is not None:
+            pages_of[gi] = max(0, int(span[1]))
+            group_span[gi] = span
+            known_sum += pages_of[gi]
+            continue
         last_start, last_end = parse_page_spec(rows[b].page_spec)
         explicit = [parse_page_spec(rows[k].page_spec)[1] for k in range(a, b + 1)]
         explicit_ends = [e for e in explicit if e is not None]
@@ -428,9 +487,17 @@ def _resolve_volume(
                     pages_of[gi] = share
 
     # 3) 组内解析 + 全局页号换算
-    offset = 1
+    cursor = 1
+    group_info: list[dict[str, Any]] = []
     for gi, (a, b) in enumerate(groups):
-        vol_pages = max(1, pages_of.get(gi, 0))
+        span = group_span.get(gi)
+        if span is not None:
+            offset = int(span[0])
+            vol_pages = max(0, int(pages_of.get(gi, 0)))
+        else:
+            offset = cursor
+            vol_pages = max(1, pages_of.get(gi, 0))
+        required = 0
         for i in range(a, b + 1):
             start = starts[i]
             if start is None:
@@ -451,23 +518,39 @@ def _resolve_volume(
             rows[i].pages = end - start + 1 if end >= start else 0
             rows[i].g_start = offset + start - 1
             rows[i].g_end = offset + end - 1
-        offset += vol_pages
-    return overflow
+            if end > required:
+                required = end
+            if span is not None and end > vol_pages:
+                vol_out[i] = True
+        group_info.append({
+            "volume_no": rows[a].volume_no,
+            "offset": offset,
+            "pages": vol_pages,
+            "required": required,
+        })
+        cursor = max(cursor, offset + vol_pages)
+    return overflow, vol_out, group_info
 
 
 def resolve_rows(
     raw_rows: Sequence["Mapping[str, Any] | SheetRow"],
     total_pages: int,
     mode: str = MODE_AUTO,
+    volumes: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """回填 ``start`` / ``end`` / ``pages`` / ``g_start`` / ``g_end`` / ``issues`` 并统计覆盖。
 
-    返回 ``{rows, total_pages, mode, covered_pages, uncovered, overlaps, ok}``。
+    返回 ``{rows, total_pages, mode, covered_pages, uncovered, overlaps, volumes, ok}``。
 
     - ``mode="auto"``：起始页出现回退 → ``volume``，否则 ``global``。
     - ``mode="global"``：全表页号连续，单值 end = 下一条 start − 1，末条 = total_pages。
-    - ``mode="volume"``：页号按卷从 1 起算；连续相同 ``volume_no`` 为一卷，逐卷推算
-      本卷页数；``start``/``end`` 保持卷内页码，``g_start``/``g_end`` 为全局扫描页号。
+    - ``mode="volume"``：页号按卷从 1 起算；连续相同 ``volume_no`` 为一卷；``start``/
+      ``end`` 保持卷内页码，``g_start``/``g_end`` 为全局扫描页号。
+    - ``volumes``：可选，``[{name, pages}]``，顺序 = 各案卷目录在扁平页流里的顺序
+      （``fs.scan_folder`` 的自然排序）。给出时（「根 / 案卷目录 / 图片」树）**以目录
+      实际页数为权威**：每卷页数、全局偏移都按目录算；表里引用的页超出本卷目录页数
+      报 ``volume_page_out``，覆盖统计按每卷「表引用到的页」逐卷核对（卷尾未纳入
+      分件表的页不算空洞）。返回的 ``volumes`` 是逐卷对账明细。
     - ``covered_pages`` / ``uncovered`` / ``overlaps`` 一律用全局页号统计。
     """
     rows = [_as_row(r) for r in (raw_rows or [])]
@@ -483,9 +566,14 @@ def resolve_rows(
         raise ValueError(f"mode 只能是 auto/global/volume，收到：{mode!r}")
     resolved_mode = _detect_mode(starts) if want == MODE_AUTO else want
 
-    overflow = [False] * len(rows)
+    volume_spans = _normalize_volume_spans(volumes)
+    overflow: list[bool] = [False] * len(rows)
+    vol_out: list[bool] = [False] * len(rows)
+    group_info: list[dict[str, Any]] = []
     if resolved_mode == MODE_VOLUME:
-        overflow = _resolve_volume(rows, starts, total)
+        overflow, vol_out, group_info = _resolve_volume(
+            rows, starts, total, spans=volume_spans
+        )
     else:
         _resolve_global(rows, starts, total)
 
@@ -514,6 +602,9 @@ def resolve_rows(
                 end_limit = row.end if resolved_mode == MODE_GLOBAL else row.g_end
                 if end_limit > total:
                     issues.append(ISSUE_END_GT_TOTAL)
+            if vol_out[i]:
+                # 按案卷目录分卷：卷内页码超过本卷目录的实际页数
+                issues.append(ISSUE_VOLUME_PAGE_OUT)
         if row.file_no and dup.get(row.file_no, 0) > 1:
             issues.append(ISSUE_DUP_FILE_NO)
         if not row.title.strip():
@@ -523,15 +614,42 @@ def resolve_rows(
         row.issues = issues
 
     # ---- 覆盖统计（全局页号）
-    spans = _clamp(
-        ((row.g_start, row.g_end) for row in rows if row.valid_g_span),
-        total,
-    )
-    segments = _sweep(spans)
-    union = _merge_adjacent((a, b) for a, b, _d in segments)
-    covered_pages = sum(b - a + 1 for a, b in union)
-    uncovered = _gaps((1, total), union) if total > 0 else []
-    overlaps = _merge_adjacent((a, b) for a, b, d in segments if d >= 2)
+    if volume_spans is not None and resolved_mode == MODE_VOLUME and group_info:
+        # 按案卷目录分卷：逐卷只核对「表引用到的那一段页」，卷尾未纳入分件表的页
+        # 不算空洞（目录多出来的页是正常情况，汇总到 volumes[].extra_pages）
+        intervals = [
+            (row.g_start, row.g_end) for row in rows if row.valid_g_span
+        ]
+        uncovered = []
+        overlaps = []
+        covered_pages = 0
+        for info in group_info:
+            lo = int(info["offset"])
+            pages = int(info["pages"])
+            required = int(info["required"])
+            usable = min(pages, required)
+            if usable <= 0:
+                continue
+            hi = lo + usable - 1
+            segments = _sweep(
+                (max(a, lo), min(b, hi))
+                for a, b in intervals
+                if b >= lo and a <= hi
+            )
+            union = _merge_adjacent((a, b) for a, b, _d in segments)
+            covered_pages += sum(b - a + 1 for a, b in union)
+            uncovered += _gaps((lo, hi), union)
+            overlaps += _merge_adjacent((a, b) for a, b, d in segments if d >= 2)
+    else:
+        intervals = _clamp(
+            ((row.g_start, row.g_end) for row in rows if row.valid_g_span),
+            total,
+        )
+        segments = _sweep(intervals)
+        union = _merge_adjacent((a, b) for a, b, _d in segments)
+        covered_pages = sum(b - a + 1 for a, b in union)
+        uncovered = _gaps((1, total), union) if total > 0 else []
+        overlaps = _merge_adjacent((a, b) for a, b, d in segments if d >= 2)
 
     for i, row in enumerate(rows):
         if not row.valid_g_span:
@@ -541,6 +659,43 @@ def resolve_rows(
                 row.issues.append(ISSUE_OVERLAP)
                 break
 
+    # ---- 逐卷对账（仅按目录分卷时有意义）
+    volumes_out: list[dict[str, Any]] = []
+    if volume_spans is not None:
+        rows_by_vol: dict[str, list[SheetRow]] = {}
+        for row in rows:
+            if not row.valid_span:
+                continue
+            rows_by_vol.setdefault(str(row.volume_no).strip().casefold(), []).append(row)
+        for item in volumes or []:
+            if not isinstance(item, Mapping):
+                continue
+            name = str(item.get("name") or "").strip()
+            pages = max(0, _as_int(item.get("pages")))
+            rws = rows_by_vol.pop(name.casefold(), [])
+            required = max((r.end for r in rws), default=0)
+            volumes_out.append({
+                "name": name,
+                "actual_pages": pages,
+                "required_pages": required,
+                "ok": pages >= required,
+                "extra_pages": max(0, pages - required),
+                "rows": len(rws),
+                "used": bool(rws),
+            })
+        for rws in rows_by_vol.values():  # 表里有、根目录下没有对应目录
+            required = max((r.end for r in rws), default=0)
+            volumes_out.append({
+                "name": rws[0].volume_no,
+                "actual_pages": 0,
+                "required_pages": required,
+                "ok": False,
+                "extra_pages": 0,
+                "rows": len(rws),
+                "used": True,
+                "missing": True,
+            })
+
     # 没加载页流（total=0）时「校验通过」是假绿：分件表页号无从核对。
     # 归档场景宁可提示不可用，也不能让用户以为已经对齐。
     ok = (
@@ -549,10 +704,21 @@ def resolve_rows(
         and not any(row.issues for row in rows)
         and not uncovered
         and not overlaps
+        and all(v.get("ok", True) for v in volumes_out if v.get("used"))
     )
     warnings: list[str] = []
     if rows and total <= 0:
         warnings.append("未加载页流（总页数为 0），无法校验页号是否对齐")
+    for v in volumes_out:
+        if v.get("missing"):
+            warnings.append(
+                f"案卷 {v['name']} 在根目录下没有同名目录（表里 {v['rows']} 行）"
+            )
+        elif v.get("used") and not v.get("ok"):
+            warnings.append(
+                f"案卷 {v['name']} 目录只有 {v['actual_pages']} 页，"
+                f"分件表引用到第 {v['required_pages']} 页"
+            )
     return {
         "rows": [row.to_dict() for row in rows],
         "total_pages": total,
@@ -560,6 +726,7 @@ def resolve_rows(
         "covered_pages": covered_pages,
         "uncovered": uncovered,
         "overlaps": overlaps,
+        "volumes": volumes_out,
         "warnings": warnings,
         "ok": ok,
     }

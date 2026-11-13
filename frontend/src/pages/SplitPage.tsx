@@ -26,20 +26,28 @@ import { SheetTable } from '@/components/archive/SheetTable'
 import { SplitSheetOptions } from '@/components/archive/SplitSheetOptions'
 import type { SplitExtra } from '@/components/archive/SplitSheetOptions'
 import { TEMPLATE_COLUMNS } from '@/lib/types'
-import type { EditableRow, FocusCell, SheetField } from '@/components/archive/model'
+import type { EditableRow, FocusCell, SheetField, VolumePages } from '@/components/archive/model'
 import {
   autoRows,
   blankRow,
   coverStats,
   importRows,
   recalcRows,
+  scanVolumes,
   toSheetRow,
   volumeCount,
 } from '@/components/archive/model'
 import type { PanelRow, RowOpts } from '@/components/archive/panel'
 import { directRows, lastSeg, overlayPreview, segments, sheetRows } from '@/components/archive/panel'
 import { errText, isScanFile, toRanges } from '@/components/archive/format'
-import { PREF, readBoolPref, readNumPref, readPref } from '@/components/dense/prefs'
+import {
+  NAME_PATTERN_DEFAULT,
+  PREF,
+  readBoolPref,
+  readNamePatternPref,
+  readNumPref,
+  readPref,
+} from '@/components/dense/prefs'
 import { FirstRunGuide } from '@/components/shell/FirstRunGuide'
 import { PageToolbar } from '@/components/shell/PageToolbar'
 import { Section } from '@/components/shell/Section'
@@ -99,11 +107,10 @@ function defaultOpt(): MergeOptions {
 
 function defaultExtra(): SplitExtra {
   return {
-    excelPath: '',
     columns: { ...TEMPLATE_COLUMNS },
     pageSep: '-',
     layout: readPref(PREF.layout, 'by_volume') === 'flat' ? 'flat' : 'by_volume',
-    namePattern: readPref(PREF.namePattern, '{file_no}_{title}'),
+    namePattern: readNamePatternPref(),
     mergeVolume: readBoolPref(PREF.mergeVolume, false),
     exportCatalog: true,
   }
@@ -111,6 +118,9 @@ function defaultExtra(): SplitExtra {
 
 /** 「停止」的二次确认窗口：4 秒内再点一次才真的取消任务 */
 const STOP_CONFIRM_MS = 4000
+
+/** 来源表渲染上限（task-4）：上万行全画进 DOM 会卡数十秒，只渲染前 500 行；纯计算保持全量 */
+const RENDER_CAP = 500
 
 export function SplitPage({
   tasks,
@@ -156,6 +166,11 @@ export function SplitPage({
     const c = e.columns
     if (!c.volume_no && !c.file_no && !c.page_spec && !c.title && !c.extra) {
       e.columns = { ...TEMPLATE_COLUMNS }
+    }
+    // 旧版默认命名模板 {file_no}_{title}：缓存里恰好还是它视为「从没动过」，
+    // 一次性升级成新默认；用户显式改过的任何其它模板不受影响。
+    if (e.namePattern === '{file_no}_{title}') {
+      e.namePattern = NAME_PATTERN_DEFAULT
     }
     return e
   })
@@ -238,6 +253,8 @@ export function SplitPage({
 
   const totalPages = scan?.total_pages ?? 0
   const fileCount = scan?.files.length ?? 0
+  /** 案卷目录页数表：按 rel 一级目录聚合（「根 / 案卷目录 / 图片」树才有；null = 全局页流语义） */
+  const volumePages = useMemo<VolumePages[] | null>(() => scanVolumes(scan), [scan])
   const hasSource =
     sourceKind === 'folder' ? srcFolder.trim().length > 0 : sourceKind === 'intake' && !!intakeId
   const task = useMemo(() => tasks.find((t) => t.id === taskId) ?? null, [tasks, taskId])
@@ -255,7 +272,7 @@ export function SplitPage({
       validateSeq.current = seq
       setValidating(true)
       api
-        .validateSheet(next.map(toSheetRow), totalPages)
+        .validateSheet(next.map(toSheetRow), totalPages, volumePages ?? undefined)
         .then((v) => {
           if (seq !== validateSeq.current) return
           setValidation(v)
@@ -263,7 +280,15 @@ export function SplitPage({
             if (!Array.isArray(v.rows) || v.rows.length !== cur.length) return cur
             return cur.map((r, i) => {
               const s = v.rows[i]
-              return { ...r, start: s.start, end: s.end, pages: s.pages, issues: s.issues ?? [] }
+              return {
+                ...r,
+                start: s.start,
+                end: s.end,
+                pages: s.pages,
+                g_start: s.g_start,
+                g_end: s.g_end,
+                issues: s.issues ?? [],
+              }
             })
           })
         })
@@ -274,7 +299,7 @@ export function SplitPage({
           if (seq === validateSeq.current) setValidating(false)
         })
     },
-    [totalPages],
+    [totalPages, volumePages],
   )
 
   const scheduleValidate = useCallback(() => {
@@ -290,18 +315,18 @@ export function SplitPage({
   }, [])
 
   useEffect(() => {
-    setRows((prev) => (prev.length ? recalcRows(prev, totalPages) : prev))
-  }, [totalPages])
+    setRows((prev) => (prev.length ? recalcRows(prev, totalPages, volumePages) : prev))
+  }, [totalPages, volumePages])
 
   const applyRows = useCallback(
     (next: EditableRow[]) => {
-      const recalculated = recalcRows(next, totalPages)
+      const recalculated = recalcRows(next, totalPages, volumePages)
       rowsRef.current = recalculated
       setRows(recalculated)
       if (recalculated.length) scheduleValidate()
       else setValidation(null)
     },
-    [scheduleValidate, totalPages],
+    [scheduleValidate, totalPages, volumePages],
   )
 
   /* ---------------- 路径与扫描 ---------------- */
@@ -408,14 +433,18 @@ export function SplitPage({
   const runIntake = useCallback(async (files: File[]) => {
     setProgress(0)
     try {
-      const res = await api.intake(files, (p) => setProgress(Math.round(p)))
-      const byName = new Map(files.map((f) => [f.name, f]))
-      const relOf = (name: string): string => {
-        const f = byName.get(name) as (File & { webkitRelativePath?: string }) | undefined
-        return f?.webkitRelativePath || name
+      // rel = webkitRelativePath 去掉第一段（用户所选根目录名）后的 POSIX 路径：
+      // 后端按 rel 建目录落盘，各案卷目录里的同名文件（001/1.jpg 与 002/1.jpg）不再互相覆盖
+      const relOf = (f: File): string => {
+        const wrp = (f as File & { webkitRelativePath?: string }).webkitRelativePath || ''
+        const segs = wrp.replace(/\\/g, '/').split('/').filter(Boolean)
+        return segs.length > 1 ? segs.slice(1).join('/') : f.name
       }
-      const sf: ScanFile[] = res.files.map((f) => {
-        const rel = relOf(f.name)
+      const rels = files.map(relOf)
+      const res = await api.intake(files, rels, (p) => setProgress(Math.round(p)))
+      const sf: ScanFile[] = res.files.map((f, i) => {
+        // 优先用后端返回的 rel（落盘用的就是它）；老后端没有 rel 时退回本地算的
+        const rel = f.rel || rels[i] || f.name
         return { path: rel, name: f.name, rel, pages: f.pages, size: f.size, kind: f.kind }
       })
       const dirs = new Map<string, ScanFolder>()
@@ -436,7 +465,11 @@ export function SplitPage({
         }
       }
       const pages = sf.reduce((s, f) => s + f.pages, 0)
-      const root = sf[0] ? segments(sf[0].rel)[0] ?? '上传目录' : '上传目录'
+      // 根目录显示名 = webkitRelativePath 的第一段（用户所选目录名）；拖拽上传没有目录信息
+      const first = files[0] as (File & { webkitRelativePath?: string }) | undefined
+      const root =
+        (first?.webkitRelativePath || '').replace(/\\/g, '/').split('/').filter(Boolean)[0] ||
+        '上传目录'
       setScan({ folder: root, files: sf, total_pages: pages, folders: [...dirs.values()] })
       setIntakeId(res.intake_id)
       setSourceKind('intake')
@@ -450,6 +483,11 @@ export function SplitPage({
     }
   }, [])
 
+  // 上传身份 = webkitRelativePath（含目录结构）；只按 f.name 去重会把各案卷目录里
+  // 同名的 001.jpg 静默丢掉（真实客户树每个卷目录都有 001.jpg）
+  const fileIdent = (f: File): string =>
+    (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name
+
   const addFiles = useCallback(
     (incoming: File[]) => {
       if (incoming.length === 0) return
@@ -458,11 +496,12 @@ export function SplitPage({
         toast.error('仅支持 TIF / TIFF / PDF / PNG / JPG / BMP')
         return
       }
-      const have = new Set(pickedRef.current.map((f) => f.name))
+      const have = new Set(pickedRef.current.map(fileIdent))
       const fresh: File[] = []
       for (const f of scanFiles) {
-        if (have.has(f.name)) continue
-        have.add(f.name)
+        const id = fileIdent(f)
+        if (have.has(id)) continue
+        have.add(id)
         fresh.push(f)
       }
       if (fresh.length === 0) {
@@ -533,7 +572,7 @@ export function SplitPage({
         patch[field] = value
         return { ...r, ...patch }
       })
-      const recalculated = recalcRows(next, totalPages)
+      const recalculated = recalcRows(next, totalPages, volumePages)
       rowsRef.current = recalculated
       return recalculated
     })
@@ -622,18 +661,6 @@ export function SplitPage({
     e.target.value = ''
   }
 
-  const pickExcel = async () => {
-    if (desktop) {
-      const p = await api.pickFile(['Excel 文件 (*.xlsx)'])
-      if (p) {
-        setExtra((s) => ({ ...s, excelPath: p }))
-        toast.success('已选择分件表（服务端解析）')
-      }
-      return
-    }
-    sheetInputRef.current?.click()
-  }
-
   const exportSheet = async () => {
     if (rowsRef.current.length === 0) {
       toast.error('分件表为空')
@@ -654,12 +681,11 @@ export function SplitPage({
       rows: rowsRef.current.map(toSheetRow),
       layout: extra.layout,
       merge_volume: extra.mergeVolume,
-      name_pattern: extra.namePattern.trim() || '{file_no}_{title}',
+      name_pattern: extra.namePattern.trim() || NAME_PATTERN_DEFAULT,
       export_catalog: extra.exportCatalog,
       columns: extra.columns,
       page_sep: extra.pageSep || '-',
     }
-    if (extra.excelPath.trim()) o.excel = extra.excelPath.trim()
     return o
   }, [mode, opt, extra])
 
@@ -688,20 +714,26 @@ export function SplitPage({
   }
 
   // 必须有真实扫描结果才允许开始：宁可禁用，也不拿空/假清单跑任务
+  // 分件模式下服务端校验 ok=false（卷页数不足 / 越界 / 重叠等）直接拦截：
+  // 后端对「案卷目录页数不足」是 fail-closed（任务失败且不写产物），提前在这里挡住
+  const splitInvalid = mode === 'split' && validation?.ok === false
   const canStart =
     hasSource &&
     !!scan &&
     scan.files.length > 0 &&
-    (mode === 'direct' || rows.length > 0 || !!extra.excelPath.trim())
+    (mode === 'direct' || rows.length > 0) &&
+    !splitInvalid
 
   /** 主按钮禁用原因（hover 提示） */
   const startHint = !hasSource
     ? '先选择原图像存储文件夹'
     : !scan || scan.files.length === 0
       ? '先扫描原图像存储文件夹（没有扫描结果不能开始）'
-      : mode === 'split' && rows.length === 0 && !extra.excelPath.trim()
-        ? '先导入分件表'
-        : undefined
+      : splitInvalid
+        ? '分件表校验未通过：请处理汇总条里的问题（卷页数不足 / 超出本卷页数 / 重叠等）'
+        : mode === 'split' && rows.length === 0
+          ? '先导入分件表'
+          : undefined
 
   const submit = async () => {
     if (submitLock.current) return
@@ -812,6 +844,23 @@ export function SplitPage({
     }
   }
 
+  /** 导出元数据 xlsx：扫描完成即可导出（案卷分组的卷内起止页；已导入分件表时附「分件表」工作表） */
+  const exportMeta = async () => {
+    if (!scan?.files.length) {
+      toast.error('先选择原图像存储文件夹')
+      return
+    }
+    try {
+      await api.exportScan(scan.files, '元数据.xlsx', {
+        mode: 'meta',
+        rows: rowsRef.current.map(toSheetRow),
+      })
+      toast.success(`已导出元数据（${scan.files.length} 个文件）`)
+    } catch (e) {
+      toast.error(`导出元数据失败：${errText(e)}`)
+    }
+  }
+
   /* ---------------- 合并清单行 ---------------- */
   const ext = outputExt(opt.output_format)
   const rowsView = useMemo<PanelRow[]>(() => {
@@ -843,7 +892,12 @@ export function SplitPage({
     return base
   }, [mode, scan, opt, extra, rows, preview, task, outFolder, ext])
 
-  const localStats = useMemo(() => coverStats(rows, totalPages), [rows, totalPages])
+  // 来源表只画前 RENDER_CAP 行（task-4：12202 行 ≈ 8.5 万 DOM 节点会卡数十秒）；
+  // 校验 / 预览 / 导出 / 任务仍按全量 rows 执行，flowRanges 等纯计算不受影响
+  const rowsShown = rows.length > RENDER_CAP ? rows.slice(0, RENDER_CAP) : rows
+  const rowsViewShown = rowsView.length > RENDER_CAP ? rowsView.slice(0, RENDER_CAP) : rowsView
+
+  const localStats = useMemo(() => coverStats(rows, totalPages, volumePages), [rows, totalPages, volumePages])
   const stat = useMemo(
     () => ({
       covered: validation?.covered_pages ?? localStats.covered,
@@ -943,6 +997,16 @@ export function SplitPage({
               <FileSpreadsheet className="size-4" />
               导出清单
             </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={!scan || scan.files.length === 0}
+              title="导出元数据 Excel（案卷分组的卷内起止页；已导入分件表时附「分件表」工作表，不必等转换）"
+              onClick={() => void exportMeta()}
+            >
+              <FileSpreadsheet className="size-4" />
+              导出元数据
+            </Button>
             <Button size="xs" variant="ghost" disabled={!taskId} onClick={() => void exportLog()}>
               <Download className="size-4" />
               导出日志
@@ -997,8 +1061,6 @@ export function SplitPage({
         <SplitSheetOptions
           value={extra}
           onChange={(patch) => setExtra((s) => ({ ...s, ...patch }))}
-          onPickExcel={() => void pickExcel()}
-          desktop={desktop}
         />
       )}
 
@@ -1018,7 +1080,12 @@ export function SplitPage({
         }
         className="min-h-0 flex-1 border-b"
       >
-        <GroupTable rows={rowsView} empty={emptyHint} busy={scanning} />
+        <GroupTable
+          rows={rowsViewShown}
+          empty={emptyHint}
+          busy={scanning}
+          hiddenCount={rowsView.length - rowsViewShown.length}
+        />
       </Section>
 
       {mode === 'split' && (
@@ -1083,9 +1150,13 @@ export function SplitPage({
             serverBacked={validation !== null}
             validating={validating}
             problemRows={rows.filter((r) => r.issues.length > 0).length}
+            pageMode={validation?.mode}
+            volumeChecks={validation?.volumes}
+            serverOk={validation?.ok}
           />
           <SheetTable
-            rows={rows}
+            rows={rowsShown}
+            totalRows={rows.length}
             selected={selected}
             focus={focus}
             onFocusChange={setFocus}

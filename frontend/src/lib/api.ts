@@ -102,11 +102,21 @@ export const api = {
 
   /* ---------------- 分件合并 ---------------- */
 
-  /** 上传扫描件页流，返回总页数与逐文件页数 */
-  intake: (files: File[], onProgress?: (pct: number) => void): Promise<IntakeResult> =>
+  /**
+   * 上传扫描件页流，返回总页数与逐文件页数。
+   * `rels` 与 files 同序，每项是该文件相对「用户所选根目录」的 POSIX 路径
+   * （webkitRelativePath 去掉第一段）；给出时后端按 rel 建目录落盘，
+   * 各案卷目录里的同名文件（001/1.jpg 与 002/1.jpg）不再互相覆盖。
+   */
+  intake: (
+    files: File[],
+    rels?: string[],
+    onProgress?: (pct: number) => void,
+  ): Promise<IntakeResult> =>
     new Promise((resolve, reject) => {
       const fd = new FormData()
       files.forEach((f) => fd.append('files', f))
+      if (rels && rels.length === files.length) fd.append('rels', JSON.stringify(rels))
       const xhr = new XMLHttpRequest()
       xhr.open('POST', '/api/intake')
       xhr.upload.onprogress = (e) => {
@@ -132,12 +142,24 @@ export const api = {
   dropIntake: (id: string): Promise<{ ok: boolean }> =>
     fetch(`/api/intake/${id}`, { method: 'DELETE' }).then(j),
 
-  /** 分件表校验：回填 start/end/pages/issues 与覆盖情况 */
-  validateSheet: (rows: SheetRow[], totalPages: number): Promise<SheetValidation> =>
+  /**
+   * 分件表校验：回填 start/end/pages/g_start/g_end/issues 与覆盖情况。
+   * `volumes`（可选）= 当前扫描到的案卷目录页数表（[{name, pages}]，顺序 = 扁平页流顺序）；
+   * 给出时按「案卷目录实际页数」逐卷对账，目录页数不足 → 该卷行标 volume_page_out 且 ok=false。
+   */
+  validateSheet: (
+    rows: SheetRow[],
+    totalPages: number,
+    volumes?: { name: string; pages: number }[],
+  ): Promise<SheetValidation> =>
     fetch('/api/sheet/validate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rows, total_pages: totalPages }),
+      body: JSON.stringify({
+        rows,
+        total_pages: totalPages,
+        ...(volumes && volumes.length > 0 ? { volumes } : {}),
+      }),
     }).then(j),
 
   /** 导入分件表 xlsx */
@@ -259,9 +281,16 @@ export const api = {
   exportTask: (tid: string, filename?: string): Promise<void> =>
     downloadBlob(`/api/tasks/${tid}/export`, filename ?? `${tid}_清单.xlsx`),
 
-  /** 导出扫描清单 xlsx：把面板当前的扫描结果（文件名 → 页数）存成 Excel */
-  exportScan: (files: ScanFile[], filename = '页流清单.xlsx'): Promise<void> =>
-    downloadBlob('/api/scan/export', filename, { files }),
+  /**
+   * 导出扫描清单 xlsx。mode 缺省 = flow（页流清单：文件名 → 页数/起止页）；
+   * mode='meta' = 元数据（按 rel 一级目录=案卷分组的卷内起止页），`rows`（分件表）
+   * 给定时追加「分件表」工作表 —— 扫描完成即可导出，不必等转换。
+   */
+  exportScan: (
+    files: ScanFile[],
+    filename = '页流清单.xlsx',
+    extra?: { mode?: 'flow' | 'meta'; rows?: SheetRow[] },
+  ): Promise<void> => downloadBlob('/api/scan/export', filename, { files, ...(extra ?? {}) }),
 
   /* ---------------- 批量合并（路径式，docs/对标与对齐/操作流对齐-云鼎兰台.md §3） ---------------- */
 

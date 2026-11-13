@@ -246,10 +246,15 @@ def scan_folder_endpoint(payload: dict):
 
 @router.post("/scan/export")
 def scan_export(payload: dict):
-    """把扫描结果导成「文件名 → 页数」清单 xlsx（前端面板的「导出清单」）。
+    """把扫描结果导成 xlsx（前端面板的「导出清单 / 导出元数据」）。
 
-    请求体：``{"files": [{name, kind, pages, size, start?, end?}], "filename": "页流清单.xlsx"}``
-    起止页缺省时按顺序累加页数补齐。
+    请求体：``{"files": [{name, rel?, kind, pages, size}], "filename": "...", "mode": "flow"|"meta", "rows": [...]}``
+
+    - ``mode="flow"``（缺省）：页流清单 —— 起止页按顺序累加（第 k 个文件
+      ``start = 前面页数之和 + 1``）；
+    - ``mode="meta"``：元数据 —— 按 ``rel`` 的一级目录（案卷目录）分组，给出
+      卷内起止页；``rows``（分件表）给定时追加「分件表」工作表。
+      扫描完成即可导出，**不必等转换**。
     """
     from ..core import report
 
@@ -259,12 +264,27 @@ def scan_export(payload: dict):
         raise HTTPException(400, "没有可导出的文件")
     if not isinstance(files, list):
         raise HTTPException(400, "files 必须是数组")
+    mode = str(body.get("mode") or "flow").strip().lower()
+    if mode not in ("flow", "meta"):
+        raise HTTPException(400, "mode 只能是 flow（页流清单）或 meta（元数据）")
 
     def _as_int(value) -> int:
         try:
             return int(value or 0)
         except (TypeError, ValueError) as e:
             raise HTTPException(400, f"页数/大小必须是整数，收到：{value!r}") from e
+
+    filename = _safe_name(str(body.get("filename") or "页流清单.xlsx"))
+    if not filename.lower().endswith(".xlsx"):
+        filename += ".xlsx"
+
+    if mode == "meta":
+        out = _tmp_path(filename)
+        rows = body.get("rows")
+        if rows is not None and not isinstance(rows, list):
+            raise HTTPException(400, "rows 必须是数组（分件表行）")
+        report.write_meta_xlsx(files, out, rows=rows, title="元数据")
+        return _xlsx_response(out, filename)
 
     rows = []
     acc = 0
@@ -288,9 +308,6 @@ def scan_export(payload: dict):
             "size": _as_int(f.get("size")),
             "status": f.get("status") or "",
         })
-    filename = _safe_name(str(body.get("filename") or "页流清单.xlsx"))
-    if not filename.lower().endswith(".xlsx"):
-        filename += ".xlsx"
     out = _tmp_path(filename)
     report.write_files_xlsx(rows, out, title="页流清单")
     return _xlsx_response(out, filename)
@@ -371,6 +388,10 @@ async def create_task(
         if it is None:
             raise HTTPException(404, "上传批次已过期，请重新选择文件")
         saved = it.saved()
+        if target == "split_merge":
+            # 分件合并需要「根 / 案卷目录 / 图片」结构来按案卷目录分卷；
+            # 上传批次落盘根 = it.dir，传给 pipeline 后 rel/目录信息都齐全
+            src_folder = str(it.dir)
     else:
         if not files:
             raise HTTPException(400, "没有文件")
@@ -442,16 +463,53 @@ def task_log(tid: str):
 
 # ---------------- 页流登记（Intake） ----------------
 
+def _safe_rel(rel: str) -> str:
+    """上传 rel → 安全相对路径（POSIX 分隔、禁 ``..``/盘符/绝对路径）。
+
+    用于浏览器上传保留「案卷目录/文件名」结构：各案卷目录里的同名文件
+    （``001/1.jpg`` 与 ``002/1.jpg``）落盘时不再互相覆盖。
+    """
+    text = str(rel or "").replace("\\", "/")
+    parts = [p for p in text.split("/") if p and p not in (".", "..")]
+    parts = [_safe_name(p) for p in parts]
+    parts = [p for p in parts if p and p != "file.bin"]
+    return "/".join(parts)
+
+
 @router.post("/intake")
-async def create_intake(files: list[UploadFile] | None = File(None)):
-    """上传扫描件得到页流：返回逐文件页数与总页数，供分件表实时校验。"""
+async def create_intake(
+    files: list[UploadFile] | None = File(None),
+    rels: str | None = Form(None),
+):
+    """上传扫描件得到页流：返回逐文件页数与总页数，供分件表实时校验。
+
+    ``rels``：可选 JSON 字符串数组，与 ``files`` 同序，每项是该文件相对用户所选
+    根目录的路径（如 ``J·JYN·5ZH3-1/001.jpg``）。给出时按相对路径落盘——这是
+    「根 / 案卷目录 / 图片」树在浏览器上传模式下保住结构（同名不覆盖）的唯一途径；
+    缺省时维持旧行为（全部平铺到同一目录，同名加序号）。
+    """
     if not files:
         raise HTTPException(400, "没有文件")
+    rel_list: list[str] | None = None
+    if rels:
+        try:
+            parsed = json.loads(rels)
+        except json.JSONDecodeError:
+            raise HTTPException(400, "rels 不是合法 JSON") from None
+        if not isinstance(parsed, list) or any(not isinstance(x, str) for x in parsed):
+            raise HTTPException(400, "rels 必须是字符串数组")
+        if len(parsed) not in (0, len(files)):
+            raise HTTPException(400, "rels 与 files 数量不一致")
+        rel_list = parsed or None
     in_dir = settings.DATA_DIR / "incoming" / f"{int(time.time() * 1000)}"
     paths: list[Path] = []
     try:
-        for uf in files:
-            dest = in_dir / _safe_name(uf.filename or "file.bin")
+        for i, uf in enumerate(files):
+            if rel_list is not None:
+                rel = _safe_rel(rel_list[i])
+                dest = in_dir / rel if rel else in_dir / _safe_name(uf.filename or "file.bin")
+            else:
+                dest = in_dir / _safe_name(uf.filename or "file.bin")
             await _save_upload(uf, dest)
             paths.append(dest)
     except Exception as e:  # noqa: BLE001 - 上传中断：清临时目录并给中文原因
@@ -459,7 +517,7 @@ async def create_intake(files: list[UploadFile] | None = File(None)):
 
         shutil.rmtree(in_dir, ignore_errors=True)
         raise HTTPException(400, f"上传失败：{humanize(e)}") from e
-    it = intakes.create(paths)
+    it = intakes.create(paths, root=in_dir)
     return it.summary()
 
 
@@ -536,11 +594,21 @@ def _sheet_total_of(body: dict) -> int:
 
 @router.post("/sheet/validate")
 def sheet_validate(payload: dict):
-    """回填起止页/页数/问题码，并给出空洞与重叠区间。"""
+    """回填起止页/页数/问题码，并给出空洞与重叠区间。
+
+    ``volumes``：可选 ``[{name, pages}]``（当前扫描到的案卷目录与页数，按页流顺序）。
+    给出时按「案卷目录实际页数」逐卷对账：目录页数不足 → 该卷行标 ``volume_page_out``
+    且 ``ok=false``；返回体新增 ``mode``（页号模式）与 ``volumes``（逐卷对账明细）。
+    """
     from ..core import sheet as sheetmod
 
     body = payload or {}
-    return sheetmod.resolve_rows(_sheet_rows_of(body), _sheet_total_of(body))
+    volumes = body.get("volumes")
+    if volumes is not None and not isinstance(volumes, list):
+        raise HTTPException(400, "volumes 必须是数组（[{name, pages}]）")
+    return sheetmod.resolve_rows(
+        _sheet_rows_of(body), _sheet_total_of(body), volumes=volumes
+    )
 
 
 @router.post("/sheet/parse")

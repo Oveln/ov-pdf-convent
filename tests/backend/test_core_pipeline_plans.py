@@ -199,23 +199,24 @@ def test_plan_split_groups_by_volume(tmp_path):
             sheet_row(volume_no="V1", file_no="F2", page_spec="2", title="题二"),
             sheet_row(volume_no="V2", file_no="F3", page_spec="3", title="题三")]
     groups = plan_split_groups([], {"rows": rows}, tmp_path, 3)
-    assert [g["name"] for g in groups] == ["F1_题一", "F2_题二", "F3_题三"]
-    assert groups[0]["out_path"] == tmp_path / "V1" / "F1_题一.pdf"
-    assert groups[2]["out_path"] == tmp_path / "V2" / "F3_题三.pdf"
+    # 默认命名模板已由 {file_no}_{title} 改为 {title}（catalog.DEFAULT_NAME_PATTERN）
+    assert [g["name"] for g in groups] == ["题一", "题二", "题三"]
+    assert groups[0]["out_path"] == tmp_path / "V1" / "题一.pdf"
+    assert groups[2]["out_path"] == tmp_path / "V2" / "题三.pdf"
     assert [g["pages"] for g in groups] == [1, 1, 1]
 
 
 def test_plan_split_groups_flat_layout(tmp_path):
     rows = [sheet_row(volume_no="V1", file_no="F1", page_spec="1", title="题一")]
     groups = plan_split_groups([], {"rows": rows, "keep_structure": False}, tmp_path, 1)
-    assert groups[0]["out_path"] == tmp_path / "F1_题一.pdf"
+    assert groups[0]["out_path"] == tmp_path / "题一.pdf"
 
 
 def test_plan_split_groups_prefix_folders(tmp_path):
     rows = [sheet_row(volume_no="V1", file_no="F1", page_spec="1", title="题一")]
     groups = plan_split_groups([], {"rows": rows, "prefix_folders": True,
                                    "connect_char": "-"}, tmp_path, 1)
-    assert groups[0]["name"] == "V1-F1_题一"
+    assert groups[0]["name"] == "V1-题一"
 
 
 def test_plan_split_groups_name_pattern_and_format(tmp_path):
@@ -355,9 +356,9 @@ def test_preview_split_merge_groups(tree, tmp_path):
     res = Pipeline().preview("split_merge", {"output_dir": str(out), "rows": rows},
                              entries_of(tree), source_folder=str(tree))
     assert res["total_groups"] == 2
-    assert res["groups"][0]["name"] == "F1_题一"
+    assert res["groups"][0]["name"] == "题一"
     assert res["groups"][1]["pages"] == 2
-    assert res["groups"][0]["out_path"].endswith(str(Path("V1") / "F1_题一.pdf"))
+    assert res["groups"][0]["out_path"].endswith(str(Path("V1") / "题一.pdf"))
 
 
 def test_preview_split_merge_empty_rows_raises(tree, tmp_path):

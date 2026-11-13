@@ -12,7 +12,7 @@
 """
 from __future__ import annotations
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 
 # 发布通道：stable（正式交付）/ beta（内测）/ dev（开发）。仅展示与排障用，不参与构建逻辑。
 BUILD_CHANNEL = "stable"

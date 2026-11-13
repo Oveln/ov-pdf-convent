@@ -138,7 +138,7 @@ def test_e5(app: L.App) -> None:
 
 @L.case('E4', '恢复默认值',
        steps='点「恢复默认」→ 读 toast 与各控件值',
-       expect='toast「默认值已恢复」；DPI=300、质量=80、命名模板={file_no}_{title}、布局=按案卷、每卷合并不勾选')
+       expect='toast「默认值已恢复」；DPI=300、质量=80、命名模板={title}、布局=按案卷、每卷合并不勾选')
 def test_e4(app: L.App) -> None:
     page = app.page
     app.nav('settings')
@@ -147,7 +147,7 @@ def test_e4(app: L.App) -> None:
     page.wait_for_timeout(300)
     L.eq(_input(page, '默认 DPI').input_value(), '300', 'DPI')
     L.eq(_input(page, '默认 JPEG 质量').input_value(), '80', '质量')
-    L.eq(_input(page, '默认命名模板').input_value(), '{file_no}_{title}', '命名模板')
+    L.eq(_input(page, '默认命名模板').input_value(), '{title}', '命名模板')
     L.has_text(page.locator('main [data-slot="select-trigger"]').first.inner_text(), '按案卷分目录', '布局')
     L.check(not _checker(page, '默认每卷合并').is_checked(), '每卷合并应恢复为不勾选')
     app.shot('e4-defaults')

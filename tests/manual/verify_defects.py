@@ -94,7 +94,7 @@ def main() -> int:
 
         # ---------- T-03 设置页默认值是否真的传给分件页 ----------
         nav(page, "设置")
-        pat = page.locator('input[placeholder="{file_no}_{title}"]').first
+        pat = page.locator('input[placeholder="{title}"]').first
         pat.fill("TEST_{file_no}")
         pat.blur()
         page.wait_for_timeout(250)

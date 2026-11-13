@@ -18,6 +18,8 @@ interface Props {
   onToggleRow: (uid: number, additive: boolean) => void
   onToggleAll: () => void
   onReorder: (from: number, to: number) => void
+  /** 全量表行数（rows 只渲染前 500 行时传入，供表头全选与提示行判断） */
+  totalRows?: number
 }
 
 const FIELD_HINT: Record<SheetField, string> = {
@@ -39,10 +41,12 @@ export function SheetTable({
   onToggleRow,
   onToggleAll,
   onReorder,
+  totalRows,
 }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null)
   const [dragIdx, setDragIdx] = useState<number | null>(null)
   const [overIdx, setOverIdx] = useState<number | null>(null)
+  const hiddenCount = Math.max(0, (totalRows ?? rows.length) - rows.length)
 
   useEffect(() => {
     if (!focus) return
@@ -87,7 +91,9 @@ export function SheetTable({
     }
   }
 
-  const allChecked = rows.length > 0 && rows.every((r) => selected.has(r.uid))
+  // rows 可能只渲染了前 500 行：全选状态按全量行数判断（selected 永远是全量集合）
+  const total = totalRows ?? rows.length
+  const allChecked = total > 0 && selected.size >= total
 
   return (
     <div className="dt-wrap" ref={wrapRef}>
@@ -228,6 +234,17 @@ export function SheetTable({
               </tr>
             )
           })}
+          {hiddenCount > 0 && (
+            <tr>
+              <td
+                colSpan={9}
+                className="text-muted-foreground text-center"
+                title="为避免上万行卡顿，表格只渲染前 500 行；校验 / 预览 / 任务仍按全量分件表执行"
+              >
+                已显示 {rows.length} / 共 {rows.length + hiddenCount} 项
+              </td>
+            </tr>
+          )}
         </tbody>
       </table>
     </div>

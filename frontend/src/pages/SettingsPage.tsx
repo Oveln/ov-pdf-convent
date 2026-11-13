@@ -4,8 +4,10 @@ import { Info, RotateCcw } from 'lucide-react'
 import { toast } from 'sonner'
 
 import {
+  NAME_PATTERN_DEFAULT,
   PREF,
   readBoolPref,
+  readNamePatternPref,
   readNumPref,
   readPref,
   writeBoolPref,
@@ -61,7 +63,7 @@ export interface SettingsPageProps {
 export function SettingsPage(_props: SettingsPageProps) {
   const [dpi, setDpi] = useState(() => String(readNumPref(PREF.dpi, 300)))
   const [quality, setQuality] = useState(() => String(readNumPref(PREF.quality, 80)))
-  const [pattern, setPattern] = useState(() => readPref(PREF.namePattern, '{file_no}_{title}'))
+  const [pattern, setPattern] = useState(() => readNamePatternPref())
   const [layout, setLayout] = useState(() => readPref(PREF.layout, 'by_volume'))
   const [mergeVolume, setMergeVolume] = useState(() => readBoolPref(PREF.mergeVolume, false))
   const [dark, setDark] = useState(() => readPref(PREF.theme, 'light') === 'dark')
@@ -69,12 +71,12 @@ export function SettingsPage(_props: SettingsPageProps) {
   const resetDefaults = () => {
     writePref(PREF.dpi, '300')
     writePref(PREF.quality, '80')
-    writePref(PREF.namePattern, '{file_no}_{title}')
+    writePref(PREF.namePattern, NAME_PATTERN_DEFAULT)
     writePref(PREF.layout, 'by_volume')
     writeBoolPref(PREF.mergeVolume, false)
     setDpi('300')
     setQuality('80')
-    setPattern('{file_no}_{title}')
+    setPattern(NAME_PATTERN_DEFAULT)
     setLayout('by_volume')
     setMergeVolume(false)
     toast.success('默认值已恢复')
@@ -124,18 +126,18 @@ export function SettingsPage(_props: SettingsPageProps) {
           />
         </Row>
 
-        <Row label="默认命名模板" hint="可用占位：{file_no} {title} {volume_no} {page}">
+        <Row label="默认命名模板" hint="可用占位：{idx} {volume_no} {file_no} {title} {extra}">
           <Input
             value={pattern}
             onChange={(e) => {
               setPattern(e.target.value)
               writePref(PREF.namePattern, e.target.value)
             }}
-            placeholder="{file_no}_{title}"
+            placeholder="{title}"
             className="h-6 max-w-[360px] rounded-[3px] px-1.5 py-0 font-mono text-[12px] md:text-[12px]"
           />
           <code className="bg-muted text-muted-foreground shrink-0 rounded-[3px] px-1 py-px font-mono text-[11px]">
-            {'{file_no}_{title}'}
+            {'{title}'}
           </code>
         </Row>
 

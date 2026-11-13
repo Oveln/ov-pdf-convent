@@ -1,6 +1,3 @@
-import { FileSpreadsheet } from 'lucide-react'
-
-import { Button } from '@/components/ui/button'
 import {
   Select,
   SelectContent,
@@ -10,9 +7,8 @@ import {
 } from '@/components/ui/select'
 import type { SheetColumns } from '@/lib/types'
 
-/** 分件合并 tab 专属选项（Excel / 列位置 / 分隔符 / 输出选项） */
+/** 分件合并 tab 专属选项（列位置 / 分隔符 / 输出选项）；分件表统一走「导入分件表」 */
 export interface SplitExtra {
-  excelPath: string
   columns: SheetColumns
   pageSep: string
   layout: 'by_volume' | 'flat'
@@ -24,8 +20,6 @@ export interface SplitExtra {
 interface Props {
   value: SplitExtra
   onChange: (patch: Partial<SplitExtra>) => void
-  onPickExcel: () => void
-  desktop: boolean
 }
 
 // base-ui 的 Select.Value 靠 items 才能把值解析成标签（否则直接显示 by_volume 这种英文枚举）
@@ -60,31 +54,14 @@ function Num({ label, title, value, onChange }: NumProps) {
   )
 }
 
-export function SplitSheetOptions({ value, onChange, onPickExcel, desktop }: Props) {
+export function SplitSheetOptions({ value, onChange }: Props) {
   const col = value.columns
   const setCol = (patch: Partial<SheetColumns>) => onChange({ columns: { ...col, ...patch } })
 
   return (
     <div className="flex shrink-0 flex-col border-b bg-card text-[12px]">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-2 py-1">
-        <span className="sec-title w-[92px] shrink-0">Excel分件表</span>
-        <input
-          className="cell-input w-80 shrink-0 font-mono text-[11px]"
-          value={value.excelPath}
-          spellCheck={false}
-          placeholder="D:\\档案\\分件表.xlsx"
-          title={value.excelPath || '分件表 xlsx 的绝对路径（桌面模式由服务端解析）'}
-          onChange={(e) => onChange({ excelPath: e.target.value })}
-        />
-        <Button size="xs" variant="outline" className="shrink-0" onClick={onPickExcel}>
-          <FileSpreadsheet className="size-4" />
-          选择
-        </Button>
-        {!desktop && (
-          <span className="text-muted-foreground text-[11px]">浏览器模式：选择会直接解析到下方分件表</span>
-        )}
-
-        <span className="bg-border mx-1 h-4 w-px" />
+        <span className="sec-title w-[92px] shrink-0">分件表列位</span>
 
         <Num label="案卷级档号" title="第几列（1 基）；默认按模板列位；0 = 自动识别表头" value={col.volume_no} onChange={(v) => setCol({ volume_no: v })} />
         <Num label="文件级档号" title="第几列（1 基）；默认按模板列位；0 = 自动识别表头" value={col.file_no} onChange={(v) => setCol({ file_no: v })} />

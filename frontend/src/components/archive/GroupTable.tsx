@@ -9,10 +9,12 @@ interface Props {
   rows: PanelRow[]
   empty: string
   busy: boolean
+  /** 只渲染了部分行时的未显示条数（上万行时 DOM 会卡死，见 task-4） */
+  hiddenCount?: number
 }
 
 /** 合并清单：序号 | 档号 | 页号 | 状态 | 图像文件路径 */
-export function GroupTable({ rows, empty, busy }: Props) {
+export function GroupTable({ rows, empty, busy, hiddenCount }: Props) {
   return (
     <div className="dt-wrap">
       <table className="dt">
@@ -46,7 +48,9 @@ export function GroupTable({ rows, empty, busy }: Props) {
               <td className="font-medium" title={r.code}>
                 {r.code || '—'}
               </td>
-              <td className="num text-muted-foreground">{r.pageLabel}</td>
+              <td className="num text-muted-foreground" title={r.pageLabelTitle}>
+                {r.pageLabel}
+              </td>
               <td className={cn('whitespace-nowrap', rowTone(r.status))}>
                 <span className="inline-flex items-center gap-1">
                   {r.status === 'running' && <LoaderCircle className="size-4 animate-spin" />}
@@ -74,6 +78,17 @@ export function GroupTable({ rows, empty, busy }: Props) {
               </td>
             </tr>
           ))}
+          {hiddenCount !== undefined && hiddenCount > 0 && (
+            <tr>
+              <td
+                colSpan={5}
+                className="text-muted-foreground text-center"
+                title="为避免上万行卡顿，表格只渲染前 500 行；预览 / 导出 / 任务仍按全量清单执行"
+              >
+                已显示 {rows.length} / 共 {rows.length + hiddenCount} 项
+              </td>
+            </tr>
+          )}
         </tbody>
       </table>
     </div>

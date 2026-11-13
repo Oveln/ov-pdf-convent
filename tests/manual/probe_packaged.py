@@ -33,7 +33,7 @@ def main() -> int:
         # 设置页写默认命名模板
         pg.locator("nav button").filter(has_text="设置").first.click()
         pg.wait_for_timeout(400)
-        pat = pg.locator('input[placeholder="{file_no}_{title}"]').first
+        pat = pg.locator('input[placeholder="{title}"]').first
         pat.fill("PKG_{file_no}")
         pat.blur()
         # 分件合并页读

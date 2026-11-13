@@ -1,6 +1,8 @@
 """``app.core.raster`` / ``app.core.render``：图像解码、DPI、多页 TIFF、PDF→图方向。"""
 from __future__ import annotations
 
+import io
+
 import pymupdf as fitz
 import pytest
 from PIL import Image
@@ -160,9 +162,41 @@ def test_encode_for_pdf_bilevel_is_png():
 
 
 @pytest.mark.parametrize("mode", ["RGB", "L", "P"])
-def test_encode_for_pdf_other_modes_are_jpeg(mode):
+def test_encode_for_pdf_all_modes_are_png(mode):
+    # 1.4 起页面编码一律 PNG（此前灰/彩走 JPEG）：保真，且不受 libjpeg 65500 单边上限限制
     data, ext = raster.encode_for_pdf(make_image((20, 20), mode=mode), quality=70)
-    assert ext == "jpeg" and data.startswith(b"\xff\xd8")
+    assert ext == "png" and data.startswith(b"\x89PNG")
+
+
+def test_encode_for_pdf_cmyk_converted_to_rgb_png():
+    data, ext = raster.encode_for_pdf(Image.new("CMYK", (20, 20), (10, 20, 30, 0)))
+    assert ext == "png" and data.startswith(b"\x89PNG")
+    with Image.open(io.BytesIO(data)) as im:
+        assert im.mode == "RGB"
+
+
+def test_encode_for_pdf_oversized_page_is_png_not_jpeg_error():
+    # 回归：71162×3635 坏 MediaBox 超宽页此前在 JPEG 编码下报
+    # 「broken data stream when writing image file」（libjpeg 65500 上限）；
+    # 全 PNG 后同一尺寸可以正常编码
+    big = Image.new("RGB", (70000, 10))
+    data, ext = raster.encode_for_pdf(big)
+    assert ext == "png" and data.startswith(b"\x89PNG")
+
+
+# ---------------------------------------------------------------- JPEG 尺寸上限
+
+
+def test_jpg_bytes_rejects_oversized_dimension():
+    big = Image.new("RGB", (65501, 10))
+    with pytest.raises(ValueError, match="JPEG 上限"):
+        raster.jpg_bytes(big, quality=80, dpi=300)
+
+
+def test_save_jpg_rejects_oversized_dimension(tmp_path):
+    big = Image.new("RGB", (10, 65501))
+    with pytest.raises(ValueError, match="JPEG 上限"):
+        raster.save_jpg(big, tmp_path / "big.jpg", quality=85)
 
 
 # ---------------------------------------------------------------- PDF → 图

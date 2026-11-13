@@ -324,8 +324,8 @@ def test_run_task_split_merge_without_ocr(pipe, sample_png, sample_png2, tmp_pat
     assert t.status == "done", (t.status, t.error, t.logs[-3:])
     assert [f.name for f in t.files] == ["F1", "F2"]
     assert all(f.status == "done" for f in t.files)
-    assert (out / "V1" / "F1_第一件.pdf").is_file()
-    assert (out / "V1" / "F2_第二件.pdf").is_file()
+    assert (out / "V1" / "第一件.pdf").is_file()
+    assert (out / "V1" / "第二件.pdf").is_file()
     assert (out / "_卷内目录.xlsx").is_file() and (out / "_分件清单.xlsx").is_file()
     assert t.archive == {"volumes": 1, "items": 2, "pages": 2, "skipped": 0, "rotated": 0}
 

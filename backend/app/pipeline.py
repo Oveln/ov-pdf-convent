@@ -304,22 +304,80 @@ def load_sheet_rows(options: dict) -> list[dict]:
     return rows
 
 
-def plan_split_groups(
+def _sheet_volume_groups(rows_raw: list[dict]) -> list[tuple[str, int, int]]:
+    """分件表按「连续相同 volume_no」切卷 → ``[(案卷级档号, 表引用最大页, 行数)]``。
+
+    「表引用最大页」取显式区间终点与单值起始页的最大值（单值行的终点要靠本卷
+    页数推，不能参与对账，否则会把旧算法的猜测当成真需求）。
+    """
+    from .core import sheet
+
+    groups: list[list] = []
+    for row in rows_raw or []:
+        vol = str(row.get("volume_no") or "").strip()
+        start, end = sheet.parse_page_spec(row.get("page_spec"))
+        need = max(int(start or 0), int(end or 0))
+        if groups and groups[-1][0] == vol:
+            groups[-1][1] = max(groups[-1][1], need)
+            groups[-1][2] += 1
+        else:
+            groups.append([vol, need, 1])
+    return [(str(g[0]), int(g[1]), int(g[2])) for g in groups]
+
+
+def plan_split(
     entries: list[tuple[str, Path]],
     options: dict,
     out_root: Path,
     total_pages: int,
-) -> list[dict]:
-    """规划分件合并输出（预览与真跑共用）：分件表行 → 件；扩展名随 output_format。"""
+    source_root: Path | None = None,
+) -> dict:
+    """规划分件合并（预览与真跑共用）：分件表行 → 件；扩展名随 output_format。
+
+    「根 / 案卷目录 / 图片」树（每个文件都在一级子目录里）且分件表是**卷内页码**
+    时，按目录分卷：每卷页数以目录实际页数为权威，页号在**本卷目录内**切片，
+    并逐卷对账（目录页数 < 表引用页 → error，任务 fail-closed；卷尾多出的页只 warn）。
+
+    返回 ``{groups, rows, resolved, mode, volumes, warnings, volume_plan}``；
+    ``plan_split_groups`` 是只取 ``groups`` 的兼容包装。
+    """
     from .core import catalog, sheet
+    from .core import volumes as volumes_mod
 
     rows_raw = load_sheet_rows(options)
     if not rows_raw:
         raise ValueError("分件表为空：请先导入或填写分件表")
-    resolved = sheet.resolve_rows(rows_raw, total_pages)
+
+    # 先判定页号模式（只看表）：卷内页码 → 再尝试按目录分卷
+    first = sheet.resolve_rows(rows_raw, total_pages)
+    volume_plan = None
+    volume_list: list[dict] | None = None
+    volume_warnings: list[str] = []
+    if first["mode"] == sheet.MODE_VOLUME:
+        streams = volumes_mod.build_volume_streams(entries, source_root)
+        if streams:
+            volume_plan = volumes_mod.bind_volumes(
+                _sheet_volume_groups(rows_raw), streams
+            )
+            volume_list = [
+                {"name": s.name, "pages": s.pages} for s in volume_plan.streams
+            ]
+            volume_warnings.extend(volume_plan.warnings)
+            if volume_plan.errors:
+                raise ValueError(
+                    "分件表与案卷目录对不上：" + "；".join(volume_plan.errors[:5])
+                    + ("…" if len(volume_plan.errors) > 5 else "")
+                )
+
+    resolved = sheet.resolve_rows(
+        rows_raw,
+        volume_plan.total_pages if volume_plan is not None else total_pages,
+        mode=first["mode"],
+        volumes=volume_list,
+    )
     rows = [sheet.SheetRow.from_dict(r) for r in resolved["rows"]]
 
-    pattern = str(options.get("name_pattern") or "{file_no}_{title}")
+    pattern = str(options.get("name_pattern") or "{title}")
     layout = str(options.get("layout") or "by_volume")
     if not bool(options.get("keep_structure", True)):
         layout = "flat"
@@ -342,11 +400,32 @@ def plan_split_groups(
             "title": row.title,
             "start": row.start,
             "end": row.end,
+            "g_start": row.g_start,
+            "g_end": row.g_end,
             "pages": max(0, row.pages),
             "out_path": sub / f"{stem}{ext}",
             "issues": list(row.issues),
         })
-    return groups
+    return {
+        "groups": groups,
+        "rows": rows,
+        "resolved": resolved,
+        "mode": resolved["mode"],
+        "volumes": resolved.get("volumes") or [],
+        "warnings": list(resolved.get("warnings") or []) + volume_warnings,
+        "volume_plan": volume_plan,
+    }
+
+
+def plan_split_groups(
+    entries: list[tuple[str, Path]],
+    options: dict,
+    out_root: Path,
+    total_pages: int,
+    source_root: Path | None = None,
+) -> list[dict]:
+    """规划分件合并的输出（兼容包装：只返回件列表；预览/真跑用 ``plan_split``）。"""
+    return plan_split(entries, options, out_root, total_pages, source_root)["groups"]
 
 
 #: 通用转换方向 → 产物扩展名（png2tiff → .tiff）；见 plan_convert_groups。
@@ -861,20 +940,26 @@ class Pipeline:
                 for g in planned
             ]
         elif target == "split_merge":
-            planned = plan_split_groups(entries, opts, out_root, total_pages)
+            planned = plan_split(
+                entries, opts, out_root, total_pages,
+                Path(source_folder) if source_folder else None,
+            )
             groups = [
                 {
                     "name": g["name"],
                     "volume_no": g.get("volume_no", ""),
                     "file_no": g.get("file_no", ""),
                     "pages": g["pages"],
+                    "g_start": g.get("g_start", 0),
+                    "g_end": g.get("g_end", 0),
                     "files": len(g["items"]) if "items" in g else 1,
                     "out_path": str(g["out_path"]),
                     "status": _out_status(g["out_path"], opts),
                     "issues": list(g.get("issues") or []),
                 }
-                for g in planned
+                for g in planned["groups"]
             ]
+            warnings.extend(planned.get("warnings") or [])
         else:
             # 通用转换：一个输入文件（或 merge 时的整批）一条
             planned = plan_convert_groups(
@@ -904,7 +989,7 @@ class Pipeline:
                 warnings.append(f"输出重名 {count} 次：{Path(path).name}（真跑会自动加 _2 后缀）")
 
         skipped = sum(1 for g in groups if g["status"] == "skip")
-        return {
+        result = {
             "groups": groups,
             "total_groups": len(groups),
             "total_pages": total_pages,
@@ -913,17 +998,25 @@ class Pipeline:
             "out_root": str(out_root),
             "output_dir_explicit": bool(explicit),
         }
+        if target == "split_merge":
+            # 分件合并补充：页号模式 + 逐卷对账（预览与校验同一套口径）
+            result["mode"] = planned.get("mode", "global")
+            result["volumes"] = planned.get("volumes") or []
+        return result
 
     # ---------- 分件合并 ----------
     def _run_split_merge(self, t: Task, out_dir: Path) -> None:
-        """按分件表把连续页流切成一件件，逐件生成产物，可选按案卷合并。
+        """按分件表把页流切成一件件，逐件生成产物，可选按案卷合并。
 
         契约见 docs/设计/分件合并设计.md §1.5、docs/对标与对齐/操作流对齐-云鼎兰台.md §3.4/§6.0。
         内存安全：用 PageStream 按需取页，一次只驻留一件的像素，200 页批量也不会
         爆内存。``output_format`` 决定产物（双层 PDF / 仅图像 PDF / 多页 TIF），
-        非 ``searchable`` 时**完全不调用 OCR**。其余新增选项（columns / page_sep /
-        skip_existing / overwrite / export_meta / prefix_folders / connect_char /
-        keep_structure）缺省值保证旧行为。
+        非 ``searchable`` 时**完全不调用 OCR**。
+
+        分卷（2026-11-13 起）：源是「根 / 案卷目录 / 图片」树且分件表是卷内页码时，
+        卷边界以**案卷目录实际页数**为准（plan_split → volumes.bind_volumes），页号
+        在本卷目录内切片；目录页数不足 / 找不到目录 → ValueError fail-closed（任务
+        失败、不写任何产物）。扁平结构维持旧逻辑。
         """
         # 按需导入：只有分件合并路径需要 openpyxl（sheet 模块依赖它）
         from .core import archive, catalog, report, sheet
@@ -935,7 +1028,7 @@ class Pipeline:
         if not bool(opts.get("keep_structure", True)):
             layout = "flat"  # 不保持结构 = 平铺
         merge_volume = bool(opts.get("merge_volume", False))
-        pattern = str(opts.get("name_pattern") or "{file_no}_{title}")
+        pattern = str(opts.get("name_pattern") or "{title}")
         export_catalog = bool(opts.get("export_catalog", True))
         export_meta = bool(opts.get("export_meta", False))
         prefix_folders = bool(opts.get("prefix_folders", False))
@@ -951,21 +1044,34 @@ class Pipeline:
         paths = [Path(t.paths[f.name]) for f in t.files if f.name in t.paths]
         stream = archive.PageStream(paths, dpi)
         try:
-            resolved = sheet.resolve_rows(rows_raw, stream.total)
-            rows = [sheet.SheetRow.from_dict(r) for r in resolved["rows"]]
+            planned = plan_split(
+                [(f.name, Path(t.paths[f.name])) for f in t.files if f.name in t.paths],
+                opts, out_dir, stream.total,
+                Path(t.source_folder) if t.source_folder else None,
+            )
+            resolved = planned["resolved"]
+            rows = planned["rows"]
+            volume_mode = planned["volume_plan"] is not None
             _log(
                 t, "info",
-                f"分件表 {len(rows)} 行 / 页流 {stream.total} 页 / 页号模式 {resolved['mode']}",
+                f"分件表 {len(rows)} 行 / 页流 {stream.total} 页 / 页号模式 {resolved['mode']}"
+                + ("（按案卷目录分卷）" if volume_mode else ""),
             )
             _log(
                 t, "info",
                 f"输出格式 {fmt}（{'做' if need_ocr else '跳过'} OCR）→ *{ext}",
             )
             if not resolved.get("ok", True):
-                _log(
-                    t, "warn",
-                    f"分件表校验未通过：空洞 {resolved['uncovered']} 重叠 {resolved['overlaps']}",
+                detail = "；".join(resolved.get("warnings") or []) or (
+                    f"空洞 {resolved['uncovered']} 重叠 {resolved['overlaps']}"
                 )
+                if volume_mode:
+                    # 按案卷目录分卷时校验失败 = 目录页数对不上：切片必然出错，
+                    # 宁可整任务失败也不能静默产出错误 PDF（fail-closed）
+                    raise ValueError(f"分件表与案卷目录对不上：{detail}")
+                _log(t, "warn", f"分件表校验未通过：{detail}")
+            for w in planned.get("warnings") or []:
+                _log(t, "warn", w)
             # 任务行改为「件」：前端能逐件看进度、逐件下载
             t.files = [
                 FileState(name=(r.file_no or f"件{i + 1:03d}"), pages=max(0, r.pages))

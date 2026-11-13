@@ -75,7 +75,10 @@ export interface BoxLine {
 
 /* ---------------- 分件合并 ---------------- */
 
-/** 分件表一行。start/end/pages/issues 由后端回填 */
+/**
+ * 分件表一行。start/end/pages/issues 由后端回填；
+ * start/end 是卷内页码（按案卷目录分卷时每卷从 1 起算），g_start/g_end 是全局页号。
+ */
 export interface SheetRow {
   idx: number
   volume_no: string
@@ -86,6 +89,9 @@ export interface SheetRow {
   start: number
   end: number
   pages: number
+  /** 该件在扁平页流里的真实起止页（1 基；服务端回填，本地兜底也按同规则换算） */
+  g_start?: number
+  g_end?: number
   issues: string[]
 }
 
@@ -94,12 +100,34 @@ export interface IntakeFile {
   pages: number
   size: number
   kind: string
+  /** 相对上传根目录的 POSIX 路径（带 rels 上传时后端按 rel 落盘，同名不再互相覆盖） */
+  rel?: string
 }
 
 export interface IntakeResult {
   intake_id: string
   total_pages: number
   files: IntakeFile[]
+}
+
+/** 逐卷对账明细（/api/sheet/validate、/api/tasks/preview 的 volumes[]） */
+export interface VolumeCheck {
+  /** 案卷级档号（卷没出现在表里时 = 目录名） */
+  name: string
+  /** 案卷目录实际页数 */
+  actual_pages: number
+  /** 表里该卷引用到的最大页 */
+  required_pages: number
+  /** 目录页数 ≥ 表引用最大页 */
+  ok: boolean
+  /** 卷尾未纳入分件表的页数（只提示，不算错误） */
+  extra_pages: number
+  /** 表里该卷的行数 */
+  rows: number
+  /** 是否绑定到了某个目录 */
+  used: boolean
+  /** 表里有、根目录下没有同名目录 */
+  missing?: boolean
 }
 
 export interface SheetValidation {
@@ -109,6 +137,12 @@ export interface SheetValidation {
   uncovered: number[][]
   overlaps: number[][]
   ok: boolean
+  /** 页号模式：volume=卷内页码（按案卷目录分卷），global=全局页码 */
+  mode?: 'global' | 'volume'
+  /** 逐卷对账明细（按案卷目录分卷时给出） */
+  volumes?: VolumeCheck[]
+  /** 服务端提示（如卷页数不足、目录缺失） */
+  warnings?: string[]
 }
 
 export interface SplitOptions {
@@ -130,6 +164,7 @@ export const ISSUE_LABELS: Record<string, string> = {
   dup_file_no: '档号重复',
   empty_title: '题名为空',
   page_spec_unparsed: '页号无法解析',
+  volume_page_out: '超出本卷页数',
 }
 
 export const TARGET_LABELS: Record<string, string> = {
@@ -191,6 +226,9 @@ export interface PreviewGroup {
   /** new | skip | overwrite */
   status: string
   issues: string[]
+  /** 该件在扁平页流里的真实起止页（按案卷目录分卷时由服务端给出） */
+  g_start?: number
+  g_end?: number
 }
 
 export interface PreviewResult {
@@ -202,6 +240,10 @@ export interface PreviewResult {
   /** 输出根（预览按它算 out_path；未显式指定时为服务端默认输出目录） */
   out_root?: string
   output_dir_explicit?: boolean
+  /** 页号模式：volume=卷内页码（按案卷目录分卷），global=全局页码 */
+  mode?: 'global' | 'volume'
+  /** 逐卷对账明细（按案卷目录分卷时给出） */
+  volumes?: VolumeCheck[]
 }
 
 /** 分件表列位置（1 基；0 = 自动识别表头） */

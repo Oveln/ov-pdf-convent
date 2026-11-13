@@ -36,7 +36,17 @@ class Intake:
                 size = p.stat().st_size
             except OSError:
                 size = 0
-            out.append({"name": p.name, "pages": n, "size": size, "kind": archive.kind_of(p)})
+            try:
+                rel = p.relative_to(self.dir).as_posix()
+            except ValueError:
+                rel = p.name
+            out.append({
+                "name": p.name,
+                "rel": rel,
+                "pages": n,
+                "size": size,
+                "kind": archive.kind_of(p),
+            })
         return out
 
     def summary(self) -> dict:
@@ -65,18 +75,26 @@ class IntakeStore:
     def __init__(self) -> None:
         self._items: dict[str, Intake] = {}
 
-    def create(self, paths: list[Path], sort: bool = False) -> Intake:
+    def create(
+        self,
+        paths: list[Path],
+        sort: bool = False,
+        root: Path | None = None,
+    ) -> Intake:
         """登记一条页流。
 
         ``sort=False``（默认）**保留调用方给的顺序** —— 前端允许拖动调整扫描件顺序，
         上传顺序即页码顺序；后端再按文件名排一次会把人工顺序覆盖掉。
+
+        ``root``：这批文件的根目录（浏览器上传带 ``rels`` 时是落盘目录）。用于
+        ``files()`` 里计算相对路径 ``rel``；不给时退化为首个文件的父目录（旧行为）。
         """
         items = [Path(p) for p in paths]
         ordered = archive.sort_paths(items) if sort else items
         iid = uuid.uuid4().hex[:12]
         it = Intake(
             id=iid,
-            dir=ordered[0].parent if ordered else settings.DATA_DIR,
+            dir=root if root is not None else (ordered[0].parent if ordered else settings.DATA_DIR),
             paths=ordered,
             counts=[archive.page_count(p) for p in ordered],
         )
