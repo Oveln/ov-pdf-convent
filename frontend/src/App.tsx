@@ -7,7 +7,7 @@ import { AppShell } from '@/components/shell/AppShell'
 import type { NavKey } from '@/components/shell/nav'
 import { api } from '@/lib/api'
 import { friendlyError } from '@/lib/errors'
-import type { MetricsSnap, SystemInfo, TaskSummary } from '@/lib/types'
+import type { FileUpdateEvent, MetricsSnap, SystemInfo, TaskSummary } from '@/lib/types'
 import { ConvertPage } from '@/pages/ConvertPage'
 import { HelpPage } from '@/pages/HelpPage'
 import { ResultsPage } from '@/pages/ResultsPage'
@@ -138,6 +138,33 @@ export default function App() {
                 duration: 12000,
               })
             }
+          } else if (msg.type === 'file_update') {
+            // 批量任务逐件增量：只更新这一行 + 重算进度合计，不重建全量 summary
+            const d = msg.data as FileUpdateEvent
+            if (purgedRef.current.has(d.task_id)) return
+            setTasks((p) =>
+              p.map((t) => {
+                if (t.id !== d.task_id) return t
+                const files = t.files.map((f) =>
+                  f.name === d.name
+                    ? {
+                        ...f,
+                        status: d.status,
+                        pages: d.pages,
+                        pages_done: d.pages_done,
+                        outputs: d.outputs,
+                        stage_ms: d.stage_ms,
+                        error: d.error,
+                      }
+                    : f,
+                )
+                return {
+                  ...t,
+                  files,
+                  pages_done: files.reduce((s, f) => s + f.pages_done, 0),
+                }
+              }),
+            )
           }
         } catch {
           /* 忽略坏帧 */

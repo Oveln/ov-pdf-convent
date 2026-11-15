@@ -1,6 +1,7 @@
 """任务流水线：CPU 池跑编解码/组装，OCR 单锁串行保护引擎；事件广播 + 指标采集。"""
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import threading
@@ -42,6 +43,42 @@ _SKIP_OK = ("done", "skipped")
 _TASK_OUT_RE = re.compile(r"^\d{8}_\d{6}_[0-9a-f]{6}$")
 #: 判向：两个候选的原始识别分差小于它就不转（关掉 cls 后正立≈0.99 / 颠倒≈0.63）
 ORIENT_MIN_SCORE_DIFF = 0.08
+
+
+def _file_evt(t: Task, fs: "FileState") -> dict:
+    """单件增量事件（``file_update``）：只带这一件的状态，不重建全量 summary。
+
+    10000 件级别的批量里，每件都发全量 ``t.summary()`` 会构建上万次 10000 行的
+    大列表（单次约 10MB 级对象），且 bus 队列（上限 2000 条）在慢消费者面前会
+    驻留 GB 级引用 —— 增量事件把每条消息降到几百字节。
+    """
+    return {
+        "task_id": t.id,
+        "name": fs.name,
+        "status": fs.status,
+        "pages": fs.pages,
+        "pages_done": fs.pages_done,
+        "outputs": [o["name"] for o in fs.outputs],
+        "stage_ms": {k: round(v, 1) for k, v in fs.stage_ms.items()},
+        "error": fs.error,
+    }
+
+
+def _boxes_sidecar(out_pdf: Path, boxes: list) -> None:
+    """识别高亮框落盘（``<产物目录>/_boxes/<产物名>.json``），不在内存里常驻。
+
+    ``/api/boxes`` 按需读盘；写失败只记影响预览高亮，不影响产物本身。
+    """
+    if not boxes:
+        return
+    try:
+        d = out_pdf.parent / "_boxes"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{out_pdf.name}.json").write_text(
+            json.dumps(boxes, ensure_ascii=False), encoding="utf-8"
+        )
+    except Exception:  # noqa: BLE001 - 高亮框只是预览辅助，失败不碰任务状态
+        pass
 
 
 def _log(t: Task, level: str, msg: str) -> None:
@@ -552,37 +589,42 @@ def _natural_key(s: str) -> list:
     return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", s)]
 
 
-def _assemble_output(
-    frames: list,
-    lines: list,
+class _Cancelled(Exception):
+    """页流生成器在「件中途取消」时抛出的内部控制流异常（不走常规错误路径）。"""
+
+
+def _assemble_output_stream(
+    pages,
     dpi: int,
     quality: int,
     out_path: Path,
     *,
     title: str = "",
     need_ocr: bool = True,
-    rotations: list[int] | None = None,
-) -> None:
-    """按 ``output_format`` 组装产物（docs/对标与对齐/操作流对齐-云鼎兰台.md §6.0）。
+) -> int:
+    """按 ``output_format`` 流式组装产物：``pages`` 逐页产出 ``(帧, 行, 角度)``。
 
-    - ``searchable``：双层 PDF（图像层 + 不可见文本层，复用 ``archive.build_item_pdf``）
-    - ``pdf``：仅图像层 PDF（``searchable.build_image_pdf``，同尺寸同编码）
-    - ``tif``：多页 TIF（``raster.save_tiff``：全黑白 G4，否则 LZW）
+    组装器边要页边写页，任何时刻只驻留一页像素 + 一页编码字节（方案 A）；
+    返回写入页数。中途取消（``_Cancelled``）不产出文件 —— 流式写走 ``.part``
+    临时文件，原子替换发生在全部页写完之后。
     """
-    from .core import archive, raster, searchable
+    from .core import raster, searchable
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     suffix = out_path.suffix.lower()
     if need_ocr:
-        archive.build_item_pdf(frames, lines, dpi, quality, out_path, title=title,
-                               rotations=rotations)
-    elif suffix in (".tif", ".tiff"):
-        raster.save_tiff(frames, out_path, dpi)
-    else:
-        searchable.build_image_pdf(
-            frames, dpi, quality, out_path,
+        searchable.build_searchable_pdf_iter(
+            pages, dpi, quality, out_path,
             meta={"title": title or out_path.stem, "producer": "ov-pdf-convert"},
         )
+        return 0  # 页数由调用方统计（生成器计数），此处仅兼容签名
+    if suffix in (".tif", ".tiff"):
+        return raster.save_tiff_stream((fr for fr, _l, _d in pages), out_path, dpi)
+    searchable.build_image_pdf_iter(
+        ((fr, _d) for fr, _l, _d in pages), dpi, quality, out_path,
+        meta={"title": title or out_path.stem, "producer": "ov-pdf-convert"},
+    )
+    return 0
 
 
 class _StageMs(dict):
@@ -849,6 +891,9 @@ class Pipeline:
         if t.finished:
             return
         t.finished = time.time()
+        # 任务收尾即释放识别框缓存：批量路径已改为落盘 sidecar，
+        # 这里兜底清掉 image2pdf / merged 等仍留在内存里的框（任务结束后无人再读）
+        t.boxes.clear()
         metrics.queue_depth = max(0, metrics.queue_depth - 1)
         done = sum(1 for f in t.files if f.status == "done")
         skipped = sum(1 for f in t.files if f.status == "skipped")
@@ -1096,13 +1141,13 @@ class Pipeline:
                     fs.status = "error"
                     fs.error = f"页号无效：{row.page_spec or '空'}"
                     _log(t, "error", f"[{idx}/{len(rows)}] {fs.name} 页号无效：{row.page_spec or '空'}")
-                    bus.publish("task_update", t.summary())
+                    bus.publish("file_update", _file_evt(t, fs))
                     continue
                 if ge > stream.total:
                     fs.status = "error"
                     fs.error = f"页号超出总页数 {stream.total}"
                     _log(t, "error", f"[{idx}/{len(rows)}] {fs.name} 页号超出总页数 {stream.total}")
-                    bus.publish("task_update", t.summary())
+                    bus.publish("file_update", _file_evt(t, fs))
                     continue
                 stem = catalog.render_name(pattern, row)
                 if prefix_folders and row.volume_no:
@@ -1118,43 +1163,48 @@ class Pipeline:
                     fs.status = "skipped"
                     skipped += 1
                     _log(t, "info", f"[{idx}/{len(rows)}] 跳过（已存在）{target.name}")
-                    bus.publish("task_update", t.summary())
+                    bus.publish("file_update", _file_evt(t, fs))
                     continue
                 elif target.exists():
                     target = archive.unique_path(target)
                 fs.status = "running"
-                bus.publish("task_update", t.summary())
+                bus.publish("file_update", _file_evt(t, fs))
                 t0 = time.perf_counter()
-                frames: list = []
-                lines: list = []
                 boxes: list = []
-                page_degs: list[int] = []
-                try:
+                stat = {"pages": 0, "orient": 0}
+
+                def _item_pages():
+                    """逐页惰性供给（方案 A）：取页 → 判向 → OCR → 立即交给组装器。
+
+                    任何时刻内存只驻留一页像素 + 一页编码字节；取消以 `_Cancelled`
+                    控制流异常上抛，组装器不会写盘。
+                    """
+                    pidx = 0
                     for p in range(gs, ge + 1):
                         if t.cancelled:
-                            break
+                            raise _Cancelled()
                         fr = stream.frame(p - 1)
                         fr, _deg = self._orient_frame(fr, t)
                         if _deg:
-                            orient_pages += 1
-                        frames.append(fr)
-                        page_degs.append(_deg)
-                        fs.pages_done += 1
+                            stat["orient"] += 1
+                        stat["pages"] += 1
+                        fs.pages_done = pidx + 1
+                        pidx += 1
                         if not need_ocr:
-                            continue  # 普通 PDF / 多页 TIF：完全不调用 OCR
+                            yield fr, [], 0  # 普通 PDF / 多页 TIF：完全不调用 OCR
+                            continue
                         page_lines, _ms = self._ocr_oriented(fr, _deg)
-                        lines.append(page_lines)
                         for b in self._boxes_from_lines(page_lines, fr, _deg):
-                            b["page"] = len(frames) - 1
+                            b["page"] = pidx - 1
                             boxes.append(b)
-                    if t.cancelled:
-                        fs.status = "cancelled"
-                        continue
-                    _assemble_output(
-                        frames, lines, dpi, quality, target,
+                        yield fr, page_lines, _deg
+
+                try:
+                    _assemble_output_stream(
+                        _item_pages(), dpi, quality, target,
                         title=row.title or stem, need_ocr=need_ocr,
-                        rotations=page_degs,
                     )
+                    orient_pages += stat["orient"]
                     fs.stage_ms["ocr" if need_ocr else "assemble"] = (
                         (time.perf_counter() - t0) * 1000.0
                     )
@@ -1163,7 +1213,8 @@ class Pipeline:
                         "name": target.name, "path": str(target), "kind": ext.lstrip("."),
                     })
                     if need_ocr:
-                        t.boxes[target.name] = boxes
+                        # 高亮框落盘（/api/boxes 按需读盘），不在内存里逐件常驻
+                        _boxes_sidecar(target, boxes)
                     by_volume.setdefault(row.volume_no, []).append((row.title or stem, target))
                     rows_by_volume.setdefault(row.volume_no, []).append({
                         "name": row.file_no or stem,
@@ -1175,20 +1226,21 @@ class Pipeline:
                         "outputs": [target.name],
                     })
                     done_items += 1
-                    done_pages += len(frames)
+                    done_pages += stat["pages"]
                     _log(
                         t, "info",
                         f"[{idx}/{len(rows)}] {row.file_no or stem} 页 {gs}-{ge} → {target.name}",
                     )
+                except _Cancelled:
+                    fs.status = "cancelled"
                 except Exception as e:
                     fs.status = "error"
                     fs.error = humanize(e)
                     _log(t, "error", f"[{idx}/{len(rows)}] {fs.name} 失败：{fs.error}")
                     _print_trace_exc()
                 finally:
-                    frames.clear()
-                    lines.clear()
-                bus.publish("task_update", t.summary())
+                    boxes.clear()
+                bus.publish("file_update", _file_evt(t, fs))
 
             if t.cancelled:
                 return
@@ -1309,62 +1361,67 @@ class Pipeline:
                 fs.status = "skipped"
                 skipped += 1
                 _log(t, "info", f"[{idx}/{len(planned)}] 跳过（已存在）{target.name}")
-                bus.publish("task_update", t.summary())
+                bus.publish("file_update", _file_evt(t, fs))
                 continue
             elif target.exists():
                 target = archive.unique_path(target)
                 claimed.add(str(target).lower())
 
             fs.status = "running"
-            bus.publish("task_update", t.summary())
+            bus.publish("file_update", _file_evt(t, fs))
             t0 = time.perf_counter()
-            frames: list = []
-            lines: list = []
             boxes: list = []
-            page_degs: list[int] = []
+            stat = {"pages": 0, "orient": 0}
             stream = archive.PageStream([p for _n, p in g["items"]], dpi)
-            try:
+
+            def _group_pages():
+                """逐组惰性供给（方案 A）：边取页边交给组装器，不攒整组像素。"""
+                pidx = 0
                 for p in range(1, stream.total + 1):
                     if t.cancelled:
-                        break
+                        raise _Cancelled()
                     fr = stream.frame(p - 1)
                     fr, _deg = self._orient_frame(fr, t)
                     if _deg:
-                        orient_pages += 1
-                    frames.append(fr)
-                    page_degs.append(_deg)
+                        stat["orient"] += 1
+                    stat["pages"] += 1
                     fs.pages_done = p
+                    pidx += 1
                     if not need_ocr:
-                        continue  # 普通 PDF / 多页 TIF：完全不调用 OCR
+                        yield fr, [], 0
+                        continue
                     page_lines, _ms = self._ocr_oriented(fr, _deg)
-                    lines.append(page_lines)
                     for b in self._boxes_from_lines(page_lines, fr, _deg):
-                        b["page"] = len(frames) - 1
+                        b["page"] = pidx - 1
                         boxes.append(b)
-                if t.cancelled:
-                    fs.status = "cancelled"
-                    continue
-                _assemble_output(
-                    frames, lines, dpi, quality, target,
-                    title=g["name"], need_ocr=need_ocr,
-                    rotations=page_degs,
-                )
-                fs.status = "done"
-                fs.stage_ms["ocr" if need_ocr else "assemble"] = (
-                    (time.perf_counter() - t0) * 1000.0
-                )
-                fs.outputs.append({
-                    "name": target.name, "path": str(target), "kind": ext.lstrip("."),
-                })
-                if need_ocr:
-                    t.boxes[target.name] = boxes
-                done += 1
-                done_pages += len(frames)
-                _log(
-                    t, "info",
-                    f"[{idx}/{len(planned)}] {g['name']}（{len(g['items'])} 文件 / "
-                    f"{len(frames)} 页）→ {target.name}",
-                )
+                    yield fr, page_lines, _deg
+
+            try:
+                try:
+                    _assemble_output_stream(
+                        _group_pages(), dpi, quality, target,
+                        title=g["name"], need_ocr=need_ocr,
+                    )
+                    orient_pages += stat["orient"]
+                    fs.status = "done"
+                    fs.stage_ms["ocr" if need_ocr else "assemble"] = (
+                        (time.perf_counter() - t0) * 1000.0
+                    )
+                    fs.outputs.append({
+                        "name": target.name, "path": str(target), "kind": ext.lstrip("."),
+                    })
+                    if need_ocr:
+                        # 高亮框落盘（/api/boxes 按需读盘），不在内存里逐组常驻
+                        _boxes_sidecar(target, boxes)
+                    done += 1
+                    done_pages += stat["pages"]
+                    _log(
+                        t, "info",
+                        f"[{idx}/{len(planned)}] {g['name']}（{len(g['items'])} 文件 / "
+                        f"{stat['pages']} 页）→ {target.name}",
+                    )
+                except _Cancelled:
+                    fs.status = "cancelled"  # 取消不产出文件（.part 未落到正式名）
             except Exception as e:
                 fs.status = "error"
                 fs.error = humanize(e)
@@ -1372,9 +1429,8 @@ class Pipeline:
                 _print_trace_exc()
             finally:
                 stream.close()
-                frames.clear()
-                lines.clear()
-            bus.publish("task_update", t.summary())
+                boxes.clear()
+            bus.publish("file_update", _file_evt(t, fs))
 
         if t.cancelled:
             return
@@ -1420,7 +1476,12 @@ class Pipeline:
         }
 
     def _run_merged(self, t: Task) -> None:
-        """image2pdf + merge：全部文件按文件名自然排序，合成一个多页 PDF（格式随 output_format）。"""
+        """image2pdf + merge：全部文件按文件名自然排序，合成一个多页 PDF（格式随 output_format）。
+
+        方案 A 流式：逐文件解码 → 逐页惰性交给组装器，不再把整批像素攒进
+        ``all_frames``（10000 张级别的批量曾因此整批驻留数十 GB）。单文件解码
+        仍按 ``raster.read_frames`` 现行为（一个文件的页一次性读出）。
+        """
         out_dir = Path(t.out_dir) if t.out_dir else settings.DATA_DIR / t.id / "out"
         out_dir.mkdir(parents=True, exist_ok=True)
         dpi = int(t.options.get("dpi", settings.DEFAULT_DPI))
@@ -1428,88 +1489,97 @@ class Pipeline:
         _fmt, need_ocr, _ext = _output_format(t.options)
         files = sorted(t.files, key=lambda f: _natural_key(f.name))
 
-        all_frames = []
-        all_degs: list[int] = []
-        page_lines: list = []
         boxes: list = []
-        done_ok = True
-        for f in files:
-            if t.cancelled:
-                f.status = "cancelled"
-                continue
-            f.status = "running"
-            bus.publish("task_update", t.summary())
-            try:
-                src = Path(t.paths[f.name])
-                t0 = time.perf_counter()
-                frames = raster.read_frames(src)
-                decode_ms = (time.perf_counter() - t0) * 1000.0
-                f.pages = len(frames)
-                metrics.add_pages(len(frames), "decode", decode_ms / max(len(frames), 1))
-                f.stage_ms["decode"] = decode_ms
-                degs: list[int] = []
-                for i, fr in enumerate(frames):
-                    fr2, deg = self._orient_frame(fr, t)
-                    frames[i] = fr2
-                    degs.append(deg)
-                if any(degs):
-                    f.stage_ms["orient_pages"] = float(sum(1 for d in degs if d))
-                ocr_ms = 0.0
-                if need_ocr:
-                    lines_all, ocr_ms = self._ocr_frames(frames, degs, t)
-                    for i, lines in enumerate(lines_all):
-                        page_lines.append(lines)
-                        all_frames.append(frames[i])
-                        all_degs.append(degs[i])
-                        f.pages_done = i + 1
-                        for b in self._boxes_from_lines(lines, frames[i], degs[i]):
-                            b["page"] = len(all_frames) - 1
-                            boxes.append(b)
-                    f.stage_ms["ocr"] = ocr_ms
-                else:
-                    all_frames.extend(frames)
-                    all_degs.extend(degs)
-                    f.pages_done = len(frames)
-            except Exception as e:
-                f.status = "error"
-                f.error = humanize(e)
-                done_ok = False
-                # 同 _safe_file：写进任务日志，导出日志才能看到「文件名 + 中文原因」
-                _log(t, "error", f"{f.name} 处理失败：{f.error}")
-                _print_trace_exc()
-                continue
-            f.status = "done" if not t.cancelled else "cancelled"
-            bus.publish("task_update", t.summary())
+        total_pages = 0
+        failed = False
 
-        if not all_frames or t.cancelled:
-            return
-        t.engine_name = metrics.engine
+        def _merged_pages():
+            """逐文件逐页惰性供给；单文件失败只丢该文件，不中断整批（旧行为）。"""
+            nonlocal total_pages, failed
+            for f in files:
+                if t.cancelled:
+                    f.status = "cancelled"
+                    continue
+                f.status = "running"
+                bus.publish("file_update", _file_evt(t, f))
+                try:
+                    src = Path(t.paths[f.name])
+                    t0 = time.perf_counter()
+                    frames = raster.read_frames(src)
+                    decode_ms = (time.perf_counter() - t0) * 1000.0
+                    f.pages = len(frames)
+                    metrics.add_pages(len(frames), "decode", decode_ms / max(len(frames), 1))
+                    f.stage_ms["decode"] = decode_ms
+                    degs: list[int] = []
+                    for i, fr in enumerate(frames):
+                        fr2, deg = self._orient_frame(fr, t)
+                        frames[i] = fr2
+                        degs.append(deg)
+                    if any(degs):
+                        f.stage_ms["orient_pages"] = float(sum(1 for d in degs if d))
+                    ocr_ms = 0.0
+                    lines_all: list = []
+                    if need_ocr:
+                        lines_all, ocr_ms = self._ocr_frames(frames, degs, t)
+                        f.stage_ms["ocr"] = ocr_ms
+                    for i, fr in enumerate(frames):
+                        if t.cancelled:
+                            raise _Cancelled()
+                        f.pages_done = i + 1
+                        lines = lines_all[i] if need_ocr else []
+                        for b in self._boxes_from_lines(lines, fr, degs[i]):
+                            b["page"] = total_pages
+                            boxes.append(b)
+                        total_pages += 1
+                        yield fr, lines, degs[i]
+                except _Cancelled:
+                    raise
+                except Exception as e:
+                    f.status = "error"
+                    f.error = humanize(e)
+                    failed = True
+                    # 同 _safe_file：写进任务日志，导出日志才能看到「文件名 + 中文原因」
+                    _log(t, "error", f"{f.name} 处理失败：{f.error}")
+                    _print_trace_exc()
+                    continue
+                f.status = "done" if not t.cancelled else "cancelled"
+                bus.publish("file_update", _file_evt(t, f))
+
         # 合并产物的题名/文件名：路径式输入用源目录名（§6.1），上传模式仍「合并文档」
         name = _MERGE_STEM
         if t.source_folder:
             from .core import catalog
 
             name = catalog.safe_filename(Path(t.source_folder).name) or _MERGE_STEM
-        t.boxes[f"{name}.pdf"] = boxes
-        t0 = time.perf_counter()
         out = out_dir / f"{name}.pdf"
-        if need_ocr:
-            searchable.build_searchable_pdf(
-                all_frames, page_lines, dpi, quality, out,
-                meta={"title": name, "producer": "ov-pdf-convert"},
-                rotations=all_degs,
-            )
-        else:
-            searchable.build_image_pdf(
-                all_frames, dpi, quality, out,
-                meta={"title": name, "producer": "ov-pdf-convert"},
-            )
+        t.engine_name = metrics.engine
+        t0 = time.perf_counter()
+        try:
+            if need_ocr:
+                searchable.build_searchable_pdf_iter(
+                    _merged_pages(), dpi, quality, out,
+                    meta={"title": name, "producer": "ov-pdf-convert"},
+                )
+            else:
+                searchable.build_image_pdf_iter(
+                    ((fr, deg) for fr, _l, deg in _merged_pages()),
+                    dpi, quality, out,
+                    meta={"title": name, "producer": "ov-pdf-convert"},
+                )
+        except _Cancelled:
+            return  # 组装器未写正式产物（.part 机制），直接收尾
+        if total_pages == 0:
+            return  # 没有任何成功页（旧 `not all_frames` 语义）
         assemble_ms = (time.perf_counter() - t0) * 1000.0
-        metrics.add_pages(len(all_frames), "assemble", assemble_ms / max(len(all_frames), 1))
+        metrics.add_pages(total_pages, "assemble", assemble_ms / max(total_pages, 1))
+        if need_ocr:
+            # 高亮框落盘（/api/boxes 按需读盘），不在内存里常驻
+            _boxes_sidecar(out, boxes)
+            boxes.clear()
         # 合并产物挂在第一个文件上展示
         files[0].outputs.append({"name": out.name, "path": str(out), "kind": "pdf"})
         files[0].stage_ms["assemble"] = assemble_ms
-        _ = done_ok  # 状态汇总由 _run_task 统一判定（含 error 文件）
+        _ = failed  # 状态汇总由 _run_task 统一判定（含 error 文件）
 
     def _safe_file(self, t: Task, f: FileState) -> None:
         if t.cancelled:
@@ -1587,8 +1657,8 @@ class Pipeline:
 
         ``frame_out`` 只在**人工 ``rotate_deg``** 时被旋转（那是用户明确要求改产物方向）；
         自动判向**不动帧** —— 产物页面与源文件保持一致，``deg_text`` 交给
-        :func:`_assemble_output` 去把文字层转正后映射回原图真实位置。
-        
+        流式组装器（:func:`app.core.searchable.build_searchable_pdf_iter`）去把
+        文字层转正后映射回原图真实位置。
 
         两级判定（见 :mod:`app.core.orient`）：先看空白行/列比（纯 numpy，几毫秒），
         可疑时再拿缩略图试转 90/270 各跑一次 OCR，取识别质量高的角度 —— 90 与 270

@@ -1,6 +1,14 @@
-"""双层 PDF 组装：图像层 + 不可见 OCR 文本层（PyMuPDF）。"""
+"""双层 PDF 组装：图像层 + 不可见 OCR 文本层（PyMuPDF）。
+
+流式契约（内存安全，2026-11-14 起）：``build_*_pdf_iter`` 接受**逐页迭代器**，
+边取页边写页，任何时刻内存里只驻留一页的位图 + 编码字节 —— 10000 页级别批量
+不再随「件页数」线性吃内存。写盘走 ``<产物名>.part`` 临时文件，全部页写完才
+原子替换成正式产物：中途取消 / 崩溃不会留下半截可误用的 PDF。
+"""
 from __future__ import annotations
 
+import os
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 import pymupdf as fitz
@@ -11,39 +19,31 @@ from .orient import unrotate_point
 from .raster import encode_for_pdf
 
 
-def build_searchable_pdf(
-    frames: list[Image.Image],
-    page_lines: list[list[Line]],
+def _write_pages(
+    pages: Iterable[tuple[Image.Image, list[Line], int]],
     dpi: int,
-    quality: int,
     out_path: Path,
-    meta: dict | None = None,
-    rotations: list[int] | None = None,
+    meta: dict | None,
+    with_text: bool,
 ) -> None:
-    """frames: 每页图像；page_lines: 每页 OCR 行（像素坐标）。
+    """逐页写 PDF 公共体：``with_text`` 决定是否插不可见文本层。
 
-    ``rotations[i]``：第 i 页 OCR 时为了把文字转正而**顺时针转过的角度**（0/90/180/270）。
-    此时 ``page_lines[i]`` 的坐标是「转正后」的坐标系，这里会把锚点映射回原图
-    （:func:`app.core.orient.unrotate_point`）并用 ``rotate=`` 写入旋转文本，
-    使隐形文字**压在原图真实字形上**，而页面图像保持源方向不变。
+    页流为空（取消 / 无输入）时**不产出文件**并抛 ValueError —— 归档场景宁可
+    报错，也不能静默写出空 PDF（ zip 截断会让产物页数与源件不符，同旧契约）。
     """
-    rots = list(rotations or [])
-    # 归档场景宁可报错，也不能静默少页（zip 截断会让产物页数与源件不符）
-    if len(page_lines) != len(frames):
-        raise ValueError(
-            f"页数与识别结果不一致：{len(frames)} 页图像 vs {len(page_lines)} 页文本层"
-        )
     doc = fitz.open()
     try:
         k = 72.0 / dpi
-        for idx, (frame, lines) in enumerate(zip(frames, page_lines)):
-            deg = int(rots[idx]) % 360 if idx < len(rots) else 0
+        for frame, lines, deg in pages:
+            deg = int(deg) % 360
             size_pt = (frame.width * k, frame.height * k)
             w_pt = frame.width * k
             h_pt = frame.height * k
             page = doc.new_page(width=w_pt, height=h_pt)
-            data, _ext = encode_for_pdf(frame, quality)
+            data, _ext = encode_for_pdf(frame)
             page.insert_image(fitz.Rect(0, 0, w_pt, h_pt), stream=data)
+            if not with_text:
+                continue
             for ln in lines:
                 xs = [float(p[0]) for p in ln.box]
                 ys = [float(p[1]) for p in ln.box]
@@ -77,11 +77,76 @@ def build_searchable_pdf(
                         )
                 except Exception:
                     continue  # 单行失败不影响整页
+        if doc.page_count == 0:
+            raise ValueError("没有可写入的页：页流为空或已取消")
+        # 存到 .part 临时文件再原子替换：中途取消 / 崩溃绝不留半截可误用的产物
         if meta:
             doc.set_metadata(meta)
-        doc.save(str(out_path), deflate=True, garbage=3)
+        tmp = out_path.with_name(out_path.name + ".part")
+        try:
+            doc.save(str(tmp), deflate=True, garbage=3)
+        except BaseException:
+            tmp.unlink(missing_ok=True)  # 存盘失败不留残件
+            raise
     finally:
         doc.close()
+    os.replace(tmp, out_path)
+
+
+def build_searchable_pdf_iter(
+    pages: Iterable[tuple[Image.Image, list[Line], int]],
+    dpi: int,
+    quality: int,
+    out_path: Path,
+    meta: dict | None = None,
+) -> None:
+    """流式双层 PDF。``pages`` 逐页产出 ``(帧, 该页 OCR 行, OCR 转正角度)``。
+
+    角度为该页 OCR 时为了把文字转正而**顺时针转过的角度**（0/90/180/270）；
+    此时 ``lines`` 的坐标是「转正后」的坐标系，这里会把锚点映射回原图
+    （:func:`app.core.orient.unrotate_point`）并用 ``rotate=`` 写入旋转文本，
+    使隐形文字**压在原图真实字形上**，而页面图像保持源方向不变。
+    ``quality`` 仅为兼容旧签名保留（encode_for_pdf 现为统一无损 PNG）。
+    """
+    _write_pages(pages, dpi, out_path, meta, with_text=True)
+
+
+def build_image_pdf_iter(
+    pages: Iterable[tuple[Image.Image, int]],
+    dpi: int,
+    quality: int,
+    out_path: Path,
+    meta: dict | None = None,
+) -> None:
+    """流式仅图像层 PDF（不插任何文本）：``pages`` 逐页产出 ``(帧, 角度)``。
+
+    页面尺寸与编码同 :func:`build_searchable_pdf_iter`；角度仅为签名对齐，不参与写入。
+    """
+    _write_pages(((fr, [], 0) for fr, _d in pages), dpi, out_path, meta, with_text=False)
+
+
+def build_searchable_pdf(
+    frames: list[Image.Image],
+    page_lines: list[list[Line]],
+    dpi: int,
+    quality: int,
+    out_path: Path,
+    meta: dict | None = None,
+    rotations: list[int] | None = None,
+) -> None:
+    """整件列表版（兼容旧调用）：委托给流式实现，页数校验失败宁可报错也不静默少页。"""
+    rots = list(rotations or [])
+    if len(page_lines) != len(frames):
+        raise ValueError(
+            f"页数与识别结果不一致：{len(frames)} 页图像 vs {len(page_lines)} 页文本层"
+        )
+
+    def it() -> Iterator[tuple[Image.Image, list[Line], int]]:
+        for i, fr in enumerate(frames):
+            deg = int(rots[i]) % 360 if i < len(rots) else 0
+            yield fr, page_lines[i], deg
+
+    _write_pages(it(), dpi, out_path, meta, with_text=True)
 
 
 def build_image_pdf(
@@ -91,21 +156,5 @@ def build_image_pdf(
     out_path: Path,
     meta: dict | None = None,
 ) -> None:
-    """仅图像层 PDF（不插任何文本）：页面尺寸与编码同 :func:`build_searchable_pdf`。
-
-    用于 ``options.output_format="pdf"`` —— 跳过 OCR，产物没有文本层，速度快得多。
-    """
-    doc = fitz.open()
-    try:
-        k = 72.0 / dpi
-        for frame in frames:
-            w_pt = frame.width * k
-            h_pt = frame.height * k
-            page = doc.new_page(width=w_pt, height=h_pt)
-            data, _ext = encode_for_pdf(frame, quality)
-            page.insert_image(fitz.Rect(0, 0, w_pt, h_pt), stream=data)
-        if meta:
-            doc.set_metadata(meta)
-        doc.save(str(out_path), deflate=True, garbage=3)
-    finally:
-        doc.close()
+    """仅图像层 PDF（不插任何文本）：整件列表版（兼容旧调用），委托流式实现。"""
+    _write_pages(((fr, [], 0) for fr in frames), dpi, out_path, meta, with_text=False)

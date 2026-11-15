@@ -32,6 +32,18 @@ export interface TaskSummary {
   archive?: ArchiveStat | null
 }
 
+/** WS `file_update` 增量事件：只带一件的状态，前端按行合并进已有 TaskSummary */
+export interface FileUpdateEvent {
+  task_id: string
+  name: string
+  status: string
+  pages: number
+  pages_done: number
+  outputs: string[]
+  stage_ms: Record<string, number>
+  error: string
+}
+
 export interface MetricsSnap {
   pages_per_sec: number
   total_pages: number

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from pathlib import Path
 
 import pymupdf as fitz
@@ -78,13 +79,15 @@ class PageStream:
 
     # ---- 位置换算 ----
     def file_of(self, index0: int) -> tuple[int, int]:
-        """全局下标(0基) → (文件下标, 文件内页下标)。"""
+        """全局下标(0基) → (文件下标, 文件内页下标)。
+
+        ``_offsets`` 递增（每文件至少 1 页），二分定位：10000 文件的批量里
+        逐页线性扫描是 O(文件数×页数) 的热路径开销，二分降到 O(log 文件数)。
+        """
         if index0 < 0 or index0 >= self.total:
             raise IndexError(f"页号越界：{index0 + 1} / 共 {self.total} 页")
-        for k, off in enumerate(self._offsets):
-            if index0 < off + self._counts[k]:
-                return k, index0 - off
-        raise IndexError(f"页号越界：{index0 + 1} / 共 {self.total} 页")
+        k = bisect_right(self._offsets, index0) - 1
+        return k, index0 - self._offsets[k]
 
     def spans(self) -> list[tuple[Path, int, int]]:
         """每个文件在页流中的 (路径, 起始页1基, 结束页1基)。"""

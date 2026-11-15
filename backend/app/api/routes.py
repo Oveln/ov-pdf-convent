@@ -826,6 +826,21 @@ def boxes(tid: str, file: str, page: int = 0):
     if not t:
         raise HTTPException(404, "任务不存在")
     items = [b for b in t.boxes.get(file, []) if b.get("page") == page]
+    if not items:
+        # 批量路径的高亮框已落盘为 <产物目录>/_boxes/<产物名>.json（不驻留内存），按需读回
+        for f in t.files:
+            for o in f.outputs:
+                if o["name"] == file:
+                    sidecar = Path(o["path"]).parent / "_boxes" / f"{file}.json"
+                    if sidecar.is_file():
+                        try:
+                            all_boxes = json.loads(sidecar.read_text(encoding="utf-8"))
+                            items = [b for b in all_boxes if b.get("page") == page]
+                        except Exception:
+                            items = []
+                    break
+            if items:
+                break
     # 页数取自任务行（分件合并里一件一行，页数即该件页数），免去每次开 PDF
     page_count = next((f.pages for f in t.files if file in [o["name"] for o in f.outputs]), 0)
     return {"file": file, "page": page, "page_count": page_count, "lines": items}
