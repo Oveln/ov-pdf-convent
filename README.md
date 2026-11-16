@@ -2,11 +2,25 @@
 
 TIFF / PNG / JPG / 双层 PDF（可搜索 PDF）互转，**外加档案场景的分件合并**。本地 Web 工具，批量处理、流水线架构，面向非技术用户（应用内含使用帮助与《[用户操作手册](docs/手册/用户操作手册.md)》）。
 
-**当前交付版本：1.2.0（Windows 10/11 64 位）**。交付物为安装包或绿色版压缩包，解压/安装即用、无需联网。
+**当前交付版本：1.2.3（Windows 10/11 64 位）**。交付物为安装包或绿色版压缩包，解压/安装即用、无需联网。
 交付状态、产物校验与验收证据见 [`docs/交付/`](docs/交付/README.md)；更新/回滚与交付包逐文件说明见
 [`docs/交付/交付包目录说明.md`](docs/交付/交付包目录说明.md)。
 
-## 1.2.0 更新（2026-11）
+## 1.2.3 更新（2026-11）
+
+- **分件合并 / 直接合并并行化提速（本次重点）**：原来是「一页做完取帧 → 判向 → OCR → 编码 → 写页，才开始下一页」的单线程串行，CPU 与 GPU 都吃不满；现在按「件」「组」分派到 worker 池并行，多件同时推进。
+- **新增设置项「并行线程数」**：设置页可调，默认 4、范围 1–16，存 `data\config.json`（也可用环境变量 `OV_WORKERS`），任务空闲时生效。
+- **一线程一 OCR 引擎**：DirectML / ONNX 会话被多线程并发喂输入时结果会串（识别参数也是引擎实例级状态），因此每个 worker 线程各持一个引擎实例、绝不共享；原来的全局 OCR 锁与单例引擎随之删除。代价是线程越多，内存 / 显存占用越高。
+- **通用转换也走同一个 worker 池**：原来的固定 6 线程 CPU 池（`OV_CPU_WORKERS`）已删除；`/api/system` 与 `/api/config` 的 `cpu_workers` 字段相应改为 `workers`。
+- **产物语义不变**：跳过已存在、同名自动加 `_2`、案卷合并的件级书签顺序、取消时不留半截文件，都与串行版本一致。
+- **稳定性**：任务进行中禁止切换引擎（提示等任务结束，避免销毁正在用的引擎实例）；重复提交同一批任务会被幂等去重；清理任务不再误删仍被其它任务使用的上传目录。
+- **界面**：「合并选项 / 转换选项」可折叠、默认收起（段头显示当前参数）；移除「本次结果」面板，进度直接回填到清单每行；任务运行中不能「开始」、不能「清空」（避免重复提交或失去停止入口）；路径框改了但没重新扫描时先重扫。
+
+1.2.2：分件合并改为流式组装（边取页边写 PDF / TIF），万页级批量不再整批驻留内存；识别高亮框改为落盘、任务事件改为增量推送。
+
+1.2.1：分件合并按案卷目录分卷（卷边界以目录实际页数为准，对不上直接失败不产出）；跨卷同名图片不再互相覆盖；扫描提速约 5.9 倍；扫描完成即可导出元数据。
+
+### 1.2.0 起沿用至今的行为
 
 - **PDF → PNG/JPG（以及 TIFF → PNG）默认改为「一个源文件一个同名文件夹」**：页文件统一命名为 `p001.png`、`p002.png`…，例如 `扫描A\项目01\001.pdf` → `输出\项目01\001\p001.png`…；单页源同样建同名文件夹。**不再**使用 `<原文件名>_p001.png` 这种「把文件名当页名前缀」的命名。
 - **勾「压缩成 ZIP」**：多页源打成一个 `<原文件名>.png.zip`（JPG 为 `.jpg.zip`），压缩包里同样是 `<原文件名>/p001.png`…；解压后与不压缩时的目录结构一致，多份 zip 解到同一处不会撞名。单页源仍是一张 `<原文件名>.png`。
@@ -19,8 +33,8 @@ TIFF / PNG / JPG / 双层 PDF（可搜索 PDF）互转，**外加档案场景的
 | 入口 | 适合谁 | 怎么用 |
 |---|---|---|
 | **源码方式** | 开发 / 维护 / 排障 | 双击根目录 **`启动.bat`**（独立窗口）或 **`启动-浏览器版.bat`**（浏览器打开 `http://127.0.0.1:8000`）。首次运行自动装运行环境（需联网、需先装 [uv](https://docs.astral.sh/uv/)），之后离线可用 |
-| **绿色版** | 客户现场、不想装 | 把 **`release\green\OV双层PDF转换器\` 整个目录**拷到目标机器（onedir 包，exe 不能单独拷），双击根目录 **`启动-绿色版.bat`** 或目录内 `OV双层PDF转换器.exe`；分发用 `release\green\OV双层PDF转换器_1.2.0.zip`，解压即用 |
-| **安装包** | 正式分发 | 运行 `release\installer\OV双层PDF转换器_Setup_1.2.0.exe`，简体中文向导，按用户装到 `%LOCALAPPDATA%\Programs`，免管理员/UAC；同 AppId 新版覆盖升级 |
+| **绿色版** | 客户现场、不想装 | 把 **`release\green\OV双层PDF转换器\` 整个目录**拷到目标机器（onedir 包，exe 不能单独拷），双击根目录 **`启动-绿色版.bat`** 或目录内 `OV双层PDF转换器.exe`；分发用 `release\green\OV双层PDF转换器_1.2.3.zip`，解压即用 |
+| **安装包** | 正式分发 | 运行 `release\installer\OV双层PDF转换器_Setup_1.2.3.exe`，简体中文向导，按用户装到 `%LOCALAPPDATA%\Programs`，免管理员/UAC；同 AppId 新版覆盖升级 |
 
 
 macOS / Linux 用根目录的 `start.sh` / `start-browser.sh` / `diagnose.sh`（见[快速开始](#快速开始)）。
@@ -114,7 +128,7 @@ PDF，fail-closed），卷尾多出的页只提示不阻塞；全局页号 `g_st
 浏览器 React（列表式界面：分件 / 转换 / 任务 / 结果 / 设置 / 帮助）
    │ REST + WebSocket
 FastAPI（单端口 8000，生产托管前端静态文件）
-   │ CPU 池(6) + 编排池(3) + OCR 单锁
+   │ worker 池(默认 4，可调) + 编排池(3) + 一线程一引擎（无 OCR 单锁）
 raster(Pillow) → ocr(rapidocr PP-OCRv6 · 可插拔引擎包，默认 CPU) → searchable(PyMuPDF 双层组装) → render(PDF→图)
 ```
 
@@ -152,8 +166,8 @@ uv sync                                                   # 首次：Python 3.12
 产物（均在 `release/`，不入库）：
 
 - `release\green\OV双层PDF转换器\` —— 绿色版 onedir 文件夹（**整个目录一起用**，含 `_internal`、`使用说明-先读我.txt`、`交付包目录说明.md`）
-- `release\green\OV双层PDF转换器_1.2.0.zip` —— 绿色版压缩包（解压即用）
-- `release\installer\OV双层PDF转换器_Setup_1.2.0.exe` —— **安装包（分发用，简体中文向导）**
+- `release\green\OV双层PDF转换器_1.2.3.zip` —— 绿色版压缩包（解压即用）
+- `release\installer\OV双层PDF转换器_Setup_1.2.3.exe` —— **安装包（分发用，简体中文向导）**
 - `release\README.md` —— 交付说明（由 `desktop/README-release.md` 模板 + 本次构建真实数据生成）
 
 依赖与约定：
@@ -275,7 +289,7 @@ pnpm dev        # http://localhost:5173，/api 与 /ws 自动代理到 8000
 
 ```powershell
 cd backend
-# 一、后端单元 + 接口集成（pytest：1.2.0 交付基线 549 passed，需 8010 服务在线）
+# 一、后端单元 + 接口集成（pytest：1.2.3 交付基线 573 passed，需 8010 服务在线）
 #     81 条接口用例需要在线服务（默认 8010）；未起服务时这部分跳过。
 #     先另开窗口起服务：backend> .\.venv\Scripts\python.exe -m uvicorn app.main:app --port 8010
 .\.venv\Scripts\python.exe -m pytest tests/backend -q
@@ -348,7 +362,7 @@ cd backend
 | `OV_ENGINE_ISOLATION` | process | 设 `inline` 可强制同进程装配引擎包（调试用） |
 | `OV_OCR_BATCH_PAGES` | 0 | 跨页批处理页数；0=按引擎包声明，1=逐页（默认，旧行为） |
 | `OV_PACK_MIRROR` | — | 指定引擎包下载镜像（tuna/ustc/aliyun/tencent/huawei/pypi） |
-| `OV_CPU_WORKERS` | 6 | CPU 阶段线程池 |
+| `OV_WORKERS` | 4 | 并行 worker 数（分件合并按件 / 直接合并按组 / 转换按文件并行；每线程一个引擎实例） |
 | `OV_DEFAULT_DPI` | 300 | 无 DPI 元数据时兜底 |
 | `OV_JPEG_QUALITY` | 80 | 灰彩页 JPEG 质量 |
 | `OV_DATA_DIR` | backend/data | 输入暂存与输出目录 |

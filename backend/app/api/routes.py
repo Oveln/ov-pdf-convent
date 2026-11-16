@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import quote
 
@@ -20,7 +21,7 @@ from .. import settings
 from ..core.errors import humanize
 from ..intake import intakes
 from ..metrics import metrics
-from ..pipeline import TARGETS, pipeline, validate_options
+from ..pipeline import TARGETS, pipeline, task_fingerprint, validate_options
 from ..version import APP_VERSION, BUILD_CHANNEL
 
 router = APIRouter(prefix="/api")
@@ -47,6 +48,15 @@ def _tmp_path(filename: str) -> Path:
     d = settings.DATA_DIR / "tmp"
     d.mkdir(parents=True, exist_ok=True)
     return d / f"{int(time.time() * 1000)}_{_safe_name(filename)}"
+
+
+def _incoming_dir() -> Path:
+    """上传暂存目录：`<毫秒时间戳>_<6位随机>`。
+
+    只用毫秒时间戳时，同毫秒并发上传（多开窗口 / 前端重试）会落进同一个
+    目录互相覆盖（P2）；后缀短随机保证目录名唯一。
+    """
+    return settings.DATA_DIR / "incoming" / f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
 
 
 async def _save_upload(uf: UploadFile, dest: Path) -> None:
@@ -91,7 +101,7 @@ def system():
         "engine_ready": metrics.engine,
         "device": metrics.device,
         "onnx_providers": ort_providers,
-        "cpu_workers": settings.CPU_WORKERS,
+        "workers": settings.get_workers(),
         "default_dpi": settings.DEFAULT_DPI,
         "engine_packs": packs,
     }
@@ -107,7 +117,17 @@ def engines():
 
 @router.post("/engines/active")
 def set_active_engine(payload: dict):
-    """界面切换引擎：验证 -> 写 config.json -> 清缓存（下一个任务生效）。"""
+    """界面切换引擎：验证 -> 写 config.json -> 清缓存（下一个任务生效）。
+
+    **有排队/运行中任务时拒绝（409）**：切换会立刻销毁全部 OCR 实例（一线程一
+    引擎之后是全部线程实例 + 子进程），正在识别的任务会当场断线；界面上的
+    「运行中暂不能切换」只是前端守卫，刷新即失效，服务端必须兜底。
+    """
+    # list() 快照：create_task 在事件循环线程插入 tasks，同步路由在线程池里跑，
+    # 直接迭代活 dict 会撞 "dictionary changed size during iteration"
+    active = sum(1 for t in list(pipeline.tasks.values()) if pipeline.is_active(t))
+    if active:
+        raise HTTPException(409, f"有 {active} 个任务正在进行，请等任务结束再切换引擎")
     from ..core.ocr.engine_pack.host import EngineUnavailable, UnknownEngine
     from ..core.ocr.engine_pack.host import set_active as _set
 
@@ -127,7 +147,7 @@ def get_metrics():
 
 @router.get("/config")
 def get_config():
-    return {"output_dir": str(settings.get_output_dir())}
+    return {"output_dir": str(settings.get_output_dir()), "workers": settings.get_workers()}
 
 
 @router.post("/engines/install")
@@ -172,16 +192,26 @@ def engine_mirrors(package: str = "onnxruntime-directml"):
 
 @router.post("/config")
 def set_config(payload: dict):
-    p = (payload or {}).get("output_dir")
-    if p is not None and not isinstance(p, str):
-        raise HTTPException(400, "output_dir 必须是路径文本（例：D:\\OV输出）")
-    if not p or not str(p).strip():
-        raise HTTPException(400, "output_dir 不能为空")
-    try:
-        d = settings.set_output_dir(str(p))
-    except Exception as e:
-        raise HTTPException(400, f"输出目录不可用：{str(p).strip()}；{humanize(e)}") from e
-    return {"output_dir": str(d)}
+    """写配置：output_dir 与 workers 都可选，至少给一项。"""
+    body = payload or {}
+    if "output_dir" in body and body.get("output_dir") is not None:
+        p = body.get("output_dir")
+        if not isinstance(p, str):
+            raise HTTPException(400, "output_dir 必须是路径文本（例：D:\\OV输出）")
+        if not p or not str(p).strip():
+            raise HTTPException(400, "output_dir 不能为空")
+        try:
+            settings.set_output_dir(str(p))
+        except Exception as e:
+            raise HTTPException(400, f"输出目录不可用：{str(p).strip()}；{humanize(e)}") from e
+    if "workers" in body and body.get("workers") is not None:
+        try:
+            settings.set_workers(body.get("workers"))
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+    if not any(k in body and body.get(k) is not None for k in ("output_dir", "workers")):
+        raise HTTPException(400, "没有可设置的项（output_dir / workers）")
+    return {"output_dir": str(settings.get_output_dir()), "workers": settings.get_workers()}
 
 
 def _open_in_explorer(path: Path) -> None:
@@ -378,6 +408,19 @@ async def create_task(
         if not has_rows:
             raise HTTPException(400, "分件表为空：请先导入或填写分件表")
 
+    # 提交幂等（P1）：同一批次（intake_id / source_folder）+ 同参数的任务还在
+    # 排队/运行中时，重复提交直接复用既有任务 —— 前端的防重复守卫一刷新就失效，
+    # 这里是最后一道防线。指纹用**原始 options**；直接 multipart 上传没有稳定
+    # 批次标识（每次落独立 incoming 目录），指纹为空、不参与去重。
+    fingerprint = task_fingerprint(
+        target,
+        str(intake_id or "").strip() or str(source_folder or "").strip(),
+        opts,
+    )
+    dup = pipeline.find_active_by_fingerprint(fingerprint)
+    if dup is not None:
+        return {"task_id": dup.id, "deduped": True}
+
     src_folder = str(source_folder or "").strip()
     if src_folder:
         # 路径式输入：直接读盘，绝不复制到 data/incoming（扫描件动辄几百 MB）
@@ -395,7 +438,7 @@ async def create_task(
     else:
         if not files:
             raise HTTPException(400, "没有文件")
-        in_dir = settings.DATA_DIR / "incoming" / f"{int(time.time() * 1000)}"
+        in_dir = _incoming_dir()
         saved = []
         try:
             for uf in files:
@@ -410,7 +453,8 @@ async def create_task(
             shutil.rmtree(in_dir, ignore_errors=True)
             raise
 
-    task = pipeline.create_task(target, opts, saved, source_folder=src_folder)
+    task = pipeline.create_task(target, opts, saved, source_folder=src_folder,
+                                 fingerprint=fingerprint)
     return {"task_id": task.id}
 
 
@@ -501,7 +545,7 @@ async def create_intake(
         if len(parsed) not in (0, len(files)):
             raise HTTPException(400, "rels 与 files 数量不一致")
         rel_list = parsed or None
-    in_dir = settings.DATA_DIR / "incoming" / f"{int(time.time() * 1000)}"
+    in_dir = _incoming_dir()
     paths: list[Path] = []
     try:
         for i, uf in enumerate(files):
@@ -783,9 +827,29 @@ def _find_output(tid: str, name: str | None):
     raise HTTPException(404, "未找到输出文件")
 
 
+def _gc_tmp_zips(max_age_seconds: float = 24 * 3600) -> None:
+    """清掉 data/tmp 里超过一天的下载打包残留（下载中途断开就不会永久堆积）。"""
+    d = settings.DATA_DIR / "tmp"
+    try:
+        stale = [p for p in d.glob("*.zip")
+                 if (time.time() - p.stat().st_mtime) > max_age_seconds]
+    except OSError:
+        return
+    for p in stale:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 @router.get("/results/{tid}/all/all.zip")
 def download_all(tid: str):
-    """一键打包：任务全部输出打成一个 zip。"""
+    """一键打包：任务全部输出打成一个 zip。
+
+    zip 写到 data/tmp（同 `_xlsx_response` 的做法）而不是用户输出目录：写进
+    输出目录会永久残留，连点两次还会互相截断（P3）。文件名带任务 id + 随机短缀，
+    并发下载互不覆写；残留由 `_gc_tmp_zips` 每次调用时兜底清理。
+    """
     import zipfile
 
     t = pipeline.tasks.get(tid)
@@ -796,7 +860,8 @@ def download_all(tid: str):
         raise HTTPException(404, "没有可下载的输出")
     # 分件合并按案卷分目录、逐页出图按源文件分文件夹：打包时保留相对路径，避免同名互相覆盖
     root = Path(t.out_dir) if t.out_dir else paths[0].parent
-    zip_path = root / "_all.zip"
+    _gc_tmp_zips()
+    zip_path = _tmp_path(f"{tid}_{uuid.uuid4().hex[:6]}.zip")
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for p in paths:
             try:

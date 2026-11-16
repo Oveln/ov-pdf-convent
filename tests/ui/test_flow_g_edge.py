@@ -144,6 +144,18 @@ def test_g4(app: L.App) -> None:
     L.note(f'任务 {tid}，POST /api/tasks {before}→{after}。注意：本用例只在**分件页**用真实鼠标双击，未复现重复提交；'
            'Lead 在**转换页**用同帧两次 click 复现出 2 个任务（Q-12）')
 
+    # 任务运行中「开始」应禁用；切页签回来仍禁用（防重复整批提交，2026-11 交互调整）
+    L.check(btn.is_disabled(), '任务运行中「开始」应禁用')
+    app.nav('help')
+    page.wait_for_timeout(800)
+    app.nav('split')
+    page.wait_for_timeout(400)
+    btn2 = page.locator('main button').filter(has_text=re.compile('^开始$')).first
+    footer = page.locator('main [data-slot="page-footer"]')
+    L.eq(L.footer_task_id(page), tid, '切页签回来底部状态栏仍是本任务')
+    L.check(btn2.is_disabled() or '已完成' in footer.inner_text(),
+            '切页签回来「开始」仍禁用（任务未结束时）')
+
     app.nav('tasks')
     L.wait_task_status(page, tid, ['进行中'], timeout=60_000)
     app.shot('g4-running')
@@ -259,7 +271,7 @@ def test_g12(app: L.App) -> None:
 
 
 @L.case('G8', '收尾：取消并移除本场景的 40 页任务',
-       steps='任务页对该任务点「取消任务」→ 等已取消 → 从列表移除',
+       steps='任务页对该任务连点两次「取消任务」（二次确认）→ 等已取消 → 连点两次「从列表移除」',
        expect='取消生效（终态已取消），随后可从列表移除')
 def test_g8(app: L.App) -> None:
     page = app.page
@@ -270,13 +282,13 @@ def test_g8(app: L.App) -> None:
     if row.count() == 0:
         L.note('任务已被外部清理（Lead 同时在用 8010），跳过')
         return
-    if row.locator('button[title="取消任务"]').count() == 1:
-        row.locator('button[title="取消任务"]').first.click()
-        L.toast(page, '已请求取消', timeout=10_000)
+    if row.locator('button[title^="取消任务"]').count() == 1:
+        L.confirm_click(L.row_action(row, 'cancel'))
+        L.toast(page, '已请求停止', timeout=10_000)
         L.wait_task_status(page, tid, ['已取消', '已完成'], timeout=90_000)
     row = L.task_row(page, tid)
-    if row.locator('button[title="从列表移除（不删输出文件）"]').count() == 1:
-        row.locator('button[title="从列表移除（不删输出文件）"]').first.click()
+    if row.locator('button[title^="从列表移除"]').count() == 1:
+        L.confirm_click(L.row_action(row, 'remove'))
         L.toast(page, '已从列表移除', timeout=10_000)
     L.eq(L.task_row(page, tid).count(), 0, '收尾后任务行数')
     app.shot('g8-cleanup')
@@ -316,11 +328,7 @@ def test_g11(app: L.App) -> None:
     L.wait_text(L.section(page, '待转换清单'), 'sample1.png', '待转换清单出现文件')
     L.button(page, '开始转换').click()
     L.toast(page, '已开始转换', kind='success', timeout=20_000)
-    head = L.section(page, '本次结果').locator('span').filter(has_text='·').first
-    head.wait_for(state='visible', timeout=10_000)
-    m = re.search(r'([0-9a-f]{12})', head.inner_text())
-    L.check(m is not None, f'本次结果汇总里没有任务 id：{head.inner_text()!r}')
-    tid = m.group(1)
+    tid = L.footer_task_id(page)
     app.nav('tasks')
     L.wait_task_status(page, tid, ['已完成'], timeout=90_000)
 
@@ -355,7 +363,7 @@ def test_g11(app: L.App) -> None:
 
 @L.case('G9', '输出目录不可写 → 任务立刻「失败」并回收队列',
        steps='转换页上传 sample1.png → 输出目录设为可写的临时目录（保存成功）→ 在磁盘上把该目录换成同名文件 '
-             '→ 点「开始转换」→ 从「本次结果」面板取本任务 id → 任务页观察 6 秒 → 读队列数字 → 再改回正常输出目录',
+             '→ 点「开始转换」→ 从底部状态栏取本任务 id → 任务页观察 6 秒 → 读队列数字 → 再改回正常输出目录',
        expect='任务在几秒内落到终态「失败」（不再永久进行中）、队列数字回落到提交前，'
               '失败任务允许「从列表移除」——期望已按后端修复后行为更新（原先断言「永久进行中 + 不可移除 + 队列虚高」）')
 def test_g9(app: L.App) -> None:
@@ -385,12 +393,8 @@ def test_g9(app: L.App) -> None:
         L.toast(page, '已开始转换', kind='success')
         app.shot('g9-started-toast')
 
-        # 自己提交的任务 id 从「本次结果」面板里取（共享 8010 上任务表第一行不一定是本用例的）
-        head = L.section(page, '本次结果').locator('span').filter(has_text='·').first
-        head.wait_for(state='visible', timeout=10_000)
-        m = re.search(r'([0-9a-f]{12})', head.inner_text())
-        L.check(m is not None, f'本次结果汇总里没有任务 id：{head.inner_text()!r}')
-        tid = m.group(1)
+        # 自己提交的任务 id 从底部状态栏里取（共享 8010 上任务表第一行不一定是本用例的）
+        tid = L.footer_task_id(page)
 
         app.nav('tasks')
         page.wait_for_timeout(1200)
@@ -403,8 +407,8 @@ def test_g9(app: L.App) -> None:
         observed['status_2'] = L.task_status(page, tid)
         row = L.task_row(page, tid)
         observed['row'] = row.inner_text().replace('\n', ' ')[:120] if row.count() else '(行已消失)'
-        observed['removable'] = row.locator('button[title="从列表移除（不删输出文件）"]').count()
-        observed['cancel_btn'] = row.locator('button[title="取消任务"]').count()
+        observed['removable'] = row.locator('button[title^="从列表移除"]').count()
+        observed['cancel_btn'] = row.locator('button[title^="取消任务"]').count()
         observed['queue_before'] = queue_before
         observed['queue_after'] = _queue_num(page)
         app.shot('g9-failed-fast')

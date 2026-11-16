@@ -5,13 +5,13 @@ import {
   Eye,
   FileSpreadsheet,
   FileText,
+  FolderOpen,
   ListChecks,
   LoaderCircle,
   Play,
   RefreshCw,
   Trash,
   Upload,
-  X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 
@@ -19,7 +19,6 @@ import { DenseTable, type DenseCol } from '@/components/dense/DenseTable'
 import { EmptyHint } from '@/components/dense/EmptyHint'
 import { PREF, readNumPref } from '@/components/dense/prefs'
 import { FolderBar } from '@/components/archive/FolderBar'
-import { ResultList } from '@/components/archive/ResultList'
 import { errText } from '@/components/archive/format'
 import { PageToolbar } from '@/components/shell/PageToolbar'
 import { FirstRunGuide } from '@/components/shell/FirstRunGuide'
@@ -280,7 +279,8 @@ export function ConvertPage({
   )
   const [preview, setPreview] = useState<PreviewResult | null>(null)
   const [previewing, setPreviewing] = useState(false)
-  const [showResults, setShowResults] = useState(false)
+  /** 转换选项默认收起：把版面让给待转换清单，需要改参数时再展开 */
+  const [optOpen, setOptOpen] = useState<boolean>(() => cached?.optOpen === true)
   const [confirmStop, setConfirmStop] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
   const dirRef = useRef<HTMLInputElement>(null)
@@ -300,10 +300,10 @@ export function ConvertPage({
   useEffect(() => {
     saveTab(
       'convert',
-      { target, manualPick, pickedFiles: files, folder, scan, opt: optSnap, taskId },
-      ['target', 'folder', 'opt'],
+      { target, manualPick, pickedFiles: files, folder, scan, opt: optSnap, taskId, optOpen },
+      ['target', 'folder', 'opt', 'optOpen'],
     )
-  }, [target, manualPick, files, folder, scan, optSnap, taskId])
+  }, [target, manualPick, files, folder, scan, optSnap, taskId, optOpen])
 
   useEffect(() => setOutFolder(outputDir), [outputDir])
   // 桌面桥是页面加载后才注入的：就绪后切到桌面模式（原生对话框 + 路径源）
@@ -322,6 +322,8 @@ export function ConvertPage({
   const hasSource = sourceKind !== 'none'
   const task = useMemo(() => tasks.find((t) => t.id === taskId) ?? null, [tasks, taskId])
   const running = !!task && (task.status === 'running' || task.status === 'queued')
+  /** 路径框已改但还没重新扫描（回车/点「扫描」才提交）：清单与页数还是旧目录的，不能开始 */
+  const sourceStale = sourceKind === 'folder' && (!scan || scan.folder !== folder.trim())
 
   const addFiles = useCallback((list: FileList | null) => {
     if (!list || list.length === 0) return
@@ -405,7 +407,9 @@ export function ConvertPage({
         }
       })
     }
-    if (task && task.files.length > 0) {
+    // 任务状态只回填到与提交时同形状的清单：行数对不上说明清单已变（加/删文件），
+    // 旧状态按下标贴会错位（新行显示上一任务的状态）
+    if (task && task.files.length > 0 && task.files.length === next.length) {
       next = next.map((r, i) => {
         const f = task.files[i]
         if (!f) return r
@@ -582,13 +586,17 @@ export function ConvertPage({
   }
 
   const clearAll = () => {
+    // 运行中清空 = 又一个「结束」式泄露：任务不会停，但本页失去「停止」入口且守卫失效
+    if (running) {
+      toast.error('任务运行中不能清空：清空不会停止任务，反而会让本页失去「停止」入口；请先等它结束或「停止」')
+      return
+    }
     setFiles([])
     setScan(null)
     setFolder('')
     setManualPick(false)
     setPreview(null)
     setTaskId('')
-    setShowResults(false)
   }
 
   const removeRow = (i: number) => {
@@ -643,6 +651,16 @@ export function ConvertPage({
   /* ---------------- 提交 ---------------- */
   const submit = async () => {
     if (submitLock.current) return
+    if (running) {
+      toast.error('当前批次正在运行：等它结束或先「停止」，再开始新一批（重复开始会重复整批任务）')
+      return
+    }
+    // 路径框改了但还没重扫：提交的目录与清单校验的数据不是同一份，先重扫再让用户开始
+    if (sourceKind === 'folder' && scan?.folder !== folder.trim()) {
+      toast.error('路径已修改但还没重新扫描：正在重新扫描，完成后请核对清单再点「开始转换」')
+      void scanFolder(folder.trim())
+      return
+    }
     if (!hasSource) {
       toast.error('请先选择文件夹或添加文件')
       return
@@ -656,11 +674,19 @@ export function ConvertPage({
           ? await api.submitFolder(folder.trim(), target, options)
           : await api.submit(files, target, options)
       setTaskId(r.task_id)
-      setShowResults(true)
-      toast.success(`已开始转换：${DIR_LABELS[target]}（${rows.length} 个文件）`, {
-        action: { label: '任务队列', onClick: () => onSubmitted(r.task_id) },
-        duration: 8000,
-      })
+      // 不再弹「本次结果」面板：待转换清单本身就是逐行状态视图（任务进度实时回填到每行）
+      if (r.deduped) {
+        // 后端幂等去重命中：同指纹批次已在排队/运行，直接转跟既有任务
+        toast.info(`该批次已在运行（${r.task_id}），未重复提交`, {
+          action: { label: '任务队列', onClick: () => onSubmitted(r.task_id) },
+          duration: 8000,
+        })
+      } else {
+        toast.success(`已开始转换：${DIR_LABELS[target]}（${rows.length} 个文件）`, {
+          action: { label: '任务队列', onClick: () => onSubmitted(r.task_id) },
+          duration: 8000,
+        })
+      }
     } catch (e) {
       toast.error(`提交失败：${errText(e)}`)
     } finally {
@@ -697,13 +723,6 @@ export function ConvertPage({
     }
     setConfirmStop(false)
     void stopTask()
-  }
-
-  const endTask = () => {
-    setTaskId('')
-    setPreview(null)
-    setShowResults(false)
-    toast.success('已结束当前面板（输出文件未删除）')
   }
 
   const exportLog = async () => {
@@ -751,6 +770,22 @@ export function ConvertPage({
       }`
     : ''
 
+  /** 选项区收起时，段头摘要要让用户不用展开就知道当前参数 */
+  const optSummary = useMemo(() => {
+    const parts: string[] = [outHint]
+    if (target === 'image2pdf') parts.push(OUTPUT_FORMAT_LABELS[fmt])
+    parts.push(`${dpi || '300'} DPI`)
+    if (target === 'image2pdf') parts.push(`质量 ${quality || '80'}`)
+    parts.push(keepStructure ? '保持结构' : '平铺到输出根')
+    if (autoRotate) parts.push('自动转正')
+    if (rotateDeg !== '0') parts.push(`转 ${rotateDeg}°`)
+    if (target === 'image2pdf' && merge) parts.push('合并为一份')
+    if (ZIP_DIRS.has(target) && zipOutput) parts.push('打 ZIP')
+    if (skipExisting) parts.push('跳过已存在')
+    if (overwrite) parts.push('覆盖')
+    return parts.join(' · ')
+  }, [outHint, target, fmt, dpi, quality, keepStructure, autoRotate, rotateDeg, merge, zipOutput, skipExisting, overwrite])
+
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       {dragging && (
@@ -788,7 +823,14 @@ export function ConvertPage({
             <Button
               size="xs"
               variant="default"
-              disabled={busy || !hasSource}
+              disabled={busy || !hasSource || running || sourceStale}
+              title={
+                running
+                  ? '当前批次正在运行：等它结束或先「停止」，再开始新一批（重复开始会重复整批任务）'
+                  : sourceStale
+                    ? '路径已修改但还没重新扫描：先点「扫描」或按回车刷新清单，再开始'
+                    : undefined
+              }
               onClick={() => void submit()}
             >
               {busy ? <LoaderCircle className="size-4 animate-spin" /> : <Play className="size-4" />}
@@ -807,10 +849,6 @@ export function ConvertPage({
             >
               <Ban className="size-4" />
               {confirmStop ? '确认停止' : '停止'}
-            </Button>
-            <Button size="xs" variant="ghost" disabled={!taskId} onClick={endTask}>
-              <X className="size-4" />
-              结束
             </Button>
             <Button
               size="xs"
@@ -874,6 +912,11 @@ export function ConvertPage({
           if (!v.trim()) setScan(null)
         }}
         onSourceCommit={commitFolder}
+        onScan={() => {
+          // 「扫描」按钮强制重扫（含同目录）：目录里新添/删除了文件也能刷新统计
+          const f = folder.trim()
+          if (f) void scanFolder(f)
+        }}
         onPickSource={() => void pickFolder()}
         scanning={scanning}
         output={outFolder}
@@ -884,8 +927,16 @@ export function ConvertPage({
         desktop={desktop}
       />
 
-      {/* 选项行：产物格式 / 目录结构 / 合并 / 跳过与覆盖 */}
-      <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b bg-card px-2 py-1 text-[12px]">
+      {/* 转换选项可收起：默认收起把版面让给待转换清单；段头摘要显示当前关键参数 */}
+      <Section
+        title="转换选项"
+        summary={optSummary}
+        collapsible
+        open={optOpen}
+        onOpenChange={setOptOpen}
+        className="shrink-0 border-b"
+      >
+      <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 bg-card px-2 py-1 text-[12px]">
         {target === 'image2pdf' && (
           <>
             <span
@@ -1028,10 +1079,8 @@ export function ConvertPage({
           />
           覆盖
         </label>
-        <span className="text-muted-foreground ml-auto shrink-0 text-[11px]">
-          {outHint} · 目录结构保持原样
-        </span>
       </div>
+      </Section>
 
       <Section
         title="待转换清单"
@@ -1062,7 +1111,13 @@ export function ConvertPage({
               </Button>
             )}
             {rows.length > 0 && (
-              <Button size="xs" variant="ghost" onClick={clearAll}>
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={running}
+                title={running ? '任务运行中不能清空（会失去本页「停止」入口）' : '清空文件列表与扫描结果'}
+                onClick={clearAll}
+              >
                 <Trash className="size-4" />
                 清空
               </Button>
@@ -1133,34 +1188,10 @@ export function ConvertPage({
         </DenseTable>
       </Section>
 
-      {showResults && task && (
-        <Section
-          title="本次结果"
-          summary={`${task.id} · ${STATUS_LABELS[task.status] ?? task.status} · ${task.files.length} 件 / ${task.pages_total} 页`}
-          actions={
-            <>
-              <Button size="xs" variant="ghost" onClick={() => onOpenResults(task.id)}>
-                <Eye className="size-4" />
-                在结果页预览
-              </Button>
-              <Button
-                size="xs"
-                variant="ghost"
-                disabled={!task }
-                onClick={() => api.openFolder(task.id).catch(() => toast.error('打开文件夹失败'))}
-              >
-                <ListChecks className="size-4" />
-                打开输出文件夹
-              </Button>
-            </>
-          }
-          className="h-[26%] max-h-[240px] min-h-[120px] shrink-0 border-b"
-        >
-          <ResultList task={task} onOpenResults={onOpenResults} />
-        </Section>
-      )}
-
-      <div className="bg-card text-muted-foreground flex h-6 shrink-0 items-center gap-2 border-t px-2 text-[11px]">
+      <div
+        data-slot="page-footer"
+        className="bg-card text-muted-foreground flex h-6 shrink-0 items-center gap-2 border-t px-2 text-[11px]"
+      >
         <span>
           共 <b className="num text-foreground">{rows.length}</b> 个文件
         </span>
@@ -1185,12 +1216,25 @@ export function ConvertPage({
               {task.id} · {STATUS_LABELS[task.status] ?? task.status}
             </span>
           )}
+          {task && (
+            <Button
+              size="xs"
+              variant="ghost"
+              className="h-5 px-1.5"
+              title="打开本次任务的输出文件夹"
+              onClick={() => api.openFolder(task.id).catch(() => toast.error('打开文件夹失败'))}
+            >
+              <FolderOpen className="size-4" />
+              打开文件夹
+            </Button>
+          )}
           <Button
             size="xs"
             variant="ghost"
             className="h-5 px-1.5"
             disabled={!task}
-            onClick={() => setShowResults((v) => !v)}
+            title="在「结果与预览」页查看本次任务的产物"
+            onClick={() => onOpenResults(taskId || undefined)}
           >
             <ListChecks className="size-4" />
             结果

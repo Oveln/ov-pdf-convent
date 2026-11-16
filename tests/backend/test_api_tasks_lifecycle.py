@@ -146,8 +146,19 @@ def test_preview_split_merge_groups(api, live, tmp_path, sample_png):
     assert r.status_code == 200
     data = r.json()
     names = [g["name"] for g in data["groups"]]
-    assert "F1_第一件" in names and "F2_第二件" in names
+    # 默认命名模板是 {title}（与前端 NAME_PATTERN_DEFAULT 一致）
+    assert "第一件" in names and "第二件" in names
     assert data["total_pages"] >= 4
+
+    # 显式模板：占位符按分件表列回填
+    r2 = api.post(f"{live}/api/tasks/preview",
+                  json={"target": "split_merge",
+                        "options": {"rows": rows, "name_pattern": "{file_no}_{title}",
+                                    "output_dir": str(tmp_path / "o2")},
+                        "source_folder": str(sample_png.parent)}, timeout=60)
+    assert r2.status_code == 200, r2.text[:300]
+    names2 = [g["name"] for g in r2.json()["groups"]]
+    assert "F1_第一件" in names2 and "F2_第二件" in names2
 
 
 # ---------------------------------------------------------------- 列表 / 详情 / 日志

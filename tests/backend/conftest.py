@@ -53,7 +53,7 @@ _SESSION_OUT.mkdir(parents=True, exist_ok=True)
 os.environ["OV_DATA_DIR"] = str(_SESSION_DATA)
 os.environ["OV_OUTPUT_DIR"] = str(_SESSION_OUT)
 os.environ["OV_FRONTEND_DIST"] = str(_SESSION_DATA / "_no_frontend")
-os.environ["OV_CPU_WORKERS"] = "2"
+os.environ["OV_WORKERS"] = "2"
 
 import pytest  # noqa: E402
 import requests  # noqa: E402

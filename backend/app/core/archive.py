@@ -62,10 +62,13 @@ def page_count(path: Path) -> int:
 class PageStream:
     """把若干文件当成一条连续页流，按 1 基全局页号取帧。"""
 
-    def __init__(self, paths: list[Path], dpi: int = 300) -> None:
+    def __init__(self, paths: list[Path], dpi: int = 300,
+                 counts: list[int] | None = None) -> None:
         self.paths = list(paths)
         self.dpi = dpi
-        self._counts = [page_count(p) for p in self.paths]
+        # counts 由调用方共享：件级并行时每个 worker 各持一个 PageStream，
+        # 复用主线程数好的页数，不再把全部文件重复开一遍
+        self._counts = list(counts) if counts is not None else [page_count(p) for p in self.paths]
         self._offsets: list[int] = []
         acc = 0
         for c in self._counts:

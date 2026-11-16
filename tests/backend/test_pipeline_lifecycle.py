@@ -28,8 +28,7 @@ def pipe():
     try:
         yield p
     finally:
-        p.cpu.shutdown(wait=False)
-        p.orch.shutdown(wait=False)
+        p.shutdown()
 
 
 def _wait(t: Task, timeout: float = 20.0) -> Task:
@@ -197,7 +196,8 @@ def test_boxes_from_lines_unrotates_for_deg_90():
 
 def test_assemble_output_image_only_pdf(tmp_path):
     out = tmp_path / "a.pdf"
-    pl._assemble_output([make_image((80, 40))], [], 300, 80, out, title="T", need_ocr=False)
+    pages = iter([(make_image((80, 40)), [], 0)])
+    pl._assemble_output_stream(pages, 300, 80, out, title="T", need_ocr=False)
     doc = fitz.open(str(out))
     try:
         assert doc.page_count == 1 and doc[0].get_text() == ""
@@ -208,7 +208,8 @@ def test_assemble_output_image_only_pdf(tmp_path):
 def test_assemble_output_multipage_tif(tmp_path):
     out = tmp_path / "a.tif"
     frames = [make_image((40, 20), color=1, mode="1") for _ in range(2)]
-    pl._assemble_output(frames, [], 300, 80, out, need_ocr=False)
+    pages = iter([(f, [], 0) for f in frames])
+    assert pl._assemble_output_stream(pages, 300, 80, out, need_ocr=False) == 2
     with Image.open(out) as im:
         assert im.n_frames == 2
 
@@ -362,6 +363,40 @@ def test_run_task_all_skipped_still_done(pipe, png_bytes, tmp_path):
     assert t.status == "done", (t.status, t.error)
     assert [f.status for f in t.files] == ["skipped"]
     assert (out / "a.pdf").read_bytes() == b"old"
+
+
+def test_late_cancel_during_finalize_still_done(pipe, sample_png, sample_png2,
+                                                tmp_path, monkeypatch):
+    """P1 竞态：全部件已 done、只在收尾导出阶段收到取消 → 仍按 done 收尾。
+
+    修复前：收尾段见 `t.cancelled` 直接 return，整批被标「已取消」且
+    卷内目录 / 分件清单全没写 —— 用户点取消晚了一点点，完整结果全被扔掉。
+    """
+    from app.core import sheet as sheetmod
+
+    orig_write = sheetmod.write_sheet_xlsx
+
+    def write_and_cancel(*args, **kw):
+        for task in list(pipe.tasks.values()):
+            task.cancelled = True  # 模拟：目录导出刚开始时用户点了「取消」
+        return orig_write(*args, **kw)
+
+    monkeypatch.setattr(sheetmod, "write_sheet_xlsx", write_and_cancel)
+
+    rows = [
+        {"volume_no": "V1", "file_no": "F1", "page_spec": "1", "title": "第一件"},
+        {"volume_no": "V1", "file_no": "F2", "page_spec": "2", "title": "第二件"},
+    ]
+    out = tmp_path / "out"
+    t = pipe.create_task("split_merge",
+                         {"rows": rows, "output_format": "pdf", "auto_rotate": False,
+                          "output_dir": str(out)},
+                         [("a.png", sample_png), ("b.png", sample_png2)])
+    _wait(t)
+    assert t.status == "done", (t.status, t.error, t.logs[-3:])
+    assert all(f.status == "done" for f in t.files)
+    # 迟到的取消没有跳过收尾导出
+    assert (out / "_卷内目录.xlsx").is_file() and (out / "_分件清单.xlsx").is_file()
 
 
 # ---------------------------------------------------------------- P1：90/270 选反

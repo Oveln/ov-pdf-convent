@@ -50,6 +50,8 @@ def test_c1(app: L.App) -> None:
     sheet = _sheet(app)
     for needle in ('导入分件表', '导出分件表', '下载模板', '按页流自动分件', '新增行', '删除选中'):
         L.has_text(sheet.inner_text(), needle, '分件合并模式按钮')
+    # 列号等设置收在可折叠的「合并选项」里（默认收起），读值前先展开
+    L.open_section(page, '合并选项')
     L.has_text(L.section_text(page, '合并清单'), '导入分件表或点「按页流自动分件」', '分件合并空态')
     # 任务书里写的是「三子模式」，实现只有两个模式按钮；「批量合并」是页面标题而不是模式
     L.eq(page.locator('main .tb button').filter(has_text=re.compile('^(直接合并|分件合并)$')).count(), 2,
@@ -238,10 +240,10 @@ def test_c8(app: L.App) -> None:
     app.shot('c8-preview-dryrun')
 
 
-@L.case('C9', '执行分件合并 → 本次结果 → 三个导出 → 任务完成与产出',
-       steps='点「开始」→ toast → 本次结果面板等终态 → 导出日志/分件表/清单 → 任务页等已完成 → 核对产物',
-       expect='toast「已开始分件合并」；面板显示任务 id 并转「已完成」；日志含任务创建/结束、两个 xlsx 合法；'
-              '任务页终态已完成；输出目录出现 2 个 PDF')
+@L.case('C9', '执行分件合并 → 底部状态栏终态 → 三个导出 → 任务完成与产出',
+       steps='点「开始」→ toast → 底部状态栏等任务终态 → 导出日志/分件表/清单 → 任务页等已完成 → 核对产物',
+       expect='toast「已开始分件合并」；底部状态栏显示任务 id 并转「已完成」（合并清单逐行回填状态）；'
+              '日志含任务创建/结束、两个 xlsx 合法；任务页终态已完成；输出目录出现 2 个 PDF')
 def test_c9(app: L.App) -> None:
     page = app.page
     out = L.ART / 'c-split'
@@ -253,13 +255,11 @@ def test_c9(app: L.App) -> None:
     STATE['tid'] = tid
     L.note(f'任务 {tid}')
 
-    panel = L.section(page, '本次结果')
-    panel.wait_for(state='visible')
-    head = panel.locator('span').filter(has_text=tid).first
-    L.wait_text(head, tid, '本次结果面板任务 id')
-    # 终态只看任务汇总行，不要被逐件清单里的「已完成」骗到
-    L.wait_text(head, '已完成', '本次结果面板终态', timeout=90_000)
-    app.shot('c9-result-panel')
+    # 「本次结果」面板已移除：任务级状态看底部状态栏，不要被逐件清单里的「已完成」骗到
+    footer = page.locator('main [data-slot="page-footer"]')
+    L.wait_text(footer, tid, '底部状态栏任务 id')
+    L.wait_text(footer, '已完成', '底部状态栏任务终态', timeout=90_000)
+    app.shot('c9-footer-status')
 
     # 导出（留在本页，避免切页签把面板状态清掉）
     log_path = L.download(page, L.button(page, '导出日志'), out / f'{tid}.log')

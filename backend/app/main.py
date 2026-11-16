@@ -93,6 +93,14 @@ async def _startup() -> None:
 @app.on_event("shutdown")
 async def _shutdown() -> None:
     metrics.stop()
+    # 释放 worker 池与全部线程引擎实例（每个并行线程一个，可能是子进程引擎）；
+    # 不做这一步就只能指望进程退出时回收，热重载/测试里会留下孤儿进程
+    try:
+        from .pipeline import pipeline as _pipeline
+
+        _pipeline.shutdown()
+    except Exception:  # noqa: BLE001 - 退出路径不允许再抛
+        pass
 
 
 @app.websocket("/ws")

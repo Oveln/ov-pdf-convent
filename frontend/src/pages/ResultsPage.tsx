@@ -103,6 +103,7 @@ export function ResultsPage({ tasks, focusTaskId }: ResultsPageProps) {
             page={page}
             pageCount={pageCount}
             onPageChange={setPage}
+            taskActive={tasks.find((t) => t.id === sel.taskId && (t.status === 'running' || t.status === 'queued')) !== undefined}
           />
         ) : previewable.length > 0 ? (
           <div className="text-muted-foreground flex flex-1 flex-col items-center justify-center gap-2">

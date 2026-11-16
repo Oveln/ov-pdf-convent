@@ -119,7 +119,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
             <H2>批量合并（直接合并 / 分件合并）</H2>
             <P>
               操作顺序与云鼎兰台一致：<b>选原图像存储文件夹 → 选输出根目录 → 看合并清单 → 预览 → 开始</b>。
-              工具条上切换「直接合并 / 分件合并」两种模式，右侧依次是 预览 / 开始 / 停止 / 结束 / 导出清单 / 导出日志。
+              工具条上切换「直接合并 / 分件合并」两种模式，右侧依次是 预览 / 开始 / 停止 / 导出清单 / 导出日志；任务运行中「开始」暂时禁用（防止重复提交整批），结束或停止后恢复。
               输出根目录只是「根」：每次运行会在它下面新建 <Code>{'<时间戳>_<任务号>'}</Code> 子目录，产物落在
               <Code>{'<输出根目录>/<时间戳>_<任务号>/'}</Code> 里，跑多次也不会互相覆盖。
             </P>
@@ -197,12 +197,13 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
 
             <P className="mt-2 font-medium">档号命名与输出结构</P>
             <P>
-              默认命名模板 <Code>{'{file_no}_{title}'}</Code>，渲染后做文件名安全化（<Code>\ / : * ? &quot; &lt; &gt; |</Code>{' '}
+              默认命名模板 <Code>{'{title}'}</Code>（可在「合并选项」或设置页改成
+              <Code>{'{file_no}_{title}'}</Code> 等），渲染后做文件名安全化（<Code>\ / : * ? &quot; &lt; &gt; |</Code>{' '}
               替换为 <Code>_</Code>），再去掉空字段与多余下划线。
             </P>
             <pre className="bg-muted/60 text-foreground/90 mb-2 overflow-auto rounded-[3px] border px-2 py-1.5 font-mono text-[11px] leading-[1.6]">
 {`out/
-  <volume_no>/<file_no>_<title>.pdf     每件一份双层 PDF
+  <volume_no>/<title>.pdf               每件一份双层 PDF（默认命名 {title}）
   <volume_no>/<volume_no>_案卷.pdf      勾选「每卷合并」时产出（带每件书签）
   _卷内目录.xlsx                        勾选「导出目录」时产出
   _分件清单.xlsx                        输出清单（始终产出）
@@ -216,12 +217,14 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
           <section id="help-convert" className="scroll-mt-2 border-b py-3">
             <H2>通用转换</H2>
             <P>
-              与「批量合并」同一套操作流：先填路径行（原图像存储文件夹 / 输出根目录），再在选项行选方向与格式，
-              中间是待转换清单（直接显示每份产物的落盘位置），右侧是预览 / 开始转换 / 停止 / 结束 / 导出清单 / 导出日志。
+              与「批量合并」同一套操作流：先填路径行（原图像存储文件夹 / 输出根目录），方向与 DPI 常驻顶部工具条，
+              其余参数收在「转换选项」折叠区（默认收起，标题旁显示当前参数摘要，点标题展开），
+              中间是待转换清单（直接显示每份产物的落盘位置，任务运行时状态列实时回填），
+              右侧是预览 / 开始转换 / 停止 / 导出清单 / 导出日志（任务运行中「开始转换」暂时禁用）。
             </P>
             <UL>
               <li>
-                <b>图像 → PDF</b>：方向选它以后，选项行多出「输出格式」——<b>双层PDF（可搜索）</b> 做 OCR；
+                <b>图像 → PDF</b>：方向选它以后，「转换选项」里多出「输出格式」——<b>双层PDF（可搜索）</b> 做 OCR；
                 <b>普通PDF（仅图像）</b> 跳过 OCR，速度快很多，但没有文本层、不能搜索。勾选「合并为一个 PDF」时整批合成一份，
                 文件名取源文件夹名。
               </li>
@@ -260,6 +263,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
               <li>进度列为细进度条 + 已完成/总页数；状态徽标：完成、进行中、失败、排队/取消。</li>
               <li>耗时分布把各阶段耗时聚合为短文本，例如「OCR 12.3s · 解码 1.1s」。</li>
               <li>操作列：取消、预览、打开文件夹、打包下载、从列表移除；双击任务行进入结果页。</li>
+              <li>取消 / 从列表移除要「再点一次」确认：首次点击按钮变红，<b>4 秒内</b>再点才生效（超时自动撤销）。</li>
               <li>
                 历史默认只显示最近 20 条已结束任务，底部「展开全部历史」可展开。清理已结束默认只动列表、不删文件；勾选「同时删除输出文件」才会连带删除输出目录与上传临时件。
               </li>
@@ -342,8 +346,9 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
 
             <P className="mt-2 font-medium">识别慢怎么办？</P>
             <P>
-              单页耗时主要在 OCR，队列里 OCR 是串行执行的（保护引擎），文件多时会排队。想快就降低 DPI（如 200）；想准就保持 300
-              以上。状态栏能看到吞吐（页/秒）与 CPU 占用，曲线高说明正在满负荷工作，属正常现象。
+              单页耗时主要在 OCR。分件合并与直接合并现在按「件 / 组」并行处理（设置页「并行线程数」可调，默认 4），
+              每个线程各用一个识别引擎，所以多件会同时推进，而不是一件一件排队。想更快可以调大并行线程数或降低 DPI（如 200）；
+              想准就保持 300 以上。状态栏能看到吞吐（页/秒）与 CPU 占用，曲线高说明正在满负荷工作，属正常现象。
             </P>
 
             <P className="mt-2 font-medium">页数对不上？</P>
@@ -355,8 +360,8 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
 
             <P className="mt-2 font-medium">档号重复？</P>
             <P>
-              同一个文件级档号在一张分件表里只能出现一次，重复行会标出「档号重复」。按案卷布局时同名输出会互相覆盖，先改档号再执行；
-              平铺布局虽然不会覆盖，但归档时同样会混淆。
+              同一个文件级档号在一张分件表里只能出现一次，重复行会标出「档号重复」。同名产物不会再互相覆盖：同一批里第二次出现的
+              同名输出会自动加 <Code>_2</Code>、<Code>_3</Code> 后缀。不过归档时仍建议先把档号改对，避免出现意料之外的文件名。
             </P>
 
             <P className="mt-2 font-medium">输出文件为什么很小？</P>

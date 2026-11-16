@@ -1,4 +1,4 @@
-"""任务流水线：CPU 池跑编解码/组装，OCR 单锁串行保护引擎；事件广播 + 指标采集。"""
+"""任务流水线：worker 池按件/组/文件并行，一线程一引擎；事件广播 + 指标采集。"""
 from __future__ import annotations
 
 import json
@@ -627,10 +627,79 @@ def _assemble_output_stream(
     return 0
 
 
+def _claim_path(claimed: set[str], target: Path) -> None:
+    claimed.add(str(target).lower())
+
+
+def _path_taken(claimed: set[str], target: Path) -> bool:
+    return str(target).lower() in claimed
+
+
+def _unique_claimed(target: Path, claimed: set[str]) -> Path:
+    """给一个「基准名已被占用」的目标找空闲的 `_2/_3…` 名字并登记。
+
+    :func:`app.core.archive.unique_path` 只看磁盘；件级并行预解析时同批前面的
+    件还没落盘，必须叠加内存占用表，否则两件会拿到同一路径互踩。
+    """
+    stem, suffix, parent = target.stem, target.suffix, target.parent
+    for i in range(2, 1000):
+        cand = parent / f"{stem}_{i}{suffix}"
+        if not _path_taken(claimed, cand) and not cand.exists():
+            _claim_path(claimed, cand)
+            return cand
+    raise ValueError(
+        f"同名产物过多，无法为 {target.name} 找到可用文件名（已试到 _{999}）"
+    )
+
+
+def _dedup_target(target: Path, claimed: set[str]) -> Path:
+    """挑一个不与「盘上已存在 / 本次运行已占用」冲突的名字并登记。"""
+    if not _path_taken(claimed, target) and not target.exists():
+        _claim_path(claimed, target)
+        return target
+    return _unique_claimed(target, claimed)
+
+
+class _WorkerStreams:
+    """件级并行的线程专属页流：每个 worker 一个 PageStream（句柄不跨线程共享）。
+
+    页数计数（counts）由主线程数好后共享 —— 否则每个 worker 初始化时都要把
+    全部文件开一遍数页数，万件级批量下是纯重复成本。
+    """
+
+    def __init__(self, paths: list[Path], dpi: int, counts: list[int]) -> None:
+        self._paths = list(paths)
+        self._dpi = dpi
+        self._counts = list(counts)
+        self._lk = threading.Lock()
+        self._map: dict[int, object] = {}
+
+    def get(self):
+        from .core import archive
+
+        ident = threading.get_ident()
+        with self._lk:
+            stream = self._map.get(ident)
+            if stream is None:
+                stream = archive.PageStream(self._paths, self._dpi, counts=self._counts)
+                self._map[ident] = stream
+            return stream
+
+    def close(self) -> None:
+        with self._lk:
+            streams = list(self._map.values())
+            self._map.clear()
+        for s in streams:
+            try:
+                s.close()
+            except Exception:  # noqa: BLE001 - 收尾关不掉不该炸任务
+                pass
+
+
 class _StageMs(dict):
     """逐阶段耗时小字典：写加锁、读拿快照。
 
-    任务在 6 个 worker 里跑，`/api/tasks` 每 0.5 秒就读一次 summary；直接迭代一个
+    任务在多个 worker 里跑，`/api/tasks` 每 0.5 秒就读一次 summary；直接迭代一个
     正在被 worker 写入的 dict 会抛 `RuntimeError: dictionary changed size during
     iteration`（1015 文件的批处理上必现）。这里把读操作改成快照即可。
     """
@@ -683,6 +752,8 @@ class Task:
     source_folder: str = ""  # 路径式输入的原图像文件夹（不复制、不删除）
     rel: dict = field(default_factory=dict)  # 任务内文件名 -> 源相对目录（""=源根）
     logs: list = field(default_factory=list)  # "HH:MM:SS 级别 消息"，上限 MAX_LOGS
+    fingerprint: str = ""  # 提交幂等指纹（target+源标识+原始 options），仅排队/运行中去重用
+    out_root: str = ""  # 提交时刻固化的输出根目录：排队期间改配置不影响本任务落盘位置
 
     def summary(self) -> dict:
         return {
@@ -714,42 +785,138 @@ class Task:
         }
 
 
+def task_fingerprint(target: str, source_key: str, options: dict) -> str:
+    """提交幂等指纹：target + 源标识（source_folder / intake_id）+ 原始 options。
+
+    `options` 用**提交进来的原始 dict**（校验/规范化之前），按排序键序列化 ——
+    键序不同、值相同也算同一份提交。没有稳定源标识（直接 multipart 上传，每次
+    都落独立的 incoming 目录）时返回空串：空指纹不参与去重，避免把「同名文件的
+    不同批次」误判成重复提交。
+    """
+    if not source_key:
+        return ""
+    try:
+        payload = json.dumps(options if isinstance(options, dict) else {},
+                             sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return ""
+    return f"{target}|{source_key}|{payload}"
+
+
 class Pipeline:
+    """任务编排：orch 池跑任务生命周期，worker 池按件/组/文件并行干活。
+
+    并行度 = `settings.get_workers()`（默认 4，界面可调）；空闲时改设置即换池，
+    任务进行中沿用旧池。**一线程一引擎**：每个 worker 线程自己的 OCR 引擎实例
+    （DML/ONNX 会话不可并发共享，rapidocr 参数也是实例态），绝不加锁共享。
+    """
+
     def __init__(self) -> None:
-        self.cpu = ThreadPoolExecutor(max_workers=settings.CPU_WORKERS, thread_name_prefix="cpu")
         self.orch = ThreadPoolExecutor(max_workers=3, thread_name_prefix="orch")
-        self._engine = None
+        self._pool: ThreadPoolExecutor | None = None
+        self._pool_size = 0
+        self._pool_lock = threading.Lock()
+        self._active = 0  # 进行中任务数：换池只允许在 0 时发生
+        self._engines: dict[int, object] = {}  # 线程 ident -> 引擎实例
         self._engine_lock = threading.Lock()
-        self._ocr_lock = threading.Lock()
         self.tasks: dict[str, Task] = {}
         self._order: list[str] = []
 
     # ---------- 引擎 ----------
     def engine(self):
+        """当前线程的引擎实例（**一线程一引擎**，绝不跨线程共享）。
+
+        DML/ONNX 会话被多线程并发喂数时输入会串，rapidocr 的 `update_params`
+        也是实例级共享态 —— 并行 worker 各持一个实例才是安全的；主线程与编排
+        线程同样按线程取实例。实例在 `reset_engine` / 换池时统一关闭。
+        """
+        ident = threading.get_ident()
         with self._engine_lock:
-            if self._engine is None:
+            eng = self._engines.get(ident)
+            if eng is None:
                 from .core.ocr.factory import create_engine
 
                 eng = create_engine(settings.get_engine_setting())
                 eng.warmup()
-                self._engine = eng
+                self._engines[ident] = eng
                 metrics.engine = eng.name
                 metrics.device = eng.device
                 bus.publish("engine_ready", {"engine": eng.name, "device": eng.device})
-            return self._engine
+            return eng
 
     def reset_engine(self) -> None:
-        """界面切换引擎后调用：放掉当前实例（含子进程），下一次任务重新装配。"""
-        with self._engine_lock:
-            eng, self._engine = self._engine, None
-        close = getattr(getattr(eng, "impl", None), "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:  # noqa: BLE001
-                pass
+        """界面切换引擎后调用：关掉**全部**线程实例（含子进程），下次使用重新装配。
+
+        安全前提：路由层（/api/engines/active）对「有排队/运行中任务」的切换
+        返回 409 —— 一线程一引擎之后这里会关掉在用的实例，必须等任务空闲。
+        """
+        self._release_thread_engines()
         metrics.engine = "-"
         metrics.device = "-"
+
+    @staticmethod
+    def _close_engine(eng) -> None:
+        for target in (eng, getattr(eng, "impl", None)):
+            close = getattr(target, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - 关不掉不拦切换
+                    pass
+
+    def _release_thread_engines(self) -> None:
+        """关掉全部线程引擎（只在换池 / 无任务 / 显式重置时调用，此刻无人用它们）。"""
+        with self._engine_lock:
+            engines = list(self._engines.values())
+            self._engines.clear()
+        for eng in engines:
+            self._close_engine(eng)
+
+    # ---------- worker 池 ----------
+    def _worker_pool(self) -> ThreadPoolExecutor:
+        """件/组/文件级并行的执行池（惰性创建）。
+
+        **注意：这里不会换池。** 调用点全在 `_run_body` 内部，此刻 `_active`
+        恒 >= 1，换池会把仍在用池/引擎的线程甩掉；尺寸变化统一由
+        :meth:`_sync_pool_for_task` 在任务开跑前（`_active == 0`）落地。
+        """
+        with self._pool_lock:
+            if self._pool is None:
+                n = settings.get_workers()
+                self._pool = ThreadPoolExecutor(max_workers=n, thread_name_prefix="item")
+                self._pool_size = n
+            return self._pool
+
+    def _sync_pool_for_task(self) -> None:
+        """任务开跑前校准池尺寸：只有在「确实没有任务在跑」时才换池。
+
+        必须在 `_active += 1` **之前**调用 —— `_worker_pool()` 的三个调用点都在
+        任务体内（`_active >= 1`），历史实现把换池判定放在那里，导致并行度
+        设置永远不生效（只有进程内第一个任务建池时用了一次）。
+        """
+        with self._pool_lock:
+            if self._active:  # 还有别的任务在跑：本轮沿用旧池，等它收尾后再校准
+                return
+            n = settings.get_workers()
+            if self._pool is not None and self._pool_size == n:
+                return
+            old = self._pool
+            self._pool = ThreadPoolExecutor(max_workers=n, thread_name_prefix="item")
+            self._pool_size = n
+        if old is not None:
+            # 此刻应处于空闲：等在跑的收尾再放掉旧线程，然后用它们的引擎也不留
+            old.shutdown(wait=True)
+            self._release_thread_engines()
+
+    def shutdown(self) -> None:
+        """释放线程池与全部引擎实例（测试收尾 / 进程退出用）。"""
+        with self._pool_lock:
+            pool, self._pool = self._pool, None
+            self._pool_size = 0
+        if pool is not None:
+            pool.shutdown(wait=False)
+        self.orch.shutdown(wait=False)
+        self._release_thread_engines()
 
     # ---------- 任务生命周期 ----------
     def create_task(
@@ -758,15 +925,24 @@ class Pipeline:
         options: dict,
         saved: list[tuple[str, Path]],
         source_folder: str = "",
+        fingerprint: str = "",
     ) -> Task:
         """建任务。``saved`` 是 ``(任务内文件名, 绝对路径)``；路径式输入不会复制文件。
 
         带 ``source_folder`` 时按源相对目录填 ``t.rel``（通用转换要保持目录结构）；
         上传 / intake 模式一律 ``""``（产物落输出根，与旧行为一致）。
+        ``fingerprint``：提交幂等指纹；路由层已查过一次，这里再查一次是为了关掉
+        「并发双击」在检查与登记之间的竞态窗口 —— 命中时直接复用既有任务。
         """
+        if fingerprint:
+            dup = self.find_active_by_fingerprint(fingerprint)
+            if dup is not None:
+                return dup
         options = validate_options(target, options) if isinstance(options, dict) else options
         tid = uuid.uuid4().hex[:12]
-        t = Task(id=tid, target=target, options=options, source_folder=source_folder)
+        # 输出根在**提交时刻**固化：排队期间用户改配置目录，本任务仍落提交时的根
+        t = Task(id=tid, target=target, options=options, source_folder=source_folder,
+                 fingerprint=fingerprint, out_root=str(settings.get_output_dir()))
         root = Path(source_folder) if source_folder else None
         for name, p in saved:
             t.paths[name] = str(p)
@@ -782,6 +958,16 @@ class Pipeline:
         # 兜底：线程池会吞掉未捕获异常，这里保证「任务一定会收尾」（状态/队列/事件）
         fut.add_done_callback(lambda f, task=t: self._on_task_future_done(f, task))
         return t
+
+    def find_active_by_fingerprint(self, fingerprint: str) -> Task | None:
+        """按指纹找排队/运行中的同参任务（提交幂等去重）；终态任务不参与。"""
+        if not fingerprint:
+            return None
+        for tid in self._order:
+            t = self.tasks.get(tid)
+            if t is not None and t.status in _ACTIVE and t.fingerprint == fingerprint:
+                return t
+        return None
 
     def _on_task_future_done(self, fut, t: Task) -> None:
         """``_run_task`` 自身万一抛异常时的最后一道保险（幂等，正常路径不会重复收尾）。"""
@@ -842,9 +1028,14 @@ class Pipeline:
             self.remove(tid, delete_files=delete_files)
         return removed
 
-    @staticmethod
-    def _delete_task_files(t: Task) -> None:
-        """只删本流水线自己创建的两个位置，不碰用户其他文件。"""
+    def _delete_task_files(self, t: Task) -> None:
+        """只删本流水线自己创建的两个位置，不碰用户其他文件。
+
+        intake 上传目录可能被多个任务共享：同一批次先提「直接合并」再提
+        「分件合并」，原件都在同一个 data/incoming/<时间戳>_<随机> 下。删前
+        检查其余任务是否仍引用该目录（source_folder 或任一输入文件落在其中），
+        引用中就跳过该目录并记日志，其余清理照常。
+        """
         targets: set[Path] = set()
         if t.out_dir:
             d = Path(t.out_dir)
@@ -854,11 +1045,38 @@ class Pipeline:
         # 路径式输入（source_folder）的原件在用户目录里，任何情况下都不删
         if not t.source_folder:
             for p in t.paths.values():
-                d = Path(p).parent  # data/incoming/<毫秒时间戳>，一次提交独占
+                d = Path(p).parent  # data/incoming/<毫秒时间戳>_<短随机>，一批上传可多任务共享
                 if d.parent.name == "incoming":
                     targets.add(d)
         for d in targets:
+            if self._dir_used_by_other_tasks(d, t):
+                _log(t, "warn", f"上传目录 {d} 仍被其它任务使用，跳过删除")
+                continue
             shutil.rmtree(d, ignore_errors=True)
+
+    def _dir_used_by_other_tasks(self, d: Path, exclude: Task) -> bool:
+        """`d` 是否仍被其它任务引用：source_folder 或任一输入文件落在 `d` 之下。
+
+        本任务自身（`exclude`）不算 —— 正常流程（remove）里它已被摘出
+        `self.tasks`，直调时靠参数排除。排队/运行中/已结束的其它任务一并
+        检查：已结束任务的记录还在，它的原图也不该被别的任务的清理顺带删掉。
+        """
+        # 快照迭代：并发插入/删除会让「dictionary changed size」抛 RuntimeError
+        for other in list(self.tasks.values()):
+            if other is exclude:
+                continue
+            if other.source_folder:
+                sf = Path(other.source_folder)
+                if sf == d or d in sf.parents:
+                    return True
+            for p in other.paths.values():
+                try:
+                    pp = Path(p)
+                except (TypeError, ValueError):
+                    continue
+                if pp == d or d in pp.parents:
+                    return True
+        return False
 
     def _run_task(self, t: Task) -> None:
         """任务入口：**无论发生什么**都要收尾（状态 / finished / queue_depth / 事件）。
@@ -867,12 +1085,18 @@ class Pipeline:
         线程池静默吞掉，任务永远停在 ``running`` 且删不掉、队列深度泄漏。
         """
         t.status = "running"
+        # 先校准池尺寸再登记 active：换池只允许在「确实空闲」时发生
+        self._sync_pool_for_task()
+        with self._pool_lock:
+            self._active += 1
         try:
             self._run_body(t)
-            if t.cancelled:
-                t.status = "cancelled"
-            elif t.files and all(f.status in _SKIP_OK for f in t.files):
+            if t.files and all(f.status in _SKIP_OK for f in t.files):
+                # 全部文件已完整产出（done/skipped）：收尾阶段才到的取消是迟到票，
+                # 结果是完整的就按 done 收尾（含目录/清单/元数据导出），不整批改判
                 t.status = "done"
+            elif t.cancelled:
+                t.status = "cancelled"
             else:
                 t.status = "error"
         except Exception as e:  # noqa: BLE001 - 任何异常都必须落到任务状态里
@@ -880,6 +1104,8 @@ class Pipeline:
             _log(t, "error", f"任务异常：{t.error}")
             t.status = "cancelled" if t.cancelled else "error"
         finally:
+            with self._pool_lock:
+                self._active -= 1
             self._finish_task(t)
 
     def _finish_task(self, t: Task) -> None:
@@ -917,7 +1143,10 @@ class Pipeline:
         if custom:
             out_dir = Path(custom)
         else:
-            out_dir = settings.get_output_dir() / f"{time.strftime('%Y%m%d_%H%M%S')}_{t.id[:6]}"
+            # 用提交时刻固化在 t.out_root 的根，不再开跑才读全局配置 —— 否则
+            # 排队期间用户改了输出目录，整批会落到新根下（P1）
+            out_root = Path(t.out_root) if t.out_root else settings.get_output_dir()
+            out_dir = out_root / f"{time.strftime('%Y%m%d_%H%M%S')}_{t.id[:6]}"
         out_dir.mkdir(parents=True, exist_ok=True)
         t.out_dir = str(out_dir)
         # 输出 stem 去重：sample1.png 与 sample1.jpg 同批时避免同名覆盖。
@@ -946,7 +1175,8 @@ class Pipeline:
         elif t.target == "image2pdf" and t.options.get("merge"):
             self._run_merged(t)
         else:
-            futs = [self.cpu.submit(self._safe_file, t, f) for f in t.files]
+            pool = self._worker_pool()
+            futs = [pool.submit(self._safe_file, t, f) for f in t.files]
             for fu in futs:
                 fu.result()
 
@@ -961,6 +1191,8 @@ class Pipeline:
         """算出将会产出什么，供「预览」按钮使用；与真跑共用同一套分组函数。"""
         opts = validate_options(target, dict(options or {}))
         explicit = str(opts.get("output_dir") or "").strip()
+        # 预览是一次性调用，读「此刻」的输出根即可，无需像任务那样在提交时固化
+        # （排队期间改目录只影响之后的预览，不影响已排队任务的落盘位置）
         out_root = Path(explicit) if explicit else settings.get_output_dir()
         total_pages = sum(_page_count(p) for _n, p in entries)
         warnings: list[str] = []
@@ -1130,6 +1362,11 @@ class Pipeline:
             done_items = 0
             done_pages = 0
             skipped = 0
+            # ---- 串行预解析（主线程）：按行序定目标路径与跳过/去重 ----
+            # 存在性与同名去重必须串行判定（并行 unique_path 会互踩）；「本次运行
+            # 已占用」（claimed）的名字视同已存在，语义与原逐件串行完全一致。
+            jobs: list[dict] = []
+            claimed: set[str] = set()
             for idx, (row, fs) in enumerate(zip(rows, t.files), 1):
                 if t.cancelled:
                     fs.status = "cancelled"
@@ -1156,94 +1393,78 @@ class Pipeline:
                 if layout == "by_volume" and row.volume_no:
                     sub = out_dir / catalog.safe_filename(row.volume_no)
                 target = sub / f"{stem}{ext}"
-                # 存在性策略：覆盖 > 跳过 > 自动 _2 后缀
+                # 存在性策略：覆盖 > 跳过（仅对盘上已存在）> 去重后缀。
+                # 关键：同一任务里两件绝不能拿到同一路径 —— 并行下会并发写同一个
+                # .part / 同一个 TIF（后者无临时文件保护，必然字节交错），
+                # 所以「本次运行已占用」（claimed）一律走 `_2` 去重，与「覆盖」无关。
                 if target.exists() and overwrite:
-                    pass
+                    # 「覆盖」= 允许覆盖盘上旧文件；但同批已占用时必须换名，
+                    # 否则两个 job 并发写同一个 .part / 同一个 TIF（后者无保护）
+                    if _path_taken(claimed, target):
+                        target = _unique_claimed(target, claimed)
+                    else:
+                        _claim_path(claimed, target)
                 elif target.exists() and skip_existing:
                     fs.status = "skipped"
                     skipped += 1
                     _log(t, "info", f"[{idx}/{len(rows)}] 跳过（已存在）{target.name}")
                     bus.publish("file_update", _file_evt(t, fs))
                     continue
-                elif target.exists():
-                    target = archive.unique_path(target)
-                fs.status = "running"
-                bus.publish("file_update", _file_evt(t, fs))
-                t0 = time.perf_counter()
-                boxes: list = []
-                stat = {"pages": 0, "orient": 0}
+                else:
+                    target = _dedup_target(target, claimed)
+                jobs.append({
+                    "idx": idx, "n": len(rows), "row": row, "fs": fs,
+                    "gs": gs, "ge": ge, "stem": stem, "target": target,
+                })
 
-                def _item_pages():
-                    """逐页惰性供给（方案 A）：取页 → 判向 → OCR → 立即交给组装器。
-
-                    任何时刻内存只驻留一页像素 + 一页编码字节；取消以 `_Cancelled`
-                    控制流异常上抛，组装器不会写盘。
-                    """
-                    pidx = 0
-                    for p in range(gs, ge + 1):
-                        if t.cancelled:
-                            raise _Cancelled()
-                        fr = stream.frame(p - 1)
-                        fr, _deg = self._orient_frame(fr, t)
-                        if _deg:
-                            stat["orient"] += 1
-                        stat["pages"] += 1
-                        fs.pages_done = pidx + 1
-                        pidx += 1
-                        if not need_ocr:
-                            yield fr, [], 0  # 普通 PDF / 多页 TIF：完全不调用 OCR
-                            continue
-                        page_lines, _ms = self._ocr_oriented(fr, _deg)
-                        for b in self._boxes_from_lines(page_lines, fr, _deg):
-                            b["page"] = pidx - 1
-                            boxes.append(b)
-                        yield fr, page_lines, _deg
-
+            # ---- 并行执行（worker 池）：一件一个 job，件内仍是流式逐页 ----
+            outcomes: dict[int, dict] = {}
+            if jobs:
+                pool = self._worker_pool()
+                streams = _WorkerStreams(paths, dpi, stream._counts)  # noqa: SLF001
+                first_exc: BaseException | None = None
                 try:
-                    _assemble_output_stream(
-                        _item_pages(), dpi, quality, target,
-                        title=row.title or stem, need_ocr=need_ocr,
-                    )
-                    orient_pages += stat["orient"]
-                    fs.stage_ms["ocr" if need_ocr else "assemble"] = (
-                        (time.perf_counter() - t0) * 1000.0
-                    )
-                    fs.status = "done"
-                    fs.outputs.append({
-                        "name": target.name, "path": str(target), "kind": ext.lstrip("."),
-                    })
-                    if need_ocr:
-                        # 高亮框落盘（/api/boxes 按需读盘），不在内存里逐件常驻
-                        _boxes_sidecar(target, boxes)
-                    by_volume.setdefault(row.volume_no, []).append((row.title or stem, target))
-                    rows_by_volume.setdefault(row.volume_no, []).append({
-                        "name": row.file_no or stem,
-                        "kind": ext.lstrip("."),
-                        "pages": row.pages,
-                        "start": gs,
-                        "end": ge,
-                        "size": target.stat().st_size if target.exists() else 0,
-                        "outputs": [target.name],
-                    })
-                    done_items += 1
-                    done_pages += stat["pages"]
-                    _log(
-                        t, "info",
-                        f"[{idx}/{len(rows)}] {row.file_no or stem} 页 {gs}-{ge} → {target.name}",
-                    )
-                except _Cancelled:
-                    fs.status = "cancelled"
-                except Exception as e:
-                    fs.status = "error"
-                    fs.error = humanize(e)
-                    _log(t, "error", f"[{idx}/{len(rows)}] {fs.name} 失败：{fs.error}")
-                    _print_trace_exc()
+                    futs = [pool.submit(self._split_merge_item, t, job, streams,
+                                        dpi, quality, need_ocr, ext)
+                            for job in jobs]
+                    for fu in futs:  # 按提交序收结果；件内异常已被兜住
+                        try:
+                            res = fu.result()
+                        except BaseException as exc:  # noqa: BLE001 - 收完再抛
+                            first_exc = first_exc or exc
+                            continue
+                        if res is not None:
+                            outcomes[res["idx"]] = res
                 finally:
-                    boxes.clear()
-                bus.publish("file_update", _file_evt(t, fs))
+                    # 必须先让还在跑的 job 收敛再关流：否则会把别的 worker 正在用的
+                    # PageStream 当场关掉，一批本来能成功的件变 error
+                    streams.close()
+                if first_exc is not None:
+                    raise first_exc
 
-            if t.cancelled:
-                return
+            # ---- 行序合并：书签/清单顺序与串行结果一致 ----
+            for job in jobs:
+                res = outcomes.get(job["idx"])
+                if res is None or res.get("status") != "done":
+                    continue
+                row = job["row"]
+                target = res["target"]
+                by_volume.setdefault(row.volume_no, []).append((res["title"], target))
+                rows_by_volume.setdefault(row.volume_no, []).append({
+                    "name": row.file_no or res["stem"],
+                    "kind": ext.lstrip("."),
+                    "pages": row.pages,
+                    "start": job["gs"],
+                    "end": job["ge"],
+                    "size": res["size"],
+                    "outputs": [target.name],
+                })
+                done_items += 1
+                done_pages += res["pages"]
+                orient_pages += res["orient"]
+
+            if t.cancelled and any(f.status not in _SKIP_OK for f in t.files):
+                return  # 真有文件因取消未完成才跳过收尾；全部 done/skipped 时照常导出
 
             # 按案卷合并成一份（带件级书签）；单件的卷没有合并意义，跳过。
             # TIF 产物不是 PDF，无法合并，直接说明并跳过。
@@ -1308,6 +1529,87 @@ class Pipeline:
         finally:
             stream.close()
 
+    def _split_merge_item(self, t: Task, job: dict, streams: _WorkerStreams,
+                          dpi: int, quality: int, need_ocr: bool, ext: str) -> dict:
+        """worker 池里的单件处理：线程专属页流 → 判向 → OCR → 流式组装。
+
+        原「逐件串行」循环体的原样搬移，差异只有两点：页流取自线程专属
+        PageStream（文件句柄不跨线程共享），OCR 用本线程引擎（见 engine()）。
+        """
+        row, fs = job["row"], job["fs"]
+        idx, n = job["idx"], job["n"]
+        gs, ge, stem, target = job["gs"], job["ge"], job["stem"], job["target"]
+        if t.cancelled:  # 排队期间任务已被取消：不再取帧
+            fs.status = "cancelled"
+            bus.publish("file_update", _file_evt(t, fs))
+            return {"idx": idx, "status": "cancelled"}
+        fs.status = "running"
+        bus.publish("file_update", _file_evt(t, fs))
+        t0 = time.perf_counter()
+        boxes: list = []
+        stat = {"pages": 0, "orient": 0}
+        stream = streams.get()
+
+        def _item_pages():
+            """逐页惰性供给（方案 A）：取页 → 判向 → OCR → 立即交给组装器。
+
+            任何时刻内存只驻留一页像素 + 一页编码字节；取消以 `_Cancelled`
+            控制流异常上抛，组装器不会写盘。
+            """
+            pidx = 0
+            for p in range(gs, ge + 1):
+                if t.cancelled:
+                    raise _Cancelled()
+                fr = stream.frame(p - 1)
+                fr, _deg = self._orient_frame(fr, t)
+                if _deg:
+                    stat["orient"] += 1
+                stat["pages"] += 1
+                fs.pages_done = pidx + 1
+                pidx += 1
+                if not need_ocr:
+                    yield fr, [], 0  # 普通 PDF / 多页 TIF：完全不调用 OCR
+                    continue
+                page_lines, _ms = self._ocr_oriented(fr, _deg)
+                for b in self._boxes_from_lines(page_lines, fr, _deg):
+                    b["page"] = pidx - 1
+                    boxes.append(b)
+                yield fr, page_lines, _deg
+
+        status = "error"
+        try:
+            _assemble_output_stream(
+                _item_pages(), dpi, quality, target,
+                title=row.title or stem, need_ocr=need_ocr,
+            )
+            status = "done"
+        except _Cancelled:
+            status = "cancelled"
+        except Exception as e:  # noqa: BLE001 - 单件失败不影响其它件
+            fs.error = humanize(e)
+            _log(t, "error", f"[{idx}/{n}] {fs.name} 失败：{fs.error}")
+            _print_trace_exc()
+        fs.status = status
+        res = {"idx": idx, "status": status, "pages": stat["pages"],
+               "orient": stat["orient"], "title": row.title or stem,
+               "stem": stem, "target": target, "size": 0}
+        if status == "done":
+            fs.stage_ms["ocr" if need_ocr else "assemble"] = (
+                (time.perf_counter() - t0) * 1000.0
+            )
+            fs.outputs.append({
+                "name": target.name, "path": str(target), "kind": ext.lstrip("."),
+            })
+            if need_ocr:
+                # 高亮框落盘（/api/boxes 按需读盘），不在内存里逐件常驻
+                _boxes_sidecar(target, boxes)
+            res["size"] = target.stat().st_size if target.exists() else 0
+            _log(t, "info",
+                 f"[{idx}/{n}] {row.file_no or stem} 页 {gs}-{ge} → {target.name}")
+        boxes.clear()
+        bus.publish("file_update", _file_evt(t, fs))
+        return res
+
     # ---------- 直接合并 ----------
     def _run_direct_merge(self, t: Task, out_dir: Path) -> None:
         """直接合并：同一目录的文件合成一份双层 PDF（末层目录名 = 完全档号）。
@@ -1316,7 +1618,7 @@ class Pipeline:
         前端表格显示「序号｜档号｜页号｜状态」，逐文件信息只进 ``_元数据.xlsx`` 与日志。
         每组单独一条 PageStream 按需取页；``skip_existing`` 命中时不发 OCR。
         """
-        from .core import archive, report
+        from .core import report
 
         opts = t.options
         dpi = int(opts.get("dpi", settings.DEFAULT_DPI))
@@ -1340,100 +1642,64 @@ class Pipeline:
         )
         bus.publish("task_update", t.summary())
 
-        claimed: set[str] = set()
+        # ---- 串行预解析（主线程）：组目标路径与跳过/去重按组序判定 ----
+        # claimed 含本次运行已占用的名字，语义与原逐组串行一致（并行会互踩）。
         orient_pages = 0
         done = 0
         done_pages = 0
         skipped = 0
+        jobs: list[dict] = []
+        claimed: set[str] = set()
         for idx, (g, fs) in enumerate(zip(planned, t.files), 1):
             if t.cancelled:
                 fs.status = "cancelled"
                 continue
-            target = g["out_path"]
-            if str(target).lower() in claimed:  # 平铺模式下同名目录：本次运行内去重
-                target = archive.unique_path(target)
-            claimed.add(str(target).lower())
-
-            # 存在性策略：覆盖 > 跳过 > 自动 _2 后缀
+            target = Path(g["out_path"])
+            # 存在性策略：覆盖 > 跳过（仅对盘上已存在）> 去重后缀。
+            # 「本次运行已占用」不走「跳过」——文件此刻还不存在，跳过会少产出；
+            # 也不能复用同一路径，否则两个 job 并发写同一份产物。
             if target.exists() and overwrite:
-                pass
+                if _path_taken(claimed, target):
+                    target = _unique_claimed(target, claimed)
+                else:
+                    _claim_path(claimed, target)
             elif target.exists() and skip_existing:
                 fs.status = "skipped"
                 skipped += 1
                 _log(t, "info", f"[{idx}/{len(planned)}] 跳过（已存在）{target.name}")
                 bus.publish("file_update", _file_evt(t, fs))
                 continue
-            elif target.exists():
-                target = archive.unique_path(target)
-                claimed.add(str(target).lower())
+            else:
+                target = _dedup_target(target, claimed)
+            jobs.append({"idx": idx, "n": len(planned), "g": g, "fs": fs, "target": target})
 
-            fs.status = "running"
-            bus.publish("file_update", _file_evt(t, fs))
-            t0 = time.perf_counter()
-            boxes: list = []
-            stat = {"pages": 0, "orient": 0}
-            stream = archive.PageStream([p for _n, p in g["items"]], dpi)
-
-            def _group_pages():
-                """逐组惰性供给（方案 A）：边取页边交给组装器，不攒整组像素。"""
-                pidx = 0
-                for p in range(1, stream.total + 1):
-                    if t.cancelled:
-                        raise _Cancelled()
-                    fr = stream.frame(p - 1)
-                    fr, _deg = self._orient_frame(fr, t)
-                    if _deg:
-                        stat["orient"] += 1
-                    stat["pages"] += 1
-                    fs.pages_done = p
-                    pidx += 1
-                    if not need_ocr:
-                        yield fr, [], 0
-                        continue
-                    page_lines, _ms = self._ocr_oriented(fr, _deg)
-                    for b in self._boxes_from_lines(page_lines, fr, _deg):
-                        b["page"] = pidx - 1
-                        boxes.append(b)
-                    yield fr, page_lines, _deg
-
-            try:
+        # ---- 并行执行（worker 池）：一组一个 job，组内仍是流式逐页 ----
+        outcomes: dict[int, dict] = {}
+        if jobs:
+            pool = self._worker_pool()
+            first_exc: BaseException | None = None
+            futs = [pool.submit(self._direct_merge_group, t, job, dpi, quality, need_ocr, ext)
+                    for job in jobs]
+            for fu in futs:  # 组内异常已被兜住，这里只收结果（收干净再抛）
                 try:
-                    _assemble_output_stream(
-                        _group_pages(), dpi, quality, target,
-                        title=g["name"], need_ocr=need_ocr,
-                    )
-                    orient_pages += stat["orient"]
-                    fs.status = "done"
-                    fs.stage_ms["ocr" if need_ocr else "assemble"] = (
-                        (time.perf_counter() - t0) * 1000.0
-                    )
-                    fs.outputs.append({
-                        "name": target.name, "path": str(target), "kind": ext.lstrip("."),
-                    })
-                    if need_ocr:
-                        # 高亮框落盘（/api/boxes 按需读盘），不在内存里逐组常驻
-                        _boxes_sidecar(target, boxes)
-                    done += 1
-                    done_pages += stat["pages"]
-                    _log(
-                        t, "info",
-                        f"[{idx}/{len(planned)}] {g['name']}（{len(g['items'])} 文件 / "
-                        f"{stat['pages']} 页）→ {target.name}",
-                    )
-                except _Cancelled:
-                    fs.status = "cancelled"  # 取消不产出文件（.part 未落到正式名）
-            except Exception as e:
-                fs.status = "error"
-                fs.error = humanize(e)
-                _log(t, "error", f"[{idx}/{len(planned)}] {g['name']} 失败：{e}")
-                _print_trace_exc()
-            finally:
-                stream.close()
-                boxes.clear()
-            bus.publish("file_update", _file_evt(t, fs))
+                    res = fu.result()
+                except BaseException as exc:  # noqa: BLE001
+                    first_exc = first_exc or exc
+                    continue
+                if res is not None:
+                    outcomes[res["idx"]] = res
+            if first_exc is not None:
+                raise first_exc
+            for job in jobs:
+                res = outcomes.get(job["idx"])
+                if res is None or res.get("status") != "done":
+                    continue
+                done += 1
+                done_pages += res["pages"]
+                orient_pages += res["orient"]
 
-        if t.cancelled:
-            return
+        if t.cancelled and any(f.status not in _SKIP_OK for f in t.files):
+            return  # 真有文件因取消未完成才跳过收尾；全部 done/skipped 时照常导出
 
         if export_meta:
             written: set[str] = set()
@@ -1474,6 +1740,85 @@ class Pipeline:
             "skipped": skipped,
             "rotated": orient_pages,
         }
+
+    def _direct_merge_group(self, t: Task, job: dict, dpi: int, quality: int,
+                            need_ocr: bool, ext: str) -> dict:
+        """worker 池里的单组处理（直接合并）：独立页流 → 判向 → OCR → 组装。
+
+        每组自己的文件集，页流在 worker 内创建，天然不与他人共享句柄。
+        """
+        from .core import archive
+
+        g, fs = job["g"], job["fs"]
+        idx, n = job["idx"], job["n"]
+        target = Path(job["target"])
+        if t.cancelled:  # 排队期间任务已被取消：不再取帧
+            fs.status = "cancelled"
+            bus.publish("file_update", _file_evt(t, fs))
+            return {"idx": idx, "status": "cancelled"}
+        fs.status = "running"
+        bus.publish("file_update", _file_evt(t, fs))
+        t0 = time.perf_counter()
+        boxes: list = []
+        stat = {"pages": 0, "orient": 0}
+        stream = archive.PageStream([p for _n, p in g["items"]], dpi)
+
+        def _group_pages():
+            """逐组惰性供给（方案 A）：边取页边交给组装器，不攒整组像素。"""
+            pidx = 0
+            for p in range(1, stream.total + 1):
+                if t.cancelled:
+                    raise _Cancelled()
+                fr = stream.frame(p - 1)
+                fr, _deg = self._orient_frame(fr, t)
+                if _deg:
+                    stat["orient"] += 1
+                stat["pages"] += 1
+                fs.pages_done = p
+                pidx += 1
+                if not need_ocr:
+                    yield fr, [], 0
+                    continue
+                page_lines, _ms = self._ocr_oriented(fr, _deg)
+                for b in self._boxes_from_lines(page_lines, fr, _deg):
+                    b["page"] = pidx - 1
+                    boxes.append(b)
+                yield fr, page_lines, _deg
+
+        status = "error"
+        try:
+            try:
+                _assemble_output_stream(
+                    _group_pages(), dpi, quality, target,
+                    title=g["name"], need_ocr=need_ocr,
+                )
+                status = "done"
+            except _Cancelled:
+                status = "cancelled"  # 取消不产出文件（.part 未落到正式名）
+            except Exception as e:  # noqa: BLE001 - 单组失败不影响其它组
+                fs.error = humanize(e)
+                _log(t, "error", f"[{idx}/{n}] {g['name']} 失败：{e}")
+                _print_trace_exc()
+        finally:
+            stream.close()
+        fs.status = status
+        res = {"idx": idx, "status": status, "pages": stat["pages"], "orient": stat["orient"]}
+        if status == "done":
+            fs.stage_ms["ocr" if need_ocr else "assemble"] = (
+                (time.perf_counter() - t0) * 1000.0
+            )
+            fs.outputs.append({
+                "name": target.name, "path": str(target), "kind": ext.lstrip("."),
+            })
+            if need_ocr:
+                # 高亮框落盘（/api/boxes 按需读盘），不在内存里逐组常驻
+                _boxes_sidecar(target, boxes)
+            _log(t, "info",
+                 f"[{idx}/{n}] {g['name']}（{len(g['items'])} 文件 / "
+                 f"{stat['pages']} 页）→ {target.name}")
+        boxes.clear()
+        bus.publish("file_update", _file_evt(t, fs))
+        return res
 
     def _run_merged(self, t: Task) -> None:
         """image2pdf + merge：全部文件按文件名自然排序，合成一个多页 PDF（格式随 output_format）。
@@ -1542,7 +1887,9 @@ class Pipeline:
                     _log(t, "error", f"{f.name} 处理失败：{f.error}")
                     _print_trace_exc()
                     continue
-                f.status = "done" if not t.cancelled else "cancelled"
+                # 走到这里 = 本文件全部页已成功交给组装器：迟到的取消不改判单件
+                # 状态，任务级 cancelled 与否由 _run_task 按整体文件状态判定
+                f.status = "done"
                 bus.publish("file_update", _file_evt(t, f))
 
         # 合并产物的题名/文件名：路径式输入用源目录名（§6.1），上传模式仍「合并文档」
@@ -1568,6 +1915,13 @@ class Pipeline:
                 )
         except _Cancelled:
             return  # 组装器未写正式产物（.part 机制），直接收尾
+        except ValueError:
+            # 一页都没成功（全部输入文件失败）时组装器会抛「没有可写入的页」。
+            # 这条异常会盖掉任务级「N 个文件处理失败：<首个原因>」的汇总，
+            # 让用户只看到一句笼统的话；此处吞掉并走统一收尾，保留逐文件原因。
+            if total_pages:
+                raise  # 有成功页却组装失败：真异常，照常上抛
+            return
         if total_pages == 0:
             return  # 没有任何成功页（旧 `not all_frames` 语义）
         assemble_ms = (time.perf_counter() - t0) * 1000.0
@@ -1616,7 +1970,10 @@ class Pipeline:
             _print_trace_exc()
             bus.publish("task_update", t.summary())
             return
-        f.status = "cancelled" if t.cancelled else "done"
+        # dispatch 正常返回且落了产物 = 文件已完整写出：迟到的取消不改判；
+        # 只有 dispatch 因取消提前返回（无产物，如 _image2pdf 的 OCR 中途取消）
+        # 才记 cancelled —— 任务级状态仍由 _run_task 统一判定。
+        f.status = "cancelled" if (t.cancelled and not f.outputs) else "done"
         bus.publish("task_update", t.summary())
 
     # ---------- 分发 ----------
@@ -1644,13 +2001,11 @@ class Pipeline:
 
         # ---------- 方向 ----------
     def _ocr_quick(self, frame, use_cls: bool = True):
-        """判向用的轻量 OCR：走同一把锁，但**不计**指标（避免污染吞吐统计）。
+        """判向用的轻量 OCR：本线程引擎，但**不计**指标（避免污染吞吐统计）。
 
         ``use_cls=False`` 关掉 180° 分类器，用于「哪个候选是正立」的投票。
         """
-        eng = self.engine()
-        with self._ocr_lock:
-            return eng.run(frame, use_cls=use_cls)
+        return self.engine().run(frame, use_cls=use_cls)
 
     def _orient_frame(self, frame, t: Task | None = None):
         """人工兜底旋转 + 判「文字方向」，返回 ``(frame_out, deg_text)``。
@@ -1731,11 +2086,10 @@ class Pipeline:
 
     # ---------- 各转换路径 ----------
     def _ocr_page(self, frame):
-        eng = self.engine()
-        with self._ocr_lock:
-            t0 = time.perf_counter()
-            lines = eng.run(frame)
-            ms = (time.perf_counter() - t0) * 1000.0
+        eng = self.engine()  # 本线程引擎：DML 会话不可共享，也因此无需上锁
+        t0 = time.perf_counter()
+        lines = eng.run(frame)
+        ms = (time.perf_counter() - t0) * 1000.0
         metrics.add_pages(1, "ocr", ms)
         return lines, ms
 
@@ -1766,13 +2120,12 @@ class Pipeline:
             oriented = [
                 orient.rotate_cw(fr, d) if d else fr for fr, d in zip(part, part_degs)
             ]
-            with self._ocr_lock:
-                t0 = time.perf_counter()
-                try:
-                    got = eng.run_many(oriented)
-                except AttributeError:  # 老引擎只有逐页接口
-                    got = [eng.run(fr) for fr in oriented]
-                total_ms += (time.perf_counter() - t0) * 1000.0
+            t0 = time.perf_counter()
+            try:
+                got = eng.run_many(oriented)
+            except AttributeError:  # 老引擎只有逐页接口
+                got = [eng.run(fr) for fr in oriented]
+            total_ms += (time.perf_counter() - t0) * 1000.0
             out.extend(got)
             i += size
         metrics.add_pages(len(frames), "ocr", total_ms / max(len(frames), 1))
@@ -1816,7 +2169,8 @@ class Pipeline:
                 for b in self._boxes_from_lines(lines, frames[i], degs[i]):
                     b["page"] = i
                     boxes.append(b)
-            t.boxes[f"{stem}.pdf"] = boxes
+            # 高亮框**不**留在 t.boxes：_finish_task 收尾会清空它（任务结束即释放），
+            # /api/boxes 要能随时读到，所以统一落盘 sidecar（与分件/合并路径一致）
             f.stage_ms["ocr"] = ocr_ms
             t.engine_name = metrics.engine
         else:
@@ -1839,6 +2193,9 @@ class Pipeline:
         metrics.add_pages(len(frames), "assemble", assemble_ms / max(len(frames), 1))
         f.stage_ms["assemble"] = assemble_ms
         f.outputs.append({"name": out.name, "path": str(out), "kind": "pdf"})
+        if need_ocr:
+            # 落盘「<产物目录>/_boxes/<产物名>.json」，/api/boxes 按需读盘
+            _boxes_sidecar(out, boxes)
 
     def _pdf2images(self, t: Task, f: FileState, src: Path, out_dir: Path, stem: str, kind: str) -> None:
         dpi = int(t.options.get("dpi", settings.DEFAULT_DPI))

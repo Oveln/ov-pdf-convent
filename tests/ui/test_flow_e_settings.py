@@ -113,6 +113,8 @@ def test_e5(app: L.App) -> None:
     app.nav('split')
     L.button(page, '分件合并').click()
     page.wait_for_timeout(300)
+    # 命名 / 布局 / 每卷合并收在可折叠的「合并选项」里（默认收起），读值前先展开
+    L.open_section(page, '合并选项')
     name_val = page.locator('main input[title^="支持占位"]').first.input_value()
     trigs = page.locator('main [data-slot="select-trigger"]')
     layout = ''

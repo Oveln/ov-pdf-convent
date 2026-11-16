@@ -24,7 +24,7 @@ class RemoteEngine:
     def __init__(self, pack: PackManifest, ctx: dict[str, Any], timeout: float = 180.0):
         self.pack = pack
         self._timeout = timeout
-        self._io_lock = threading.Lock()  # Pipe 不保证多线程安全（流水线另有 _ocr_lock）
+        self._io_lock = threading.Lock()  # Pipe 不保证多线程安全（调用方保证一个实例只归一个线程用）
         self._mp = mp.get_context("spawn")
         parent, child = self._mp.Pipe(duplex=True)
         self._conn = parent

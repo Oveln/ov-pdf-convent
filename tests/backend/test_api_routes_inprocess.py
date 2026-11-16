@@ -78,6 +78,55 @@ def test_create_task_rejects_invalid_json(png_bytes):
         lambda: _create([_upload("a.png", png_bytes)], options="{bad"))
 
 
+# ---------------------------------------------------------------- 提交幂等（P1）
+
+
+def _seed_task(task_id: str, fingerprint: str, status: str) -> None:
+    t = pl.Task(id=task_id, target="image2pdf", options={}, status=status,
+                fingerprint=fingerprint)
+    pl.pipeline.tasks[task_id] = t
+    pl.pipeline._order.append(task_id)
+
+
+def _drop_task(task_id: str) -> None:
+    pl.pipeline.tasks.pop(task_id, None)
+    if task_id in pl.pipeline._order:
+        pl.pipeline._order.remove(task_id)
+
+
+def test_create_task_duplicate_active_submission_deduped(tmp_path):
+    """P1：同批次（source_folder）+ 同参数、任务仍在跑 → 复用既有 task_id。
+
+    前端的防重复守卫一刷新就失效；重复提交必须由后端幂等兜住（deduped=true）。
+    """
+    fp = pl.task_fingerprint("image2pdf", str(tmp_path), {"dpi": 300})
+    _seed_task("duprun", fp, "running")
+    try:
+        r = asyncio.run(_create(None, source_folder=str(tmp_path),
+                                options='{"dpi": 300}'))
+        assert r == {"task_id": "duprun", "deduped": True}
+        # 没有建新任务（去重命中时连目录扫描都不该发生）
+        assert set(pl.pipeline.tasks) == {"duprun"}
+    finally:
+        _drop_task("duprun")
+
+
+def test_create_task_finished_same_fingerprint_not_deduped(tmp_path):
+    """终态任务不参与去重：跑完允许再跑，请求继续走正常建任务流程。"""
+    fp = pl.task_fingerprint("image2pdf", str(tmp_path), {"dpi": 300})
+    _seed_task("fin1", fp, "done")
+    try:
+        with pytest.raises(HTTPException) as ei:
+            asyncio.run(_create(None, source_folder=str(tmp_path),
+                                options='{"dpi": 300}'))
+        # 没命中去重才会走到目录扫描：空目录 → 400「没有可处理的图像/PDF」
+        assert ei.value.status_code == 400
+        assert "可处理" in ei.value.detail
+        assert set(pl.pipeline.tasks) == {"fin1"}
+    finally:
+        _drop_task("fin1")
+
+
 # ---------------------------------------------------------------- 扫描清单导出
 
 

@@ -78,8 +78,8 @@ export const api = {
   metrics: (): Promise<MetricsSnap> => fetch('/api/metrics').then(j),
   tasks: (): Promise<TaskSummary[]> => fetch('/api/tasks').then(j),
 
-  /** 通用转换：直接带文件提交 */
-  submit: (files: File[], target: string, options: object): Promise<{ task_id: string }> => {
+  /** 通用转换：直接带文件提交；deduped=true 表示后端命中同指纹活跃任务、未新建 */
+  submit: (files: File[], target: string, options: object): Promise<{ task_id: string; deduped?: boolean }> => {
     const fd = new FormData()
     files.forEach((f) => fd.append('files', f))
     fd.append('target', target)
@@ -87,12 +87,12 @@ export const api = {
     return fetch('/api/tasks', { method: 'POST', body: fd }).then(j)
   },
 
-  /** 复用已上传的页流提交任务（分件合并走这条，避免二次上传） */
+  /** 复用已上传的页流提交任务（分件合并走这条，避免二次上传）；deduped 同上 */
   submitIntake: (
     intakeId: string,
     target: string,
     options: object,
-  ): Promise<{ task_id: string }> => {
+  ): Promise<{ task_id: string; deduped?: boolean }> => {
     const fd = new FormData()
     fd.append('intake_id', intakeId)
     fd.append('target', target)
@@ -216,12 +216,20 @@ export const api = {
 
   /* ---------------- 配置 ---------------- */
 
-  getConfig: (): Promise<{ output_dir: string }> => fetch('/api/config').then(j),
-  saveConfig: (outputDir: string): Promise<{ output_dir: string }> =>
+  getConfig: (): Promise<{ output_dir: string; workers: number }> =>
+    fetch('/api/config').then(j),
+  saveConfig: (outputDir: string): Promise<{ output_dir: string; workers: number }> =>
     fetch('/api/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ output_dir: outputDir }),
+    }).then(j),
+  /** 保存并行线程数（1–16，服务端 config.json；任务空闲时生效） */
+  saveWorkers: (workers: number): Promise<{ output_dir: string; workers: number }> =>
+    fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workers }),
     }).then(j),
   openFolder: (id: string): Promise<{ ok: boolean; path: string }> =>
     fetch(`/api/tasks/${id}/open_folder`, { method: 'POST' }).then(j),
@@ -322,13 +330,13 @@ export const api = {
     return r.text()
   },
 
-  /** 路径源提交：服务端直接读盘，不复制扫描件 */
+  /** 路径源提交：服务端直接读盘，不复制扫描件；deduped 同上 */
   submitFolder: (
     folder: string,
     target: string,
     options: object,
     recursive = true,
-  ): Promise<{ task_id: string }> => {
+  ): Promise<{ task_id: string; deduped?: boolean }> => {
     const fd = new FormData()
     fd.append('source_folder', folder)
     fd.append('recursive', recursive ? '1' : '0')

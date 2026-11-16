@@ -78,13 +78,14 @@ openpyxl / pillow 13 / numpy / requests）。套件用 `requests`，不是 httpx
 | `test_core_fs_report.py` | 24 | 递归/非递归扫描、自然排序、页数统计、按目录分组、隐藏/`~$`/非图像过滤、`FileNotFoundError`/`NotADirectoryError`、`relative_of`；清单 xlsx 结构（表头/合计行/`—` 占位/KB 换算/`、` 连接/工作表名清洗/31 字截断/空表） |
 | `test_core_intake_settings.py` | 22 | 页流登记保序 vs `sort=True`、`files/summary/saved`（同名去重）、`drop`（只删 `data/incoming/<ts>`）、`gc`；`get_output_dir` 优先级（config > env > 默认）、`set_output_dir` 落盘、空值/损坏 JSON/非法路径、`ensure_dirs` |
 | `test_core_pipeline_plans.py` | 47 | `_output_format`/`_out_status`/`_rel_dir`/`_convert_out_path`、`load_sheet_rows`（rows 优先/excel/columns/page_sep/缺文件）、`plan_direct_groups` 4 条落盘规则+前缀+连接符+平铺、`plan_split_groups`（命名/按卷/平铺/issue 透传/**89 数码选项已 no-op**）、`plan_convert_groups`（merge 命名/zip/同名去重）、`Pipeline.preview` 三类目标 + dry-run 不写盘 + 重名告警 + 默认输出根 + JSON 可序列化 |
-| `test_pipeline_lifecycle.py` | 26 | `Task.summary` 字段、`_StageMs` 并发快照、`remove/purge/_delete_task_files`（只删自家目录、路径式输入不删原件）、`_orient_frame`（关闭自动/人工旋转）、`_boxes_from_lines`（0°/90° 反算）、`_assemble_output`（仅图像 PDF / 多页 TIF）、`_dispatch`（image2pdf/png2tiff/pdf2png）、`skip_existing`、真跑 `image2pdf+merge` / `split_merge`（含 `_卷内目录.xlsx`）/ `direct_merge`、全跳过仍 done、**P0/P1 回归** |
+| `test_pipeline_lifecycle.py` | 31 | `Task.summary` 字段、`_StageMs` 并发快照、`remove/purge/_delete_task_files`（只删自家目录、路径式输入不删原件）、`_orient_frame`（关闭自动/人工旋转）、`_boxes_from_lines`（0°/90° 反算）、`_assemble_output_stream`（仅图像 PDF / 多页 TIF）、`_dispatch`（image2pdf/png2tiff/pdf2png）、`skip_existing`、真跑 `image2pdf+merge` / `split_merge`（含 `_卷内目录.xlsx`）/ `direct_merge`、全跳过仍 done、**P0/P1 回归** |
+| `test_pipeline_workers.py` | 16 | **1.2.3 并行 worker 池**：`workers` 默认 4 / `OV_WORKERS` / 用户配置优先 / 越界与小数拒绝、**一线程一引擎**（不同线程不同实例、`reset_engine` 关闭全部）、**改并行度后下一个任务真的换池**（走真实任务路径；历史缺陷的回归）、任务中不换池、**按件并行**（3 方 barrier 证明多线程同时推进）、同名产物 `_2` 去重（含 `overwrite` + 盘上已存在）、**中途取消**（件内第 2 页处取消 → 无产物、无 `.part`）、直接合并按组并行、引擎切换 409 |
 
 ### 3.2 API 集成测试（真发 HTTP 到 8010）
 
 | 文件 | 用例 | 覆盖端点 / 场景 |
 | --- | --- | --- |
-| `test_api_system_config.py` | 10 | `GET /api/system`、`GET /api/metrics`、`GET/POST /api/config`（空值 400、非对象 422、写-读-还原、非法路径 400）、`/openapi.json` 断言 **29 个操作**全部注册、`POST /api/tasks/{tid}/open_folder` 404 |
+| `test_api_system_config.py` | 11 | `GET /api/system`、`GET /api/metrics`、`GET/POST /api/config`（空值 400、非对象 422、写-读-还原、非法路径 400、**`workers` 往返与越界 400**）、`/openapi.json` 断言全部操作注册、`POST /api/tasks/{tid}/open_folder` 404 |
 | `test_api_scan_sheet.py` | 19 | `POST /api/scan`（空/不存在/是文件 400、空目录、40 页归档目录、非递归）、`POST /api/scan/export`（累加起止页 + xlsx 内容、空 400、非法入参）、`POST /api/sheet/validate`（回填/空洞/重叠/缺 body 422）、`POST /api/sheet/parse`（往返、垃圾文件 400）、`POST /api/sheet/export`（catalog 列、非法 columns 回退）、`GET /api/sheet/template` |
 | `test_api_intake.py` | 8 | `POST /api/intake`（页数汇总、无文件 400）、`GET /api/intake/{iid}`、`POST /api/intake/{iid}/export`（起止页）、复用 intake 建任务、`DELETE /api/intake/{iid}`（含 `remove_files`）、三个 404 |
 | `test_api_tasks_lifecycle.py` | 30 | `POST /api/tasks`（未知 target/坏 JSON/无文件/分件表空 400、DTO 校验 422、`source_folder` 两条 DEF-2、400 残留上传）、`POST /api/tasks/preview`（未知 target/非对象 options/缺源 400、dry-run 不写盘、split_merge 分组、DEF-2）、`GET /api/tasks`、`GET /api/tasks/{tid}`、`GET .../log`、`POST .../export`、`POST .../cancel`、`DELETE /api/tasks/{tid}`（含 `delete_files` 安全护栏）、`POST /api/tasks/purge`（相对断言、保留运行中）、404 链路、`/api/boxes` 缺参 422 |
@@ -94,7 +95,9 @@ openpyxl / pillow 13 / numpy / requests）。套件用 `requests`，不是 httpx
 | `test_api_e2e_convert.py` | 2 | **真 OCR 端到端**：1 页样张 → `image2pdf(searchable)` → 双层 PDF（文本层 ≥20 字、texttrace 全 type=3、图像层、metadata）、`/api/boxes` 坐标归一化、预览图、清单、`all.zip`；以及 boxes 键一致性问题 |
 | `test_robustness_errors.py` | 49 | **鲁棒性矩阵**：不存在的源目录/空目录/中文·空格·超长路径、损坏·0 字节·伪装扩展名图片（任务落 error + 中文原因 + 任务级摘要 + **导出日志含文件名/原因** + 队列回落）、输出目录被同名文件占用/不存在盘符、非法 options（dpi/质量/旋转/输出格式/布局/rows/非对象/非 JSON）、分件表 rows 与 total_pages 非法（500→400 回归）、损坏 xlsx、页号空洞·重叠回显、分件非法页号任务收尾、取消/二次提交/删除进行中任务（409）/404、全局 4xx/422 中文 detail、`humanize()` 异常映射单测；含**全部失败 / 部分失败 / 合并模式失败**三条日志回归 |
 
-合计：**548 条用例**（在线 8010：546 passed / 2 failed；2 条失败均为沙箱禁止 `multiprocessing.Pipe` 的 `test_engine_pack` 环境限制，非源码缺陷）。
+合计：**573 条用例**（1.2.3 基线：573 passed / 0 failed，需服务在线）。
+
+> 历史：1.1.0 时期为 548 条（546 passed / 2 failed，2 条为沙箱禁止 `multiprocessing.Pipe` 的 `test_engine_pack` 环境限制）；1.2.2 遗留的 4 条失败已在 1.2.3 修复（见 `docs/交付/项目现状与架构.md` §10.3 T-13）。
 
 ### 3.3 缺陷回归用例索引
 

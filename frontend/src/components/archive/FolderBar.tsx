@@ -12,8 +12,10 @@ interface Props {
   sourceLocked: boolean
   sourceHint: string
   onSourceChange: (v: string) => void
-  /** 回车/失焦触发扫描 */
+  /** 回车/失焦触发扫描（同目录未变化时跳过，避免失焦重复扫） */
   onSourceCommit: () => void
+  /** 「扫描」按钮：强制重扫（含同目录，用于目录内容变化后刷新统计）；缺省回落到 onSourceCommit */
+  onScan?: () => void
   onPickSource: () => void
   scanning: boolean
   /** 输出根目录（产物落在 <该目录>/<时间戳>_<任务号>/ 子目录里） */
@@ -39,6 +41,7 @@ export function FolderBar({
   sourceHint,
   onSourceChange,
   onSourceCommit,
+  onScan,
   onPickSource,
   scanning,
   output,
@@ -73,8 +76,12 @@ export function FolderBar({
         variant="ghost"
         className="shrink-0"
         disabled={scanning || !source.trim() || sourceLocked}
-        onClick={onSourceCommit}
-        title={sourceLocked ? '浏览器模式已上传，无需扫描' : '扫描目录，统计文件与页数'}
+        onClick={onScan ?? onSourceCommit}
+        title={
+          sourceLocked
+            ? '浏览器模式已上传，无需扫描'
+            : '扫描 / 重新扫描目录（目录里新添或删除了文件也点这里刷新统计）'
+        }
       >
         {scanning ? <LoaderCircle className="size-4 animate-spin" /> : <Search className="size-4" />}
         扫描

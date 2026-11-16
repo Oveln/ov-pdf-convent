@@ -10,7 +10,6 @@ import pwlib as L
 #: 两个单页 PNG + 一个多页 TIFF（多页 TIFF 用来验证结果页翻页控件）
 UPLOAD = [L.SAMPLES / 'sample1.png', L.SAMPLES / 'sample2.png', L.SAMPLES / 'sample_multi.tiff']
 
-_TID = re.compile(r'\b([0-9a-f]{12})\b')
 _STATUS_SET = {'排队中', '进行中', '已完成', '失败', '已取消', '等待'}
 STATE: dict[str, str] = {}
 
@@ -85,6 +84,7 @@ def test_b1(app: L.App) -> None:
               '选回后「输出格式」行重新出现、底部变「图像 → PDF · 双层PDF（可搜索）（手动）」')
 def test_b2(app: L.App) -> None:
     page = app.page
+    L.open_section(page, '转换选项')
     trig = _direction_trigger(page)
     L.eq(trig.inner_text().strip(), '图像 → PDF', '当前方向')
     L.has_text(page.inner_text('main'), '输出格式', '图像→PDF 时应显示「输出格式」选项')
@@ -121,9 +121,9 @@ def test_b3(app: L.App) -> None:
     app.shot('b3-preview-hint')
 
 
-@L.case('B4', '开始转换 → 本次结果面板 → 任务状态流转 → 产出落盘',
-       steps='点「开始转换」→ 读 toast → 本次结果面板 → 任务页连续采样状态徽标 → 核对磁盘产物',
-       expect='toast「已开始转换」；面板出现 12 位任务 id；状态序列含进行中且终态已完成、进度 5/5 页；'
+@L.case('B4', '开始转换 → 待转换清单逐行状态 → 任务状态流转 → 产出落盘',
+       steps='点「开始转换」→ 读 toast → 底部状态栏取任务 id 并等终态 → 任务页连续采样状态徽标 → 核对磁盘产物',
+       expect='toast「已开始转换」；底部状态栏出现 12 位任务 id；清单逐行回填状态；任务终态已完成、进度 5/5 页；'
               '输出目录出现 sample1.pdf / sample2.pdf / sample_multi.pdf')
 def test_b4(app: L.App) -> None:
     page = app.page
@@ -131,17 +131,12 @@ def test_b4(app: L.App) -> None:
     L.button(page, '开始转换').click()
     L.toast(page, '已开始转换', kind='success')
 
-    panel = L.section(page, '本次结果')
-    panel.wait_for(state='visible')
-    head = panel.locator('span').filter(has_text='·').first
-    head.wait_for(state='visible', timeout=10_000)
-    summary = head.inner_text()
-    m = _TID.search(summary)
-    L.check(m is not None, f'本次结果汇总里没有任务 id：{summary!r}')
-    tid = m.group(1)
+    # 「本次结果」面板已移除（与清单状态重复）：任务 id 与任务级状态都在底部状态栏
+    footer = page.locator('main [data-slot="page-footer"]')
+    tid = L.footer_task_id(page)
     STATE['tid'] = tid
-    L.note(f'任务 {tid}；面板汇总「{summary.replace(chr(10), " ")}」')
-    L.wait_count(L.section_rows(page, '本次结果'), 3, '本次结果行数')
+    L.note(f'任务 {tid}；底部状态栏「{footer.inner_text().strip().splitlines()[-1]}」')
+    L.wait_text(footer, '已完成', '底部状态栏任务终态', timeout=90_000)
 
     app.nav('tasks')
     seq = _watch_status(page, tid)
@@ -227,9 +222,10 @@ def test_b5(app: L.App) -> None:
 
 
 @L.case('B6', '从结果页返回转换页：已选文件仍在（切页签不丢清单）',
-       steps='点侧栏「转换」回转换页，读清单与本次结果面板',
+       steps='点侧栏「转换」回转换页，读清单与底部状态栏',
        expect='返回后转换页可用，并且**已选的 3 个文件仍在清单里**（切页签不再清空）；'
-              '「本次结果」面板不恢复（taskId 不入缓存）——期望已按修复后行为更新（原断言是「清单清空」）')
+              '「本次结果」面板已按产品调整移除（清单即状态视图，任务 id 在底部状态栏）'
+              '——期望已按修复后行为更新（原断言是「清单清空」）')
 def test_b6(app: L.App) -> None:
     page = app.page
     app.nav('convert')
@@ -239,8 +235,8 @@ def test_b6(app: L.App) -> None:
         L.has_text(body, name, '切页签后仍在的清单文件')
     L.eq(L.section_rows(page, '待转换清单').count(), 3, '切页签后清单行数')
     L.has_text(page.inner_text('main > div:last-child'), '共 3 个文件', '底部合计（文件数）')
-    L.eq(L.section(page, '本次结果').count(), 0, '「本次结果」面板数量（任务 id 不入缓存，不恢复）')
-    L.note('期望已按修复后行为更新：切页签后转换页清单仍在（3 个文件）；本次结果面板不恢复')
+    L.eq(L.section(page, '本次结果').count(), 0, '「本次结果」面板已移除（不再渲染）')
+    L.note('期望已按修复后行为更新：切页签后转换页清单仍在（3 个文件）；结果面板已按产品调整移除')
     app.shot('b6-back-to-convert-kept')
 
 
@@ -251,6 +247,7 @@ def test_b6(app: L.App) -> None:
               '不勾时每个源文件一个同名文件夹（<名>\\p001.png…）；勾上后出 <名>.png.zip')
 def test_b7(app: L.App) -> None:
     page = _open_convert(app)
+    L.open_section(page, '转换选项')
     trig = _direction_trigger(page)
     L.pick_select(page, trig, 'TIFF → PNG')
     page.wait_for_timeout(300)
@@ -263,12 +260,7 @@ def test_b7(app: L.App) -> None:
     # ① 默认（不勾）：多页 TIFF 逐页散页
     L.button(page, '开始转换').click()
     L.toast(page, '已开始转换', kind='success')
-    panel = L.section(page, '本次结果')
-    head = panel.locator('span').filter(has_text='·').first
-    head.wait_for(state='visible', timeout=10_000)
-    m = _TID.search(head.inner_text())
-    L.check(m is not None, '本次结果面板没有任务 id')
-    tid1 = m.group(1)
+    tid1 = L.footer_task_id(page)
     app.nav('tasks')
     _watch_status(page, tid1)
 
@@ -298,12 +290,7 @@ def test_b7(app: L.App) -> None:
     page.wait_for_timeout(200)
     L.button(page, '开始转换').click()
     L.toast(page, '已开始转换', kind='success')
-    panel = L.section(page, '本次结果')
-    head = panel.locator('span').filter(has_text='·').first
-    head.wait_for(state='visible', timeout=10_000)
-    m2 = _TID.search(head.inner_text())
-    L.check(m2 is not None, '第二次任务没有任务 id')
-    tid2 = m2.group(1)
+    tid2 = L.footer_task_id(page)
     app.nav('tasks')
     _watch_status(page, tid2)
     d2 = _out_dir(tid2)

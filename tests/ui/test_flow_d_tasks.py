@@ -53,12 +53,8 @@ def test_d0(app: L.App) -> None:
     L.wait_text(L.section(page, '待转换清单'), 'sample1.png', '待转换清单出现文件')
     L.button(page, '开始转换').click()
     L.toast(page, '已开始转换', kind='success', timeout=20_000)
-    # 转换页的 toast 不带任务 id，从「本次结果」面板汇总行里取
-    head = L.section(page, '本次结果').locator('span').filter(has_text='·').first
-    head.wait_for(state='visible', timeout=10_000)
-    m = re.search(r'([0-9a-f]{12})', head.inner_text())
-    L.check(m is not None, f'本次结果汇总里没有任务 id：{head.inner_text()!r}')
-    tid = m.group(1)
+    # 转换页的 toast 不带任务 id；「本次结果」面板已移除，从底部状态栏取
+    tid = L.footer_task_id(page)
     STATE['prep_tid'] = tid
     app.nav('tasks')
     L.wait_task_status(page, tid, ['已完成'], timeout=90_000)
@@ -185,9 +181,10 @@ def test_d4(app: L.App) -> None:
             break
     L.check(done_idx is not None, '没有找到「已完成且有输出」的任务行')
     done = rows.nth(done_idx)
+    # 取消/移除加了二次确认：title 是「取消任务：…需二次确认」这类长文案，用前缀匹配
     for title in ('预览结果', '打开输出文件夹', '打包下载全部结果', '导出清单（文件名 → 页数）',
-                  '从列表移除（不删输出文件）'):
-        sel = f'a[title="{title}"], button[title="{title}"]'
+                  '从列表移除'):
+        sel = f'a[title^="{title}"], button[title^="{title}"]'
         L.check(done.locator(sel).count() > 0, f'已完成行缺少操作：{title}')
     L.note('打开输出文件夹按钮存在但未点击（会拉起资源管理器）')
 
@@ -197,16 +194,16 @@ def test_d4(app: L.App) -> None:
             active = rows.nth(i)
             break
     if active is not None:
-        L.check(active.locator('button[title="取消任务"]').count() == 1, '进行中行缺少「取消任务」')
+        L.check(active.locator('button[title^="取消任务"]').count() == 1, '进行中行缺少「取消任务」')
     else:
         L.note('当前没有进行中任务，跳过取消按钮检查')
     app.shot('d4-row-actions')
 
 
-@L.case('D5', '取消任务：直接合并 40 页任务 → 任务页取消',
-       steps='分件页填源目录路径回车扫描 → 点「开始」→ 任务页等进行中 → 点「取消任务」',
-       expect='扫描 toast 显示 40 个文件 / 40 页；开始后状态到进行中；点取消后 toast「已请求取消」，'
-              '任务终态变「已取消」且出现「从列表移除」')
+@L.case('D5', '取消任务：直接合并 40 页任务 → 任务页二次确认取消',
+       steps='分件页填源目录路径回车扫描 → 点「开始」→ 任务页等进行中 → 连点两次「取消任务」（二次确认）',
+       expect='扫描 toast 显示 40 个文件 / 40 页；开始后状态到进行中；第一次点进入确认态（按钮变红），'
+              '第二次点后 toast「已请求停止」，任务终态变「已取消」且出现「从列表移除」')
 def test_d5(app: L.App) -> None:
     page = app.page
     app.nav('split')
@@ -229,17 +226,18 @@ def test_d5(app: L.App) -> None:
     app.shot('d5-running')
 
     row = L.task_row(page, tid)
-    row.locator('button[title="取消任务"]').first.click()
-    L.toast(page, '已请求取消', timeout=15_000)
+    # 行内取消有 4 秒二次确认（与分件页「停止」同款）：连点两次才真的取消
+    L.confirm_click(L.row_action(row, 'cancel'))
+    L.toast(page, '已请求停止', timeout=15_000)
     st = L.wait_task_status(page, tid, ['已取消', '已完成'], timeout=90_000)
     L.eq(st, '已取消', '取消后的终态')
-    L.check(L.task_row(page, tid).locator('button[title="从列表移除（不删输出文件）"]').count() == 1,
+    L.check(L.task_row(page, tid).locator('button[title^="从列表移除"]').count() == 1,
             '已取消任务应出现「从列表移除」')
     app.shot('d5-cancelled')
 
 
-@L.case('D6', '从列表移除已取消的任务（保留输出文件）',
-       steps='点上一用例任务的「从列表移除（不删输出文件）」',
+@L.case('D6', '从列表移除已取消的任务（保留输出文件，二次确认）',
+       steps='连点两次上一用例任务的「从列表移除」',
        expect='toast「已从列表移除（输出文件保留）」，该行从表格消失')
 def test_d6(app: L.App) -> None:
     page = app.page
@@ -248,7 +246,7 @@ def test_d6(app: L.App) -> None:
     row = L.task_row(page, tid)
     L.check(row.count() == 1, f'找不到任务 {tid}')
     before = _row_count(page)
-    row.locator('button[title="从列表移除（不删输出文件）"]').first.click()
+    L.confirm_click(L.row_action(row, 'remove'))
     L.toast(page, '已从列表移除', kind='success')
     L.eq(L.task_row(page, tid).count(), 0, '移除后任务行数')
     # 共享 8010：移除的同一瞬间别人可能提交新任务，只断言「行数没有变多」

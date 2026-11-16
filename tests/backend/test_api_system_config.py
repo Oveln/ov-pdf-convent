@@ -18,7 +18,7 @@ def test_system_fields(api, live):
     # 子集断言：1.1.0 起新增 app_version/build_channel/frozen/pid/started_at/uptime_seconds，
     # 后续还可能继续加字段；原有字段必须一直存在。
     assert {"engine_setting", "engine_ready", "device", "onnx_providers",
-            "cpu_workers", "default_dpi", "engine_packs"} <= set(data)
+            "workers", "default_dpi", "engine_packs"} <= set(data)
     # 版本可见性（唯一来源 backend/app/version.py）
     assert isinstance(data["app_version"], str) and re.fullmatch(
         r"\d+\.\d+\.\d+", data["app_version"]
@@ -34,7 +34,7 @@ def test_system_fields(api, live):
     assert isinstance(packs, dict) and {"setting", "chosen", "packs"} <= set(packs)
     assert any(p["id"] == "builtin-cpu" for p in packs["packs"])
     assert isinstance(data["onnx_providers"], list)
-    assert data["cpu_workers"] >= 1
+    assert data["workers"] >= 1
     assert 72 <= data["default_dpi"] <= 1200
 
 
@@ -67,8 +67,9 @@ def test_metrics_queue_depth_is_int(api, live):
 def test_config_get_returns_output_dir(api, live):
     r = api.get(f"{live}/api/config", timeout=10)
     assert r.status_code == 200
-    assert set(r.json()) == {"output_dir"}
+    assert set(r.json()) == {"output_dir", "workers"}
     assert r.json()["output_dir"]
+    assert isinstance(r.json()["workers"], int) and r.json()["workers"] >= 1
 
 
 def test_config_rejects_empty_value(api, live):
@@ -95,6 +96,23 @@ def test_config_roundtrip_restores_original(api, live, tmp_path):
     finally:
         api.post(f"{live}/api/config", json={"output_dir": original}, timeout=10)
     assert api.get(f"{live}/api/config", timeout=10).json()["output_dir"] == original
+
+
+def test_config_workers_roundtrip_restores_original(api, live):
+    """并行线程数可写可读；用例结束必须把服务的设置改回原值。"""
+    original = api.get(f"{live}/api/config", timeout=10).json()["workers"]
+    try:
+        r = api.post(f"{live}/api/config", json={"workers": 2}, timeout=10)
+        assert r.status_code == 200, r.text[:300]
+        assert r.json()["workers"] == 2
+        assert api.get(f"{live}/api/config", timeout=10).json()["workers"] == 2
+        # 越界值 400（中文 detail），且不影响已保存值
+        bad = api.post(f"{live}/api/config", json={"workers": 99}, timeout=10)
+        assert bad.status_code == 400
+        assert api.get(f"{live}/api/config", timeout=10).json()["workers"] == 2
+    finally:
+        api.post(f"{live}/api/config", json={"workers": original}, timeout=10)
+    assert api.get(f"{live}/api/config", timeout=10).json()["workers"] == original
 
 
 def test_config_rejects_unusable_path(api, live):

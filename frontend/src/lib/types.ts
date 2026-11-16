@@ -70,7 +70,8 @@ export interface SystemInfo {
   engine_ready: string
   device: string
   onnx_providers: string[]
-  cpu_workers: number
+  /** 并行 worker 数（分件合并按件、直接合并按组并行；每线程一个引擎实例） */
+  workers: number
   default_dpi: number
   engine_packs?: unknown
 }

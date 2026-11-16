@@ -309,8 +309,8 @@ export function EnginePanel() {
       <div className="text-muted-foreground flex items-center gap-1.5 px-3 py-1.5 text-[11px]">
         <AlertCircle className="size-3 shrink-0" />
         <span className="truncate">
-          运行库装在 <code className="font-mono">data/runtimes/&lt;id&gt;/</code>（升级不覆盖）；切换后
-          下一个任务生效；正在跑的任务不受影响。
+          运行库装在 <code className="font-mono">data/runtimes/&lt;id&gt;/</code>（升级不覆盖）；
+          有任务运行时暂不能切换（等它结束再切），切换后对下一个任务生效。
         </span>
       </div>
     </div>

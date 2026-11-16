@@ -28,10 +28,12 @@ export interface PreviewPaneProps {
   onPageChange: (page: number) => void
   /** 件页数（来自 FileState.pages）：/api/boxes 返回 page_count 时以服务端为准 */
   pageCount?: number
+  /** 任务是否仍在排队/运行：运行中「打包」只会包含已完成的件，先禁用防误归档 */
+  taskActive?: boolean
 }
 
 /** 嵌入式预览：PDF 页面图 + 文本层框叠加 + 分页/缩放工具条（供 ResultsPage 右栏使用） */
-export function PreviewPane({ taskId, file, page, onPageChange, pageCount: pageCountProp }: PreviewPaneProps) {
+export function PreviewPane({ taskId, file, page, onPageChange, pageCount: pageCountProp, taskActive = false }: PreviewPaneProps) {
   const boxRef = useRef<HTMLDivElement>(null)
   const fitRef = useRef(true)
   const [lines, setLines] = useState<BoxLine[]>([])
@@ -205,14 +207,26 @@ export function PreviewPane({ taskId, file, page, onPageChange, pageCount: pageC
             <Download className="size-4" />
             下载
           </a>
-          <a
-            className={cn(buttonVariants({ variant: 'ghost', size: 'xs' }), 'h-6 px-1.5')}
-            href={api.allUrl(taskId)}
-            title="打包下载本任务全部输出"
-          >
-            <PackageOpen className="size-4" />
-            打包
-          </a>
+          {taskActive ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled
+              title="任务还在运行：打包只会包含已完成的件，等结束再打包"
+            >
+              <PackageOpen className="size-4" />
+              打包
+            </Button>
+          ) : (
+            <a
+              className={cn(buttonVariants({ variant: 'ghost', size: 'xs' }), 'h-6 px-1.5')}
+              href={api.allUrl(taskId)}
+              title="打包下载本任务全部输出"
+            >
+              <PackageOpen className="size-4" />
+              打包
+            </a>
+          )}
         </div>
       </div>
 

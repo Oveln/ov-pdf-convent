@@ -19,7 +19,8 @@ CONFIG_FILE = DATA_DIR / "config.json"
 # 随安装包分发的内置包放 ROOT/runtimes；OV_RUNTIME_DIR 可再挂一个外部目录。
 RUNTIME_DIR = Path(os.environ.get("OV_RUNTIME_DIR", DATA_DIR / "runtimes"))
 
-CPU_WORKERS = int(os.environ.get("OV_CPU_WORKERS", "6"))   # 12400F 6P/12T
+#: 并行 worker 数上限（每个 worker 一条线程 + 一个 OCR 引擎实例，防止误配把内存/显存打爆）
+WORKERS_MAX = 16
 DEFAULT_DPI = int(os.environ.get("OV_DEFAULT_DPI", "300"))
 JPEG_QUALITY = int(os.environ.get("OV_JPEG_QUALITY", "80"))
 
@@ -71,8 +72,48 @@ def set_engine_setting(name: str) -> str:
     return str(cfg.get("engine") or "auto")
 
 
+def get_workers() -> int:
+    """并行 worker 数：用户配置（界面里调过）> OV_WORKERS 环境变量 > 4。
+
+    分件合并按「件」、直接合并按「组」、通用转换按「文件」并行；每个 worker
+    线程各持一个 OCR 引擎实例（DML/ONNX 会话不可共享），线程数越多内存/显存
+    占用越高。非法配置一律回退默认，不能把服务拖死。
+    """
+    n = 0
+    raw = _load_user_config().get("workers")
+    if raw is not None:
+        try:
+            n = int(raw)
+        except (TypeError, ValueError):
+            n = 0
+    if n <= 0:
+        try:
+            n = int(os.environ.get("OV_WORKERS") or 0)
+        except ValueError:
+            n = 0
+    if n <= 0:
+        n = 4
+    return max(1, min(WORKERS_MAX, n))
+
+
+def set_workers(n) -> int:
+    """保存并行 worker 数（1–WORKERS_MAX）；非法值抛 ValueError（路由层转 400）。"""
+    if isinstance(n, bool) or not isinstance(n, (int, float, str)):
+        raise ValueError(f"并行线程数必须是 1–{WORKERS_MAX} 的整数，收到：{n!r}")
+    if isinstance(n, float) and not n.is_integer():
+        raise ValueError(f"并行线程数必须是整数，收到：{n!r}")
+    try:
+        val = int(n)
+    except (TypeError, ValueError):
+        raise ValueError(f"并行线程数必须是 1–{WORKERS_MAX} 的整数，收到：{n!r}") from None
+    if val < 1 or val > WORKERS_MAX:
+        raise ValueError(f"并行线程数应在 1–{WORKERS_MAX} 之间，收到：{val}")
+    _save_user_config({"workers": val})
+    return get_workers()
+
+
 def get_output_dir() -> Path:
-    """结果输出目录：用户配置 > 环境变量 > 默认（文档\OV-PDF输出）。"""
+    """结果输出目录：用户配置 > 环境变量 > 默认（文档\\OV-PDF输出）。"""
     cfg = _load_user_config()
     raw = cfg.get("output_dir") or os.environ.get("OV_OUTPUT_DIR") or str(
         Path.home() / "Documents" / "OV-PDF输出"

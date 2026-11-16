@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
   Ban,
@@ -38,9 +38,12 @@ type FilterKey = 'all' | 'active' | 'done'
 const HISTORY_PAGE = 20
 /** 文件·输出列每行最多铺几条，其余折叠为 +N */
 const FILE_ROWS = 4
+/** 行内危险操作（取消/移除）的二次确认窗口：4 秒内再点一次才真的执行（与分件页「停止」同款） */
+const ROW_CONFIRM_MS = 4000
 
 const TYPE_SHORT: Record<string, string> = {
   split_merge: '分件合并',
+  direct_merge: '直接合并',
   image2pdf: '图像 → PDF',
   pdf2png: 'PDF → PNG',
   pdf2jpg: 'PDF → JPG',
@@ -67,17 +70,19 @@ function IconBtn({
   title,
   onClick,
   disabled,
+  variant = 'ghost',
   children,
 }: {
   title: string
   onClick: () => void
   disabled?: boolean
+  variant?: 'ghost' | 'destructive'
   children: ReactNode
 }) {
   return (
     <Button
       size="xs"
-      variant="ghost"
+      variant={variant}
       className="h-[22px] w-[22px] px-0"
       title={title}
       disabled={disabled}
@@ -103,6 +108,9 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
   const [confirm, setConfirm] = useState(false)
   const [purgeFiles, setPurgeFiles] = useState(false)
   const [busy, setBusy] = useState(false)
+  /** 行内二次确认（同一时刻只 arm 一处，后点的覆盖先点的）；4 秒无二次点击自动退出 */
+  const [rowConfirm, setRowConfirm] = useState<{ kind: 'cancel' | 'remove'; id: string } | null>(null)
+  const rowConfirmTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const activeCount = useMemo(() => tasks.filter(isActive).length, [tasks])
   const finishedCount = tasks.length - activeCount
@@ -131,7 +139,34 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
     { key: 'done', label: '已结束', count: finishedCount },
   ]
 
+  /** 第一次点 → 进入确认态（按钮变红、title 提示再点一次）；4 秒内再点同一行同一操作 → 返回 true 并退出确认态 */
+  const hitRowConfirm = (kind: 'cancel' | 'remove', id: string): boolean => {
+    if (rowConfirmTimer.current) {
+      clearTimeout(rowConfirmTimer.current)
+      rowConfirmTimer.current = null
+    }
+    if (rowConfirm?.kind === kind && rowConfirm.id === id) {
+      setRowConfirm(null)
+      return true
+    }
+    setRowConfirm({ kind, id })
+    rowConfirmTimer.current = setTimeout(() => {
+      rowConfirmTimer.current = null
+      setRowConfirm(null)
+    }, ROW_CONFIRM_MS)
+    return false
+  }
+
+  // 卸载时清掉确认定时器，避免对已卸载组件 setState
+  useEffect(
+    () => () => {
+      if (rowConfirmTimer.current) clearTimeout(rowConfirmTimer.current)
+    },
+    [],
+  )
+
   const cancelTask = async (id: string) => {
+    if (!hitRowConfirm('cancel', id)) return
     try {
       await api.cancel(id)
       toast.success('已请求停止：当前批次结束后停止，已产出文件保留（不可续跑）')
@@ -141,6 +176,7 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
   }
 
   const removeTask = async (id: string) => {
+    if (!hitRowConfirm('remove', id)) return
     try {
       await api.deleteTask(id, false)
       onPurged([id])
@@ -278,6 +314,8 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
           const archive = t.archive
           const shown = t.files.slice(0, FILE_ROWS)
           const rest = t.files.length - shown.length
+          const confirmingCancel = rowConfirm?.kind === 'cancel' && rowConfirm.id === t.id
+          const confirmingRemove = rowConfirm?.kind === 'remove' && rowConfirm.id === t.id
           return (
             <tr
               key={t.id}
@@ -367,7 +405,15 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
               <td>
                 <div className="flex items-center justify-end gap-0.5">
                   {active && (
-                    <IconBtn title="取消任务" onClick={() => cancelTask(t.id)}>
+                    <IconBtn
+                      title={
+                        confirmingCancel
+                          ? '再点一次确认取消：当前批次结束后停止，已产出文件保留（不可续跑）'
+                          : '取消任务：当前批次结束后停止，已产出文件保留（不可续跑），需二次确认'
+                      }
+                      variant={confirmingCancel ? 'destructive' : 'ghost'}
+                      onClick={() => cancelTask(t.id)}
+                    >
                       <Ban className="size-3.5" />
                     </IconBtn>
                   )}
@@ -381,13 +427,22 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
                       <FolderOpen className="size-3.5" />
                     </IconBtn>
                   )}
-                  {outs && (
-                    <a href={api.allUrl(t.id)} download title="打包下载全部结果">
-                      <Button size="xs" variant="ghost" className="h-[22px] w-[22px] px-0">
+                  {outs &&
+                    (active ? (
+                      <IconBtn
+                        title="任务还在运行：打包只会包含已完成的件，等结束再打包"
+                        disabled
+                        onClick={() => {}}
+                      >
                         <PackageOpen className="size-3.5" />
-                      </Button>
-                    </a>
-                  )}
+                      </IconBtn>
+                    ) : (
+                      <a href={api.allUrl(t.id)} download title="打包下载全部结果">
+                        <Button size="xs" variant="ghost" className="h-[22px] w-[22px] px-0">
+                          <PackageOpen className="size-3.5" />
+                        </Button>
+                      </a>
+                    ))}
                   {(t.status === 'done' || t.status === 'error') && (
                     <IconBtn title="导出清单（文件名 → 页数）" onClick={() => exportList(t.id)}>
                       <FileSpreadsheet className="size-3.5" />
@@ -399,7 +454,15 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
                     </IconBtn>
                   )}
                   {!active && (
-                    <IconBtn title="从列表移除（不删输出文件）" onClick={() => removeTask(t.id)}>
+                    <IconBtn
+                      title={
+                        confirmingRemove
+                          ? '再点一次确认移除：输出文件保留，结果页也将不再显示该批次'
+                          : '从列表移除（不删输出文件，结果页也将不再显示该批次），需二次确认'
+                      }
+                      variant={confirmingRemove ? 'destructive' : 'ghost'}
+                      onClick={() => removeTask(t.id)}
+                    >
                       <Trash className="size-3.5" />
                     </IconBtn>
                   )}

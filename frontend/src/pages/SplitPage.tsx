@@ -5,6 +5,7 @@ import {
   Download,
   Eye,
   FileSpreadsheet,
+  FolderOpen,
   ListChecks,
   LoaderCircle,
   Play,
@@ -13,14 +14,12 @@ import {
   Scissors,
   Trash,
   Upload,
-  X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 
 import { FolderBar } from '@/components/archive/FolderBar'
 import { GroupTable } from '@/components/archive/GroupTable'
 import { MergeOptionsBar } from '@/components/archive/MergeOptions'
-import { ResultList } from '@/components/archive/ResultList'
 import { SheetSummary } from '@/components/archive/SheetSummary'
 import { SheetTable } from '@/components/archive/SheetTable'
 import { SplitSheetOptions } from '@/components/archive/SplitSheetOptions'
@@ -64,7 +63,7 @@ import type {
   SplitMergeOptions,
   TaskSummary,
 } from '@/lib/types'
-import { STATUS_LABELS, outputExt } from '@/lib/types'
+import { OUTPUT_FORMAT_LABELS, STATUS_LABELS, outputExt } from '@/lib/types'
 import { cn } from 'cn'
 
 /** 批量合并面板：直接合并 / 分件合并（对齐云鼎兰台操作顺序，见 docs/对标与对齐/操作流对齐-云鼎兰台.md §4） */
@@ -176,8 +175,13 @@ export function SplitPage({
   })
 
   /* ---------------- 分件表 ---------------- */
-  const [rows, setRows] = useState<EditableRow[]>(() =>
-    Array.isArray(cached?.rows) ? (cached.rows as EditableRow[]) : [],
+  const initialRows: EditableRow[] = Array.isArray(cached?.rows)
+    ? (cached.rows as EditableRow[])
+    : []
+  const [rows, setRows] = useState<EditableRow[]>(initialRows)
+  /** 分件表可收起：默认「有数据就展开，没数据收起」，用户手动切换后记住选择 */
+  const [sheetOpen, setSheetOpen] = useState<boolean>(() =>
+    typeof cached?.sheetOpen === 'boolean' ? cached.sheetOpen : initialRows.length > 0,
   )
   const [selected, setSelected] = useState<Set<number>>(new Set())
   const [focus, setFocus] = useState<FocusCell | null>(null)
@@ -191,7 +195,8 @@ export function SplitPage({
   const [submitting, setSubmitting] = useState(false)
   const [preview, setPreview] = useState<PreviewResult | null>(null)
   const [previewing, setPreviewing] = useState(false)
-  const [showResults, setShowResults] = useState(false)
+  /** 合并选项默认收起：把版面让给合并清单，需要改参数时再展开 */
+  const [optOpen, setOptOpen] = useState<boolean>(() => cached?.optOpen === true)
   const [dragOver, setDragOver] = useState(false)
   const [confirmStop, setConfirmStop] = useState(false)
 
@@ -222,10 +227,10 @@ export function SplitPage({
   useEffect(() => {
     saveTab(
       'split',
-      { mode, sourceKind, srcFolder, intakeId, scan, rows, extra, opt, taskId },
-      ['mode', 'srcFolder', 'rows', 'extra', 'opt'],
+      { mode, sourceKind, srcFolder, intakeId, scan, rows, extra, opt, taskId, optOpen, sheetOpen },
+      ['mode', 'srcFolder', 'rows', 'extra', 'opt', 'optOpen', 'sheetOpen'],
     )
-  }, [mode, sourceKind, srcFolder, intakeId, scan, rows, extra, opt, taskId])
+  }, [mode, sourceKind, srcFolder, intakeId, scan, rows, extra, opt, taskId, optOpen, sheetOpen])
 
   // 桌面桥是页面加载后才注入的：就绪后切到"桌面模式"（原生对话框 + 路径源）
   useEffect(() => api.onDesktopReady(() => setDesktop(true)), [])
@@ -259,6 +264,8 @@ export function SplitPage({
     sourceKind === 'folder' ? srcFolder.trim().length > 0 : sourceKind === 'intake' && !!intakeId
   const task = useMemo(() => tasks.find((t) => t.id === taskId) ?? null, [tasks, taskId])
   const running = !!task && (task.status === 'running' || task.status === 'queued')
+  /** 路径框已改但还没重新扫描（回车/点「扫描」才提交）：清单/校验/页数还是旧目录的，不能开始 */
+  const sourceStale = sourceKind === 'folder' && (!scan || scan.folder !== srcFolder.trim())
 
   /* ---------------- 分件表校验 ---------------- */
   const runValidate = useCallback(
@@ -323,6 +330,7 @@ export function SplitPage({
       const recalculated = recalcRows(next, totalPages, volumePages)
       rowsRef.current = recalculated
       setRows(recalculated)
+      setPreview(null)
       if (recalculated.length) scheduleValidate()
       else setValidation(null)
     },
@@ -565,6 +573,7 @@ export function SplitPage({
 
   /* ---------------- 分件表操作 ---------------- */
   const editCell = (uid: number, field: SheetField, value: string) => {
+    setPreview(null)
     setRows((prev) => {
       const next = prev.map((r) => {
         if (r.uid !== uid) return r
@@ -607,6 +616,7 @@ export function SplitPage({
     const list = rowsRef.current
     const next = [...list, blankRow(list[list.length - 1])]
     applyRows(next)
+    setSheetOpen(true)
     setFocus({ r: next.length - 1, c: 2 })
   }
 
@@ -640,6 +650,7 @@ export function SplitPage({
     }
     applyRows(autoRows(totalPages))
     setSelected(new Set())
+    setSheetOpen(true)
     toast.success(`已按页流生成 ${totalPages} 件（每页一件，档号待补）`)
   }
 
@@ -649,6 +660,7 @@ export function SplitPage({
       const next = importRows(res.rows ?? [])
       applyRows(next)
       setSelected(new Set())
+      setSheetOpen(true)
       toast.success(`已导入 ${next.length} 行分件表`)
     } catch (e) {
       toast.error(`导入失败：${errText(e)}`)
@@ -717,19 +729,28 @@ export function SplitPage({
   // 分件模式下服务端校验 ok=false（卷页数不足 / 越界 / 重叠等）直接拦截：
   // 后端对「案卷目录页数不足」是 fail-closed（任务失败且不写产物），提前在这里挡住
   const splitInvalid = mode === 'split' && validation?.ok === false
+  // 任务在排队/运行中不允许再点「开始」：再点会原样重跑整批（重复 OCR、重复产物），
+  // 而且页面转跟新任务后，本页「停止」就取消不到旧任务了；
+  // 路径改了没重扫同样不能开始：提交的目录与清单校验的数据不是同一份，会静默产出错页序的档案
   const canStart =
     hasSource &&
     !!scan &&
     scan.files.length > 0 &&
     (mode === 'direct' || rows.length > 0) &&
-    !splitInvalid
+    !splitInvalid &&
+    !running &&
+    !sourceStale
 
   /** 主按钮禁用原因（hover 提示） */
-  const startHint = !hasSource
-    ? '先选择原图像存储文件夹'
-    : !scan || scan.files.length === 0
-      ? '先扫描原图像存储文件夹（没有扫描结果不能开始）'
-      : splitInvalid
+  const startHint = running
+    ? '当前批次正在运行：等它结束或先「停止」，再开始新一批（重复开始会重复整批任务）'
+    : !hasSource
+      ? '先选择原图像存储文件夹'
+      : sourceStale
+        ? '路径已修改但还没重新扫描：先点「扫描」或按回车刷新清单，再开始'
+        : !scan || scan.files.length === 0
+          ? '先扫描原图像存储文件夹（没有扫描结果不能开始）'
+          : splitInvalid
         ? '分件表校验未通过：请处理汇总条里的问题（卷页数不足 / 超出本卷页数 / 重叠等）'
         : mode === 'split' && rows.length === 0
           ? '先导入分件表'
@@ -737,6 +758,16 @@ export function SplitPage({
 
   const submit = async () => {
     if (submitLock.current) return
+    if (running) {
+      toast.error('当前批次正在运行：等它结束或先「停止」，再开始新一批（重复开始会重复整批任务）')
+      return
+    }
+    // 路径框改了但还没重扫：分件表是按旧页流切的，提交新目录会静默产出错页序的档案
+    if (sourceKind === 'folder' && scan?.folder !== srcFolder.trim()) {
+      toast.error('路径已修改但还没重新扫描：正在重新扫描，完成后请核对分件表与清单再点「开始」')
+      void scanFolder(srcFolder.trim())
+      return
+    }
     if (!hasSource) {
       toast.error('请先选择原图像存储文件夹')
       return
@@ -759,11 +790,19 @@ export function SplitPage({
           ? await api.submitFolder(srcFolder.trim(), target, options)
           : await api.submitIntake(intakeId, target, options)
       setTaskId(r.task_id)
-      setShowResults(true)
-      toast.success(`已开始${mode === 'direct' ? '直接合并' : '分件合并'}：${r.task_id}`, {
-        action: { label: '任务队列', onClick: () => onSubmitted(r.task_id) },
-        duration: 8000,
-      })
+      // 不再弹「本次结果」面板：合并清单本身就是逐行状态视图（任务进度实时回填到每行）
+      if (r.deduped) {
+        // 后端幂等去重命中：同指纹批次已在排队/运行，直接转跟既有任务
+        toast.info(`该批次已在运行（${r.task_id}），未重复提交`, {
+          action: { label: '任务队列', onClick: () => onSubmitted(r.task_id) },
+          duration: 8000,
+        })
+      } else {
+        toast.success(`已开始${mode === 'direct' ? '直接合并' : '分件合并'}：${r.task_id}`, {
+          action: { label: '任务队列', onClick: () => onSubmitted(r.task_id) },
+          duration: 8000,
+        })
+      }
     } catch (e) {
       toast.error(`提交失败：${errText(e)}`)
     } finally {
@@ -800,13 +839,6 @@ export function SplitPage({
     }
     setConfirmStop(false)
     void stopTask()
-  }
-
-  const endTask = () => {
-    setTaskId('')
-    setPreview(null)
-    setShowResults(false)
-    toast.success('已结束当前面板（输出文件未删除）')
   }
 
   const exportLog = async () => {
@@ -877,7 +909,9 @@ export function SplitPage({
     let base: PanelRow[] =
       mode === 'direct' ? directRows(scan?.folders ?? [], ro) : sheetRows(rows, files, ro)
     if (preview) base = overlayPreview(base, preview.groups)
-    if (task && task.files.length > 0) {
+    // 任务状态只回填到与提交时同形状的清单：行数对不上说明用户已改表/换源，
+    // 旧状态按下标贴会错位（新行显示上一任务的已完成/失败）
+    if (task && task.files.length > 0 && task.files.length === base.length) {
       base = base.map((r, i) => {
         const f = task.files[i]
         if (!f) return r
@@ -906,6 +940,37 @@ export function SplitPage({
     }),
     [validation, localStats],
   )
+
+  /** 选项区收起时，段头摘要要让用户不用展开就知道当前参数 */
+  const optSummary = useMemo(() => {
+    const parts: string[] = [OUTPUT_FORMAT_LABELS[opt.output_format]]
+    if (mode === 'split') {
+      parts.push(extra.layout === 'by_volume' ? '按案卷分目录' : '平铺')
+      parts.push(`命名 ${extra.namePattern.trim() || NAME_PATTERN_DEFAULT}`)
+    } else {
+      if (opt.keep_structure) parts.push('保持结构')
+      if (opt.prefix_folders) parts.push('加文件夹名前缀')
+    }
+    if (opt.auto_rotate !== false) parts.push('自动转正')
+    if (opt.rotate_deg) parts.push(`转 ${opt.rotate_deg}°`)
+    if (opt.skip_existing) parts.push('跳过已存在')
+    if (opt.overwrite) parts.push('覆盖')
+    if (opt.export_meta) parts.push('元数据')
+    return parts.join(' · ')
+  }, [mode, opt, extra])
+
+  /** 分件表段头摘要：收起时校验结论也要一眼可见（详细数字在展开后的汇总条里） */
+  const sheetStat = useMemo(() => {
+    const base = `${rows.length} 件 · ${volumeCount(rows)} 卷`
+    if (rows.length === 0) return base
+    if (validating) return `${base} · 校验中`
+    if (validation?.ok === true) return `${base} · 校验通过`
+    if (validation?.ok === false) {
+      const bad = rows.filter((r) => r.issues.length > 0).length
+      return `${base} · 校验未通过${bad > 0 ? `（${bad} 行待处理）` : ''}`
+    }
+    return `${base} · 本地预统计`
+  }, [rows, validation, validating])
 
   const sourceHint = scan
     ? `${fileCount} 个文件 · ${totalPages} 页 · ${scan.folders.length} 个目录`
@@ -983,10 +1048,6 @@ export function SplitPage({
               <Ban className="size-4" />
               {confirmStop ? '确认停止' : '停止'}
             </Button>
-            <Button size="xs" variant="ghost" disabled={!taskId} onClick={endTask}>
-              <X className="size-4" />
-              结束
-            </Button>
             <Button
               size="xs"
               variant="ghost"
@@ -1019,7 +1080,10 @@ export function SplitPage({
             size="xs"
             variant={mode === 'direct' ? 'default' : 'ghost'}
             className="h-5 px-2 text-[11px]"
-            onClick={() => setMode('direct')}
+            onClick={() => {
+              setMode('direct')
+              setPreview(null)
+            }}
           >
             直接合并
           </Button>
@@ -1027,7 +1091,10 @@ export function SplitPage({
             size="xs"
             variant={mode === 'split' ? 'default' : 'ghost'}
             className="h-5 px-2 text-[11px]"
-            onClick={() => setMode('split')}
+            onClick={() => {
+              setMode('split')
+              setPreview(null)
+            }}
           >
             分件合并
           </Button>
@@ -1042,6 +1109,11 @@ export function SplitPage({
         sourceHint={sourceHint}
         onSourceChange={onSourceChange}
         onSourceCommit={onSourceCommit}
+        onScan={() => {
+          // 「扫描」按钮强制重扫（含同目录）：目录里新添/删除了文件也能刷新统计
+          const f = srcFolder.trim()
+          if (f) void scanFolder(f)
+        }}
         onPickSource={() => void pickSource()}
         scanning={scanning}
         output={outFolder}
@@ -1051,18 +1123,33 @@ export function SplitPage({
         desktop={desktop}
       />
 
-      <MergeOptionsBar
-        mode={mode}
-        value={opt}
-        onChange={(patch) => setOpt((s) => ({ ...s, ...patch }))}
-      />
-
-      {mode === 'split' && (
-        <SplitSheetOptions
-          value={extra}
-          onChange={(patch) => setExtra((s) => ({ ...s, ...patch }))}
+      {/* 合并选项可收起：默认收起把版面让给合并清单；段头摘要显示当前关键参数 */}
+      <Section
+        title="合并选项"
+        summary={optSummary}
+        collapsible
+        open={optOpen}
+        onOpenChange={setOptOpen}
+        className="shrink-0 border-b"
+      >
+        <MergeOptionsBar
+          mode={mode}
+          value={opt}
+          onChange={(patch) => {
+            setOpt((s) => ({ ...s, ...patch }))
+            setPreview(null)
+          }}
         />
-      )}
+        {mode === 'split' && (
+          <SplitSheetOptions
+            value={extra}
+            onChange={(patch) => {
+              setExtra((s) => ({ ...s, ...patch }))
+              setPreview(null)
+            }}
+          />
+        )}
+      </Section>
 
       <Section
         title="合并清单"
@@ -1091,8 +1178,11 @@ export function SplitPage({
       {mode === 'split' && (
         <Section
           title="分件表"
-          /* 汇总细节由下方 SheetSummary 承担，这里只留短摘要，别把「共 N 页 · 已覆盖 N 页」说两遍 */
-          summary={`${rows.length} 件 · ${volumeCount(rows)} 卷`}
+          /* 汇总细节由下方 SheetSummary 承担，段头只留短摘要；收起时校验结论也要可见（sheetStat） */
+          summary={sheetStat}
+          collapsible
+          open={sheetOpen}
+          onOpenChange={setSheetOpen}
           actions={
             <>
               <Button size="xs" variant="ghost" onClick={() => sheetInputRef.current?.click()}>
@@ -1138,7 +1228,7 @@ export function SplitPage({
               </Button>
             </>
           }
-          className="h-[30%] min-h-[150px] shrink-0 border-b"
+          className={cn('shrink-0 border-b', sheetOpen && 'h-[30%] min-h-[150px]')}
         >
           <SheetSummary
             totalPages={totalPages}
@@ -1169,27 +1259,10 @@ export function SplitPage({
         </Section>
       )}
 
-      {showResults && task && (
-        <Section
-          title="本次结果"
-          summary={`${task.id} · ${STATUS_LABELS[task.status] ?? task.status} · ${
-            task.archive
-              ? `${task.archive.items} 件 / ${task.archive.volumes} 卷 / ${task.archive.pages} 页`
-              : `${task.files.length} 件 / ${task.pages_total} 页`
-          }`}
-          actions={
-            <Button size="xs" variant="ghost" onClick={() => onOpenResults(task.id)}>
-              <Eye className="size-4" />
-              在结果页预览
-            </Button>
-          }
-          className="h-[24%] max-h-[220px] min-h-[120px] shrink-0 border-b"
-        >
-          <ResultList task={task} onOpenResults={onOpenResults} />
-        </Section>
-      )}
-
-      <div className="flex h-6 shrink-0 items-center gap-2 border-t bg-card px-2 text-[11px]">
+      <div
+        data-slot="page-footer"
+        className="flex h-6 shrink-0 items-center gap-2 border-t bg-card px-2 text-[11px]"
+      >
         <span className="num">共 {fileCount} 个文件</span>
         <span className="text-border">·</span>
         <span className="num">{totalPages} 页</span>
@@ -1207,12 +1280,25 @@ export function SplitPage({
               任务 {task.id} · {STATUS_LABELS[task.status] ?? task.status}
             </span>
           )}
+          {task && (
+            <Button
+              size="xs"
+              variant="ghost"
+              className="h-5 px-1.5"
+              title="打开本次任务的输出文件夹"
+              onClick={() => api.openFolder(task.id).catch(() => toast.error('打开文件夹失败'))}
+            >
+              <FolderOpen className="size-4" />
+              打开文件夹
+            </Button>
+          )}
           <Button
             size="xs"
             variant="ghost"
             className="h-5 px-1.5"
             disabled={!task}
-            onClick={() => setShowResults((v) => !v)}
+            title="在「结果与预览」页查看本次任务的产物"
+            onClick={() => onOpenResults(taskId || undefined)}
           >
             <ListChecks className="size-4" />
             结果

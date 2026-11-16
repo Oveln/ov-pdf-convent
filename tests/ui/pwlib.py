@@ -413,6 +413,49 @@ def section_text(page: Page, title: str) -> str:
     return section(page, title).inner_text()
 
 
+def open_section(page: Page, title: str, want: bool = True) -> None:
+    """展开（默认）或收起可折叠分区：点段头切换；非折叠分区直接返回。"""
+    sec = section(page, title).first
+    if sec.count() == 0:
+        return
+    state = sec.get_attribute('data-state')
+    if state is None or (state == 'open') == want:
+        return
+    sec.locator('div').first.click()
+    page.wait_for_timeout(250)
+    after = sec.get_attribute('data-state')
+    eq(after, 'open' if want else 'closed', f'分区「{title}」切换后状态')
+
+
+def footer_task_id(page: Page, timeout: int = 15_000) -> str:
+    """从分件/转换页底部状态栏的「任务 <id> · <状态>」行取当前任务 id。"""
+    bar = page.locator('main [data-slot="page-footer"]')
+    deadline = time.time() + timeout / 1000
+    last = ''
+    while time.time() < deadline:
+        last = bar.inner_text()
+        m = re.search(r'([0-9a-f]{12}) ·', last)
+        if m:
+            return m.group(1)
+        time.sleep(0.15)
+    raise CheckFail(f'底部状态栏没有「任务 id · 状态」行，最后文本 {last!r}')
+
+
+def row_action(row: Locator, kind: str) -> Locator:
+    """任务行内危险操作（取消/移除）的按钮定位：同时匹配确认前与确认态两种 title。"""
+    titles = {
+        'cancel': ('取消任务', '再点一次确认取消'),
+        'remove': ('从列表移除', '再点一次确认移除'),
+    }[kind]
+    return row.locator(f'button[title^="{titles[0]}"], button[title^="{titles[1]}"]').first
+
+
+def confirm_click(btn: Locator) -> None:
+    """行内二次确认操作：4 秒窗口内连点两次才真正执行（与「停止」同款交互）。"""
+    btn.click()
+    btn.click(timeout=4_000)
+
+
 def dtable_rows(page: Page) -> Locator:
     """当前页第一个密集表格的数据行（任务页 / 结果页用）。"""
     return page.locator('main table.dt tbody tr')
