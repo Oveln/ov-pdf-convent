@@ -75,8 +75,7 @@ _PROCESS_START_TS = time.time()
 def system():
     """健康检查 + 版本可见性：界面状态栏、交付验收、排障都靠它。
 
-    版本号唯一来源是 ``backend/app/version.py`` 的 ``APP_VERSION``（构建时还会与
-    ``desktop/setup.iss`` 的 MyAppVersion 交叉校验）。
+    版本号唯一来源是 ``backend/app/version.py`` 的 ``APP_VERSION``。
     """
     try:
         import onnxruntime as ort

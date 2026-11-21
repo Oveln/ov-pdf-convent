@@ -1,7 +1,7 @@
 # frontend —— 前端（React + TypeScript + Vite）
 
 界面源码：`src/`（`pages/` 页面、`components/` 组件、`lib/` API 与类型）。
-构建产物 `dist/` **由后端直接托管**（生产模式），也是打 `release/` 交付包时前端那一步的输入。
+构建产物 `dist/` 由后端直接托管（浏览器版），也是 Electron 桌面交付的前端输入。
 
 ## 常用命令
 
@@ -15,10 +15,10 @@ pnpm lint        # oxlint
 ## 说明
 
 - 构建目标是「老浏览器也能开」：`browserslist`（chrome/edge/firefox 90+、safari 14+）+ `lightningcss` 降级（oklch→rgb、展开 `@layer`）。
-- 生产/交付构建不建议手敲命令，用仓库根目录的一条命令统一出包：
+- 生产/交付构建用仓库根目录的一条命令统一出包（Electron 便携版）：
 
 ```powershell
-backend\.venv\Scripts\python.exe desktop\build_release.py
+pnpm electron:build
 ```
 
 - 更完整的架构、接口与运行说明见**仓库根目录的 [README.md](../README.md)**。

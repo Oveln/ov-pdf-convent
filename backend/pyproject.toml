@@ -23,6 +23,4 @@ package = false
 [dependency-groups]
 dev = [
     "pyinstaller>=6.22.3",
-    "pystray>=0.19.5",
-    "pywebview>=6.2.1",
 ]

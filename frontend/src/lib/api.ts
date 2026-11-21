@@ -345,51 +345,42 @@ export const api = {
     return fetch('/api/tasks', { method: 'POST', body: fd }).then(j)
   },
 
-  /**
-   * 选本机文件夹：桌面窗口优先 Electron、兼容 pywebview 原生对话框，浏览器模式返回 '' 由调用方退化上传。
-   */
+  /** 选本机文件夹：桌面窗口走 Electron 原生对话框；浏览器模式返回 '' 由调用方退化上传 */
   pickFolder: async (initial = ''): Promise<string> => {
     const desktop = typeof window !== 'undefined' ? window.ovDesktop : undefined
-    const legacy = typeof window !== 'undefined' ? window.pywebview?.api : undefined
-    if (!desktop?.pickFolder && !legacy?.pick_folder) return ''
+    if (!desktop?.pickFolder) return ''
     try {
-      const p = desktop?.pickFolder ? await desktop.pickFolder(initial) : await legacy!.pick_folder(initial)
+      const p = await desktop.pickFolder(initial)
       return typeof p === 'string' ? p : ''
     } catch {
       return ''
     }
   },
 
-  /** 选本机文件（Excel 等）：桌面窗口走原生对话框，浏览器模式返回 '' */
+  /** 选本机文件（Excel 等）：桌面窗口走 Electron 原生对话框，浏览器模式返回 '' */
   pickFile: async (types: string[] = ['Excel 文件 (*.xlsx)']): Promise<string> => {
     const desktop = typeof window !== 'undefined' ? window.ovDesktop : undefined
-    const legacy = typeof window !== 'undefined' ? window.pywebview?.api : undefined
-    if (!desktop?.pickFile && !legacy?.pick_file) return ''
+    if (!desktop?.pickFile) return ''
     try {
-      const p = desktop?.pickFile ? await desktop.pickFile(types) : await legacy!.pick_file!(types)
+      const p = await desktop.pickFile(types)
       return typeof p === 'string' ? p : ''
     } catch {
       return ''
     }
   },
 
-  /** 是否运行在桌面窗口（Electron 或 pywebview 桥可用） */
+  /** 是否运行在桌面窗口（Electron 桥已注入） */
   isDesktop: (): boolean =>
-    typeof window !== 'undefined' && !!(window.ovDesktop?.pickFolder || window.pywebview?.api?.pick_folder),
+    typeof window !== 'undefined' && !!window.ovDesktop?.pickFolder,
 
   /**
-   * 桌面桥就绪回调。pywebview 的 `window.pywebview` 是**页面加载之后**才注入的，
-   * 挂载时直接检查会误判成浏览器模式（表现为路径旁一直标"浏览器模式"、走上传分支）。
+   * 桌面桥就绪回调。Electron 的 preload 在页面脚本执行前注入 `window.ovDesktop`，
+   * 挂载时即可判定；浏览器模式不触发回调，返回空退订函数。
    */
   onDesktopReady: (cb: () => void): (() => void) => {
     if (typeof window === 'undefined') return () => {}
-    if (window.ovDesktop?.pickFolder || window.pywebview?.api?.pick_folder) {
-      cb()
-      return () => {}
-    }
-    const handler = () => cb()
-    window.addEventListener('pywebviewready', handler)
-    return () => window.removeEventListener('pywebviewready', handler)
+    if (window.ovDesktop?.pickFolder) cb()
+    return () => {}
   },
 }
 

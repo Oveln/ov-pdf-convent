@@ -335,17 +335,3 @@ export const MERGE_STATUS_LABELS: Record<string, string> = {
   cancelled: '已取消',
 }
 
-/** pywebview 桌面桥（desktop/launcher.py 暴露的 js_api） */
-export interface DesktopBridge {
-  pick_folder(initial?: string): Promise<string>
-  pick_file?(fileTypes?: string[]): Promise<string>
-  open_path?(path: string): Promise<boolean>
-  app_info?(): Promise<Record<string, string>>
-}
-
-declare global {
-  interface Window {
-    pywebview?: { api?: DesktopBridge }
-  }
-}
-

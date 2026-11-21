@@ -315,16 +315,15 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
               </li>
               <li>
                 <b>运行日志</b>：<Code>{desktopInfo?.logDir ?? 'logs'}</Code> —— <Code>app.log</Code>（启动与运行日志）、
-                <Code>crash.log</Code>（崩溃信息，双击没反应时先看它）、<Code>diagnose.txt</Code>（自检报告，
-                运行「诊断.bat」或 <Code>OV双层PDF转换器.exe --diagnose</Code> 生成）。
+                <Code>crash.log</Code>（崩溃信息，双击没反应时先看它）。
               </li>
               <li>
                 <b>单个任务的日志</b>：任务队列行右侧「导出运行日志」按钮（失败任务的最后几行通常就是失败原因）；
                 分件合并 / 通用转换的「文件操作」中也有「导出日志」。
               </li>
               <li>
-                排障顺序：先看 <Code>app.log</Code> / <Code>crash.log</Code> → 跑一次「诊断.bat」→ 仍解决不了，
-                把整个 <Code>logs\</Code> 文件夹打包发给技术支持（里面不含档案原文）。
+                排障顺序：先看 <Code>app.log</Code> / <Code>crash.log</Code> → 用「启动-浏览器版.bat」确认服务是否正常 →
+                仍解决不了，把整个 <Code>logs\</Code> 文件夹打包发给技术支持（里面不含档案原文）。
               </li>
             </UL>
           </section>
@@ -335,15 +334,15 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
             <P className="font-medium">双击没反应 / 窗口一闪就没？</P>
             <P>
               先把整个程序文件夹加入杀毒软件信任（首次启动被拦截最常见），再看程序目录
-              <Code>logs\app.log</Code> 与 <Code>logs\crash.log</Code>；仍打不开就运行「诊断.bat」，
-              把 <Code>logs\diagnose.txt</Code> 发给技术支持。
+              <Code>logs\app.log</Code> 与 <Code>logs\crash.log</Code>；仍打不开就把整个
+              <Code>logs\</Code> 文件夹发给技术支持。
             </P>
 
-            <P className="mt-2 font-medium">提示缺少 _internal 或某些文件？</P>
+            <P className="mt-2 font-medium">提示缺少文件或启动报错？</P>
             <P>
-              多半是压缩包没解压完就被运行（或只拷了 exe）。<b>绿色版要先完整解压到一个文件夹再双击 exe</b>，
-              程序目录里必须同时有 <Code>_internal\</Code>、<Code>OV双层PDF转换器.exe</Code>；
-              安装版则重新运行安装包修复一次即可。
+              多半是目录版没拷完整（只拷了 exe）。目录版必须<b>整个文件夹一起拷贝</b>，
+              程序目录里要同时有 <Code>OV-Workbench.exe</Code> 与 <Code>resources\</Code> 等内容；
+              单文件版首次启动要自解压，稍等即可。
             </P>
 
             <P className="mt-2 font-medium">任务失败，怎么知道原因？</P>

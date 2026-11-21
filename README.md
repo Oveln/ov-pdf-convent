@@ -2,9 +2,9 @@
 
 TIFF / PNG / JPG / 双层 PDF（可搜索 PDF）互转，**外加档案场景的分件合并**。本地 Web 工具，批量处理、流水线架构，面向非技术用户（应用内含使用帮助与《[用户操作手册](docs/手册/用户操作手册.md)》）。
 
-**当前交付版本：1.2.3（Windows 10/11 64 位）**。交付物为安装包或绿色版压缩包，解压/安装即用、无需联网。
-交付状态、产物校验与验收证据见 [`docs/交付/`](docs/交付/README.md)；更新/回滚与交付包逐文件说明见
-[`docs/交付/交付包目录说明.md`](docs/交付/交付包目录说明.md)。
+**当前版本：1.2.3（Windows 10/11 64 位）**。桌面交付物为 Electron 便携版（`pnpm electron:build` 产出，见
+[构建交付包](#构建交付包electron-便携版)）。旧 pywebview 安装包/绿色包为 1.2.3 及以前的历史交付，
+相应构建管线已于 2026-11-21 移除；交付状态与验收证据见 [`docs/交付/`](docs/交付/README.md)。
 
 ## Electron 工作台重写（源码版本）
 
@@ -36,16 +36,18 @@ TIFF / PNG / JPG / 双层 PDF（可搜索 PDF）互转，**外加档案场景的
 - **其余方向不变**：图像 → PDF、PDF → TIFF、PNG → TIFF、直接合并、分件合并的落盘规则都保持原样；1.1.0 及更早任务的旧产物仍可正常预览/下载。
 - 这样改是为了与分件合并「一件一个名字、按件/按卷分目录」的组织方式对称，不再给每页套一层文件名前缀。
 
-## 三个入口
+## 两个入口
 
 | 入口 | 适合谁 | 怎么用 |
 |---|---|---|
-| **源码方式** | 开发 / 维护 / 排障 | 双击根目录 **`启动.bat`**（Electron 桌面窗口）或 **`启动-浏览器版.bat`**（浏览器打开 `http://127.0.0.1:8000`）。首次运行自动装运行环境（需联网、需先装 [uv](https://docs.astral.sh/uv/)），之后离线可用 |
-| **绿色版** | 客户现场、不想装 | 把 **`release\green\OV双层PDF转换器\` 整个目录**拷到目标机器（onedir 包，exe 不能单独拷），双击根目录 **`启动-绿色版.bat`** 或目录内 `OV双层PDF转换器.exe`；分发用 `release\green\OV双层PDF转换器_1.2.3.zip`，解压即用 |
-| **安装包** | 正式分发 | 运行 `release\installer\OV双层PDF转换器_Setup_1.2.3.exe`，简体中文向导，按用户装到 `%LOCALAPPDATA%\Programs`，免管理员/UAC；同 AppId 新版覆盖升级 |
+| **Electron 工作台**（源码方式） | 开发 / 维护 / 日常使用 | 双击根目录 **`启动.bat`**（= `pnpm electron:dev`：构建前端 → 启动 Electron 桌面窗口，自动拉起 Python 后端）。前置：Node.js + pnpm + 后端虚拟环境（见[快速开始](#快速开始)） |
+| **浏览器版** | 排障 / 不装 Electron | 双击 **`启动-浏览器版.bat`**（浏览器打开 `http://127.0.0.1:8000`），或手动 `uvicorn`（见[运行](#运行)） |
 
+macOS / Linux 用根目录的 `start.sh` / `start-browser.sh`（见[快速开始](#快速开始)）。
 
-macOS / Linux 用根目录的 `start.sh` / `start-browser.sh` / `diagnose.sh`（见[快速开始](#快速开始)）。
+> 旧 pywebview 绿色版 / Inno 安装包（1.2.3 及以前）已停止构建：`desktop/launcher.py`、
+> `build_release.py`、`setup.iss`、`启动-绿色版.bat`、`诊断.bat` 等已删除，
+> 历史版本可从 git 历史恢复（移除前最后一个提交：`1c529d7`）。
 
 ## 目录地图
 
@@ -57,15 +59,15 @@ macOS / Linux 用根目录的 `start.sh` / `start-browser.sh` / `diagnose.sh`（
 | `backend/data/` | **运行时数据**：`config.json`（用户设置）、已装引擎包、输入暂存与输出、样张、测试产物 | ❌ 不入库（gitignore），可再生 |
 | `frontend/` | React + Vite 前端源码 | ✅ 入库 |
 | `frontend/dist/` | 前端构建产物（由后端单端口托管） | ❌ 可再生（`pnpm build` / 受限环境 `pnpm run build:native`） |
-| `desktop/` | 桌面形态：`launcher.py`（平台感知启动器、`--version` / `--diagnose` / `--server-only`）、`ov-pdf-convert.spec`、`setup.iss`、`build_release.py`、图标、简体中文安装器语言文件 | ✅ 入库 |
-| `desktop/languages/` | 安装器简体中文语言文件（随源码分发，避免依赖本机 Inno Setup 安装目录） | ✅ 入库 |
-| `tests/backend/` `tests/ui/` `tests/delivery/` | pytest 后端测试、Playwright 模拟点击测试、交付包独立验收脚本 | ✅ 入库（`tests/.artifacts/` 除外） |
+| `electron/` | Electron 主进程源码：窗口/安全策略/后端侧车托管/偏好持久化 + `preload` 窄桥 | ✅ 入库 |
+| `scripts/` | Electron 开发 / 冒烟 / 构建编排脚本（`electron-*.mjs`） | ✅ 入库 |
+| `desktop/` | Electron 后端侧车：`backend_server.py`（托管/就绪握手/退出协议）、`backend-server.spec`（PyInstaller 冻结）、图标 | ✅ 入库 |
+| `tests/backend/` `tests/ui/` `tests/electron/` | pytest 后端测试、Playwright 模拟点击测试、Electron 桌面测试（Node + 安全 pytest） | ✅ 入库（`tests/.artifacts/` 除外） |
 | `docs/` | 全部文档，索引见 [`docs/README.md`](docs/README.md)；截图在 `docs/img/` | ✅ 入库 |
-| `docs/交付/` | **交付文档**：项目现状与架构（图+表）、交付包目录说明/更新机制、交付验收报告 | ✅ 入库 |
+| `docs/交付/` | **交付文档**：项目现状与架构（图+表）、交付验收报告 | ✅ 入库 |
 
-| `build/` | **构建中间产物**（PyInstaller work 目录等，`build_release.py` 自动生成） | ❌ 不入库，可再生 |
-| `release/` | **交付包**：`installer/` 安装包、`green/` 绿色版目录与 zip | ❌ 不入库，由 `build_release.py` 生成 |
-| `logs/` | 源码模式运行日志（`app.log` / `crash.log` / `diagnose.txt`，首次排障时生成） | ❌ 不入库 |
+| `build/` | **构建产物**（electron-builder 输出 `build/electron-dist/` 等） | ❌ 不入库，`pnpm electron:build` 可再生 |
+| `logs/` | 源码模式运行日志（首次排障时生成） | ❌ 不入库 |
 | 根 `启动*.bat`、`*.sh` | 双平台启动入口（Windows 双击即用；POSIX 用 `bash`） | ✅ 入库 |
 | 根 `README.md` | 本文件：唯一的项目总览与导航 | ✅ 入库 |
 
@@ -75,21 +77,21 @@ macOS / Linux 用根目录的 `start.sh` / `start-browser.sh` / `diagnose.sh`（
 
 ### Windows
 
-1. 装 [uv](https://docs.astral.sh/uv/)（源码方式需要；绿色版/安装包不需要）。
-2. 双击 **`启动.bat`**：独立窗口，自动起服务、无浏览器地址栏（首次会 `uv sync` 下载依赖，稍慢）。
-3. 打不开时双击 **`诊断.bat`**，把弹窗内容或 `logs\diagnose.txt` 发回（探测顺序：绿色版 → 已安装版 → 源码方式）。
+1. 装 [uv](https://docs.astral.sh/uv/)（后端依赖）、[Node.js](https://nodejs.org/) 与 [pnpm](https://pnpm.io/)（Electron 外壳与前端构建）。
+2. 双击 **`启动.bat`**：Electron 桌面窗口，自动构建前端并拉起 Python 后端（首次 `uv sync` + `pnpm install`，稍慢）。
+3. 打不开时先试 `启动-浏览器版.bat` 区分是后端还是外壳问题；Electron 数据/日志位置见
+   [Electron 工作台说明](docs/手册/Electron工作台.md)。
 
 ### macOS / Linux
 
 ```bash
-bash start.sh          # 源码方式：起服务并尽量打开窗口（见下方平台说明）
+bash start.sh          # Electron 工作台（需 Node.js + pnpm；首次自动装依赖）
 bash start-browser.sh  # 浏览器版：http://127.0.0.1:8000（OV_PORT 可改端口）
-bash diagnose.sh       # 诊断：环境/端口/依赖导入情况写入 logs/diagnose.txt
 ```
 
 - 前置：安装 [uv](https://docs.astral.sh/uv/)；首次运行会 `uv sync` 拉取 CPython 3.12 与依赖（需联网）。
-- **平台说明（重要）**：POSIX 入口**未在 macOS/Linux 实机验证**。桌面启动器 `desktop/launcher.py` 已经是平台感知的（注册表 / 托盘 / WebView 均为延迟导入，`sys.platform != "win32"` 有分支）；但**原生窗口目前只在 Windows 用 WebView2**，macOS/Linux 上会自动降级为默认浏览器打开，不会崩。绿色版与安装包目前**只在 Windows 构建**。
-- Linux 若窗口方案要真原生窗口，需要 GTK/WebKitGTK 与 pywebview 的 Linux 后端；当前未接入，属于已知边界。
+- **平台说明（重要）**：POSIX 入口**未在 macOS/Linux 实机验证**；Electron 与浏览器版理论上跨平台，
+  原生窗口行为以 Windows 为准，交付目前只有 Windows 构建。
 
 ## 两个核心场景
 
@@ -143,7 +145,7 @@ raster(Pillow) → ocr(rapidocr PP-OCRv6 · 可插拔引擎包，默认 CPU) →
 - **转换方向**：`split_merge`（分件合并）、`direct_merge`（直接合并）、`image2pdf`、`pdf2png`、`pdf2jpg`、`pdf2tiff`、`tiff2png`、`png2tiff`
 - **方向处理**：`EXIF/TIFF Orientation` 标签转正；整页侧躺 90/270 时**产物页面方向不变**，只把图转正去 OCR，再用 `unrotate_point` 把文字锚点映射回原图、以 `insert_text(rotate=deg)` 写成旋转文本（文字认对、位置对准真实字形，见 `core/orient.py` + `core/searchable.py`）；`pdf2png/pdf2jpg/pdf2tiff` 快路径按页面 `/Rotate` 转回显示方向。开关：`auto_rotate`（默认开）、`rotate_deg`（人工改产物方向 0/90/180/270）
 - **双层 PDF**：图像层（黑白→PNG/Flate，灰彩→JPEG）+ 不可见 OCR 文本层（词级定位写入，选中/复制区域与可见文字对齐）
-- **路径式输入**：`POST /api/scan` 直接扫本机目录（不复制、不上传），`source_folder` 提交任务；桌面窗口用 pywebview 原生对话框选路径，浏览器模式退化为上传
+- **路径式输入**：`POST /api/scan` 直接扫本机目录（不复制、不上传），`source_folder` 提交任务；桌面窗口用 Electron 原生对话框选路径，浏览器模式退化为上传
 - **分件合并**：`PageStream` 按全局页号随机取页（一次只驻留一件的像素，200 页批量不爆内存）→ 逐件 OCR + 组装 → 案卷目录归档 → 卷合并（带件级书签）→ 卷内目录 xlsx
 - **直接合并**：按目录分组，末层文件夹名 = 完全档号；支持保持结构 / 前缀+连接符 / 跳过 / 覆盖 / 生成元数据
 - **预览（dry-run）**：`POST /api/tasks/preview` 只算分组与页数、不写盘不 OCR，与真跑共用同一套规划函数
@@ -153,60 +155,40 @@ raster(Pillow) → ocr(rapidocr PP-OCRv6 · 可插拔引擎包，默认 CPU) →
 - **PDF→图像**：优先直抽内嵌原图（零重采样快路径），否则按 DPI 渲染
 - **多页 TIFF**：全黑白存 CCITT G4，否则 LZW；逐页出图（PDF→PNG/JPG、TIFF→PNG）默认一个源文件一个同名文件夹（`<原文件名>/p001.png`…），勾「压缩成 ZIP」才打 zip 包（`zip_output`，包内同样是 `<原文件名>/p001.png`…）
 
-## 构建交付包
+## 构建交付包（Electron 便携版）
 
-一条命令出全套交付包（前端 → PyInstaller → 绿色版 zip → Inno 安装包）：
-
-```powershell
-cd backend
-uv sync                                                   # 首次：Python 3.12 + 全部依赖（含 dev：pyinstaller / pystray）
-.\.venv\Scripts\python.exe ..\desktop\build_release.py    # 一条命令，产物见 release/
-```
-
-分段开关（只重跑变化的一段，省时间）：
+一条命令出 Windows 便携版（前端构建 → PyInstaller 冻结后端 → electron-builder 打包）：
 
 ```powershell
-.\.venv\Scripts\python.exe ..\desktop\build_release.py --skip-frontend    # 前端 dist 已最新：跳过 pnpm build
-.\.venv\Scripts\python.exe ..\desktop\build_release.py --skip-app         # 应用包没变：跳过 PyInstaller
-.\.venv\Scripts\python.exe ..\desktop\build_release.py --skip-installer   # 只出绿色版目录 + zip，不打安装包
+pnpm install && pnpm --dir frontend install   # 首次
+pnpm electron:build                           # 产物在 build/electron-dist/
 ```
 
-产物（均在 `release/`，不入库）：
+产物（不入库）：
 
-- `release\green\OV双层PDF转换器\` —— 绿色版 onedir 文件夹（**整个目录一起用**，含 `_internal`、`使用说明-先读我.txt`、`交付包目录说明.md`）
-- `release\green\OV双层PDF转换器_1.2.3.zip` —— 绿色版压缩包（解压即用）
-- `release\installer\OV双层PDF转换器_Setup_1.2.3.exe` —— **安装包（分发用，简体中文向导）**
-- `release\README.md` —— 交付说明（由 `desktop/README-release.md` 模板 + 本次构建真实数据生成）
+- `build\electron-dist\win-unpacked\` —— **目录版（推荐分发形态）**：整个目录一起拷贝，双击 `OV-Workbench.exe`；
+- `build\electron-dist\OV-Workbench-<版本>-electron-x64.exe` —— 单文件便携版（自解压后运行，首次启动稍慢）。
 
 依赖与约定：
 
-- 前端构建需 Node + pnpm（`frontend/`）；应用打包与安装包需 PyInstaller（dev 依赖组）与 **Inno Setup 6**（`winget install JRSoftware.InnoSetup`，或装到 `%LOCALAPPDATA%\Programs\Inno Setup 6\`，也认环境变量 `ISCC`）。
-- **交付包必须在 Windows 上构建**（PyInstaller 产物与 Inno 安装包都面向 Windows；脚本在非 Windows 上会给出警告）。
-- 构建中间产物写 `build/pyinstaller/`（可再生）。**版本号有两处且必须一致**：`desktop/setup.iss` 的 `MyAppVersion`（产物文件名/安装器版本）与 `backend/app/version.py` 的 `APP_VERSION`（界面/`--version`/`--diagnose`/`/api/system`）；构建开始时会交叉校验，不一致直接中文报错退出。
-- 中文交付源文件（`setup.iss`、`安装前必读.txt`、`使用说明-先读我.txt`、`languages\ChineseSimplified.isl`）必须是 **UTF-8 with BOM**，否则 Inno Setup/记事本按 ANSI 解析会乱码；构建前会校验。
-- 安装包行为：按用户安装（免管理员/免 UAC，装到 `%LOCALAPPDATA%\Programs`）；简体中文向导 + 安装前《安装前必读》；同 AppId **新版直接覆盖升级旧版**（升级前自动关闭运行中的实例，保留 `data/`）；创建开始菜单/桌面快捷方式（默认勾选）与应用和功能卸载项。
-- 受限环境（沙箱/安全软件禁止 Node 管道子进程）下 Vite 会报 `spawn EPERM`，构建脚本自动回退 `pnpm run build:native`（Vite `--configLoader native`），无需手工处理。
-- 前端为兼容构建：`browserslist`（chrome/edge/firefox 90+、safari 14+）+ lightningcss 降级（oklch→rgb、@layer 展开）——老浏览器也能正常显示。
-- 详细构建/校验/回滚/逐文件说明见 [`docs/交付/交付包目录说明.md`](docs/交付/交付包目录说明.md)。
+- 构建需 Node + pnpm、后端虚拟环境（`uv sync`，含 pyinstaller dev 组）；Electron 运行时由 pnpm 拉取。**只在 Windows 构建与运行。**
+- 版本号唯一来源：`backend/app/version.py` 的 `APP_VERSION`（界面 / `/api/system` / 产物文件名）。
+- 打包步骤、冒烟验证与本机已知限制见 [`docs/手册/Electron工作台.md`](docs/手册/Electron工作台.md)。
 
+> 旧 pywebview 绿色版 / Inno 安装包管线（`desktop/build_release.py`）已于 2026-11-21 移除；
+> 1.2.3 历史交付的构建方式见 git 历史（`1c529d7` 及之前）。
 
 ## 更新机制（交付后如何发新版）
 
-本软件**离线运行，不做联网自动更新**；更新 = 换新版本的安装包/绿色包，程序目录与用户数据分离。
-
-| 形态 | 更新方式 | 数据是否保留 |
-|---|---|---|
-| 安装版 | 关闭程序，直接运行新版 `OV双层PDF转换器_Setup_<新版本>.exe`；AppId 固定，原地覆盖安装（安装前自动结束旧实例） | ✅ `data/`（设置、输出目录、引擎配置）、`logs/` 保留 |
-| 绿色版 | 关闭程序，把新 zip 解压到旧 `OV双层PDF转换器` 文件夹所在位置，覆盖/合并同名文件（zip 内不含 `data/`，天然保留设置） | ✅ 旧 `data/`、`logs/` 不动 |
-| 回滚 | 重新安装上一版安装包，或换回上一版绿色目录；`data/config.json` 向后兼容 | ✅ 同一份 `data/` 继续用 |
+本软件**离线运行，不做联网自动更新**；更新 = 换新版便携目录。用户数据与程序分离：
+界面偏好存 Electron 用户数据目录，输出目录等存 `data\config.json`，替换程序不动用户数据。
 
 发版流程（维护者）：
 
-1. 改版本号两处并保持一致：`desktop/setup.iss` 的 `MyAppVersion`、`backend/app/version.py` 的 `APP_VERSION`；
-2. 跑 `desktop/build_release.py` 全量构建（脚本自动校验版本、BOM、前端产物、zip 结构、运行残留）；
-3. 按 [`docs/交付/交付包目录说明.md`](docs/交付/交付包目录说明.md) 做产物校验（SHA256、`--diagnose`、`--server-only` + `/api/system` 版本）；
-4. 交付给用户：安装包（推荐）或绿色版 zip；旧版本安装包/绿色包保留至少一份用于回滚；
-5. 升级/回滚/排障细节与逐文件说明见上述交付包目录说明，验收证据见 [`docs/交付/交付验收报告.md`](docs/交付/交付验收报告.md)。
+1. 改 `backend/app/version.py` 的 `APP_VERSION`；
+2. `pnpm electron:build` 全量构建；
+3. 把 `build\electron-dist\win-unpacked\` 整目录（或单文件 exe）交付给用户，替换旧版即可；旧版保留一份用于回滚；
+4. 历史交付验收证据见 [`docs/交付/交付验收报告.md`](docs/交付/交付验收报告.md)。
 
 ## 运行
 
@@ -235,7 +217,7 @@ pnpm dev        # http://localhost:5173，/api 与 /ws 自动代理到 8000
 
 默认源码入口 `启动.bat` / `start.sh` 现在启动 Electron。主进程托管独立 Python 后端，等待就绪后加载同源工作台；支持原生目录选择、文件导出、单实例及任务运行中的退出确认。完整命令、数据位置和本机验证限制见 [Electron 工作台说明](docs/手册/Electron工作台.md)。
 
-`desktop/launcher.py`、旧 pywebview 桥、既有绿色包和安装包继续作为兼容路径保留；它们不是新 Electron 的启动入口。已有 `release` 目录不在本轮覆盖范围。新版产物位于 `build/electron-*`，目录版必须保留整目录，不能只复制一个 exe。
+旧 pywebview 启动器与绿色包/安装包管线已于 2026-11-21 移除（历史交付见 git 记录）。产物位于 `build/electron-dist/`：目录版（`win-unpacked`）必须整目录分发，不能只复制一个 exe；单文件 exe 为自解压便携版。
 
 Electron 数据目录优先复用已有配置，界面偏好由桌面专用文件持久化。帮助页显示实际数据和日志位置；每用户单实例，重复启动聚焦已有窗口。
 
@@ -283,7 +265,7 @@ $env:OV_QA_TMPDIR="D:\projects\ov-pdf-convent\.tmp\qa"
 # 二、模拟真人点击（Playwright + 系统 Edge，59 用例设计规模，约 120s；--only h 只跑引擎管理）
 .\.venv\Scripts\python.exe tests\ui\run_all.py
 
-# 三、端到端脚本（对 8010；OV_BASE 可指向 8000 的打包版或绿色版 --server-only 实例）
+# 三、端到端脚本（对 8010；OV_BASE 可覆盖服务地址）
 .\.venv\Scripts\python.exe scripts\make_samples.py   # 造样张（中文 PNG/JPG + 双页 G4 TIFF）
 .\.venv\Scripts\python.exe scripts\test_sheet.py     # 分件表解析/校验/导出单测（含客户模板）
 .\.venv\Scripts\python.exe scripts\e2e.py            # 端到端（文本层/批量/合并/落盘/zip）
@@ -295,11 +277,9 @@ $env:OV_QA_TMPDIR="D:\projects\ov-pdf-convent\.tmp\qa"
 .\.venv\Scripts\python.exe scripts\verify_alignment.py  # 文本层字符级对齐量化验证
 .\.venv\Scripts\python.exe scripts\bench.py          # CPU 基准
 
-# 四、交付包独立验收（安装/升级/卸载/绿色版/错误路径；详见 tests/delivery/）
-.\.venv\Scripts\python.exe tests\delivery\run_acceptance.py --help
 ```
 
-- 全部脚本（25 个）的用途与命令按分组整理在 [`backend/scripts/README.md`](backend/scripts/README.md)。
+- 全部脚本（19 个）的用途与命令按分组整理在 [`backend/scripts/README.md`](backend/scripts/README.md)。
 - 测试报告与证据见 [`docs/README.md`](docs/README.md) 的「测试报告」分组；1.1.0 交付验收见
   [`docs/交付/交付验收报告.md`](docs/交付/交付验收报告.md)。
 
@@ -349,9 +329,8 @@ cd backend
 | `OV_JPEG_QUALITY` | 80 | 灰彩页 JPEG 质量 |
 | `OV_DATA_DIR` | backend/data | 输入暂存与输出目录 |
 
-窗口相关：`OV_WINDOW_MODE=auto|webview|app|browser`、`OV_PORT`（默认 8000）。
-排障/自动化：`--server-only`（或 `OV_WINDOW_MODE=none`）只起本地服务、不开窗口/托盘，阻塞到进程结束；
-`--version` 打印版本；`--diagnose` 生成 `logs\diagnose.txt`。打包版的实际窗口模式与降级结果写在 `logs\app.log`。
+服务端口：`OV_PORT`（默认 8000，浏览器版/手动 uvicorn 用；Electron 每次启动随机选回环端口）。
+旧 `--server-only` / `--diagnose` / `OV_WINDOW_MODE` 属已移除的 pywebview 启动器，不再可用。
 
 ## 已知边界
 
@@ -360,18 +339,17 @@ cd backend
 - 分件合并的「本卷页数」在末行未给显式区间时按总页数推算；页流与分件表不匹配时会在界面标空洞/重叠，请先修正分件表再执行
 - 卷合并只在同卷 ≥2 件时产出（单件卷合并没有意义）
 - 单批建议 ≤100 文件；多页 TIFF 超 500 帧自动截断保护
-- macOS/Linux 入口尚未实机验证；原生窗口只在 Windows（WebView2）生效，POSIX 自动降级默认浏览器；绿色版/安装包目前只有 Windows 构建
-- 安装版/绿色版均为**当前用户**安装/运行：多用户共用一台电脑时各自一份数据；卸载不删 `data/`、`logs/`（有意保留设置）
-- 安装器的注册表/开始菜单/快捷方式行为需在普通桌面会话验收；受限容器（低完整性/禁止注册表写入）里安装会失败并回滚，属环境限制，见验收报告
+- macOS/Linux 入口尚未实机验证；Electron 与浏览器版理论上跨平台，原生窗口行为以 Windows 为准；交付目前只有 Windows 构建
+- Electron 便携版按当前用户运行；删除程序目录不影响 Electron 用户数据目录里的偏好与 `data\` 输出数据（有意保留）
 
 ## 文档
 
 | 文档 | 内容 |
 |---|---|
-| [`docs/交付/README.md`](docs/交付/README.md) | **交付文档索引**：项目现状/架构、交付包目录与更新机制、交付验收报告 |
+| [`docs/交付/README.md`](docs/交付/README.md) | **交付文档索引**：项目现状/架构、交付验收报告（历史 1.2.3 快照） |
 | [`docs/交付/项目现状与架构.md`](docs/交付/项目现状与架构.md) | 项目现状、架构图、模块地图、核心流程、接口、**外部依赖图与依赖清单** |
-| [`docs/交付/交付包目录说明.md`](docs/交付/交付包目录说明.md) | **交付包逐文件说明**、数据/日志位置、安装/覆盖升级/卸载、绿色版更新、版本修改与构建、回滚、校验排障 |
-| [`docs/交付/交付验收报告.md`](docs/交付/交付验收报告.md) | 1.1.0 交付验收：安装/升级/卸载、绿色版、功能、错误路径、SHA256 与证据 |
+| [`docs/交付/交付验收报告.md`](docs/交付/交付验收报告.md) | 1.1.0 交付验收：安装/升级/卸载、绿色版、功能、错误路径、SHA256 与证据（历史） |
+| [`docs/手册/Electron工作台.md`](docs/手册/Electron工作台.md) | **Electron 桌面交付**：启动/构建/冒烟、数据与日志位置、安全边界、排障 |
 | [`docs/README.md`](docs/README.md) | **文档总索引**（按角色 / 按主题） |
 | [`docs/手册/用户操作手册.md`](docs/手册/用户操作手册.md) | 面向使用者：第一次使用三步 / 批量合并 / 通用转换 / 任务结果 / 版本更新 / 常见问题 |
 | [`docs/设计/分件合并设计.md`](docs/设计/分件合并设计.md) | 分件合并设计契约：数据模型 / API 契约 / 视觉规范 / 模块地图 |
@@ -385,5 +363,5 @@ cd backend
 | [`docs/测试报告/测试报告-集成考卷120.md`](docs/测试报告/测试报告-集成考卷120.md) | 客户真实考卷 120 全量测试 |
 | [`docs/测试报告/测试报告-全量回归.md`](docs/测试报告/测试报告-全量回归.md) | 全量回归（五层） |
 | [`docs/测试报告/修复报告-20261106.md`](docs/测试报告/修复报告-20261106.md) | 改了什么 / 回归结果 / 仍未做 |
-| [`backend/scripts/README.md`](backend/scripts/README.md) | 25 个开发/验收脚本的分组索引 |
+| [`backend/scripts/README.md`](backend/scripts/README.md) | 19 个开发/验收脚本的分组索引 |
 | 应用内帮助 | 界面「帮助」页 |
