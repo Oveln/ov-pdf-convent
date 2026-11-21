@@ -1,23 +1,56 @@
 @echo off
 chcp 65001 >nul
-rem OV 双层 PDF 转换器 一键启动（独立窗口版，推荐）
-rem 首次运行会自动安装运行环境（需要联网），之后离线可用
-rem 窗口优先级：Edge WebView2 原生窗口 → Edge/Chrome 应用窗口 → 默认浏览器
-rem 想强制用浏览器：设置环境变量 OV_WINDOW_MODE=browser，或运行「启动-浏览器版.bat」
-title OV 双层 PDF 转换器
-cd /d "%~dp0backend"
+setlocal
+title OV 文档工作台 - Electron
+cd /d "%~dp0"
 
-where uv >nul 2>nul
+where node >nul 2>nul
 if errorlevel 1 (
-  echo [错误] 未找到 uv，请先让维护人员安装：https://docs.astral.sh/uv/
+  echo [错误] 未找到 Node.js，请先安装 Node.js 和 pnpm，或使用正式安装版。
   pause
   exit /b 1
 )
-
-echo 正在启动（独立窗口），请稍候...
-uv run python ..\desktop\launcher.py
+where pnpm >nul 2>nul
 if errorlevel 1 (
-  echo.
-  echo 启动失败，请把上面的信息发给维护人员。
+  echo [错误] 未找到 pnpm，请先安装 pnpm。
+  pause
+  exit /b 1
+)
+if not exist "backend\.venv\Scripts\python.exe" (
+  where uv >nul 2>nul
+  if errorlevel 1 (
+    echo [错误] 后端环境尚未安装，需要 uv 初始化 Python 环境。
+    pause
+    exit /b 1
+  )
+  pushd backend
+  uv sync
+  if errorlevel 1 (
+    popd
+    pause
+    exit /b 1
+  )
+  popd
+)
+if not exist "node_modules\electron\cli.js" (
+  echo 正在安装桌面运行环境，首次需要联网...
+  call pnpm install
+  if errorlevel 1 (
+    pause
+    exit /b 1
+  )
+)
+if not exist "frontend\node_modules\vite" (
+  call pnpm --dir frontend install
+  if errorlevel 1 (
+    pause
+    exit /b 1
+  )
+)
+echo 正在启动 Electron 文档工作台...
+call pnpm electron:dev
+if errorlevel 1 (
+  echo 启动失败。请查看上方信息；浏览器入口可使用“启动-浏览器版.bat”。
   pause
 )
+endlocal

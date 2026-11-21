@@ -15,9 +15,11 @@ from .api.routes import router
 from .bus import bus
 from .metrics import metrics
 from .version import APP_VERSION
+from .desktop_security import DesktopSessionMiddleware
 
 app = FastAPI(title="ov-pdf-convert", version=APP_VERSION)
 app.include_router(router)
+app.add_middleware(DesktopSessionMiddleware)
 
 logger = logging.getLogger("app")
 

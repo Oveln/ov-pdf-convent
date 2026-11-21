@@ -1,0 +1,22 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { startBackend, stopBackend } = require('../../electron/backend.cjs');
+const root = path.resolve(__dirname, '../..');
+const sidecarPath = path.resolve(process.argv[2] || path.join(root, 'build/electron-sidecar/ov-backend/ov-backend.exe'));
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-packaged-sidecar-'));
+let backend;
+(async () => {
+  backend = await startBackend({ root, dataDir, sidecarPath, outputDir: path.join(dataDir, 'outputs'), frontendDist: path.join(path.dirname(sidecarPath), '_internal/web') });
+  const headers = { 'X-OV-Desktop-Token': backend.token };
+  assert.equal((await fetch(backend.origin + '/api/tasks')).status, 403);
+  assert.deepEqual(await (await fetch(backend.origin + '/api/tasks', { headers })).json(), []);
+  assert.equal((await fetch(backend.origin + '/', { headers })).status, 200);
+  const engines = await fetch(backend.origin + '/api/engines', { headers }); assert.equal(engines.status, 200);
+  console.log('Packaged sidecar ready:', backend.origin, 'pid:', backend.backendPid);
+  console.log('Engine discovery:', JSON.stringify(await engines.json()));
+  await stopBackend(backend); assert.throws(() => process.kill(backend.backendPid, 0));
+  console.log('Packaged sidecar HTTP auth, bundled frontend, engine discovery and shutdown passed');
+})().catch((error) => { console.error(error.stack || error); process.exitCode = 1; }).finally(async () => { await stopBackend(backend); fs.rmSync(dataDir, { recursive: true, force: true }); });

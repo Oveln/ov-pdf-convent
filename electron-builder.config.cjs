@@ -1,0 +1,21 @@
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const root = __dirname;
+const version = /APP_VERSION\s*=\s*"([^"]+)"/.exec(fs.readFileSync(path.join(root, 'backend/app/version.py'), 'utf8'))?.[1];
+module.exports = {
+  appId: 'com.ov.pdf.workbench', productName: 'OV 文档工作台',
+  extraMetadata: { version },
+  asar: true,
+  npmRebuild: false,
+  directories: { output: 'build/electron-dist' },
+  files: ['package.json', 'electron/**/*.cjs'],
+  extraResources: [{ from: 'build/electron-sidecar/ov-backend', to: 'backend', filter: ['**/*'] }],
+  artifactName: 'OV-Workbench-' + '$' + '{version}-electron-' + '$' + '{arch}.' + '$' + '{ext}',
+  win: { target: [{ target: 'portable', arch: ['x64'] }], signAndEditExecutable: false },
+  portable: { requestExecutionLevel: 'user' },
+  beforePack: async () => {
+    const exe = path.join(root, 'build/electron-sidecar/ov-backend', process.platform === 'win32' ? 'ov-backend.exe' : 'ov-backend');
+    if (!fs.existsSync(exe)) throw new Error('缺少 Python sidecar，请先运行 pnpm electron:sidecar');
+  },
+};

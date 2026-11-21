@@ -1,0 +1,21 @@
+{
+  "name": "ov-pdf-electron",
+  "version": "1.2.3",
+  "private": true,
+  "description": "OV PDF Electron desktop workbench",
+  "author": "OV PDF contributors",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "test": "node --test tests/electron/*.test.cjs",
+    "electron:dev": "node scripts/electron-dev.mjs",
+    "electron:start": "node scripts/electron-dev.mjs --skip-build",
+    "electron:smoke": "node scripts/electron-smoke.mjs",
+    "electron:sidecar": "node scripts/electron-build.mjs sidecar",
+    "electron:pack": "node scripts/electron-build.mjs pack",
+    "electron:dist": "node scripts/electron-build.mjs dist"
+  },
+  "devDependencies": {
+    "electron": "45.3.3",
+    "electron-builder": "26.18.0"
+  }
+}

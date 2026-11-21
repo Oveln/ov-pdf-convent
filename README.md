@@ -6,6 +6,14 @@ TIFF / PNG / JPG / 双层 PDF（可搜索 PDF）互转，**外加档案场景的
 交付状态、产物校验与验收证据见 [`docs/交付/`](docs/交付/README.md)；更新/回滚与交付包逐文件说明见
 [`docs/交付/交付包目录说明.md`](docs/交付/交付包目录说明.md)。
 
+## Electron 工作台重写（源码版本）
+
+当前源码已改为 Electron 桌面外壳，参考「沃闻档案工作台」重写文字导航、两行路径表单与分块设置；任务与结果统一到「任务中心」。Python 后端继续负责 PDF/OCR，Electron 管理后端启停、原生选择器及桌面会话。
+
+- 源码启动：安装 Node.js、pnpm 和后端虚拟环境后，运行 `pnpm install`、`pnpm --dir frontend install`，再运行 `pnpm electron:dev`，或双击 `启动.bat`。
+- 浏览器兼容入口：`启动-浏览器版.bat` / `start-browser.sh`；旧正式安装包仍为已有交付版本，源码修改不会自动替换它们。
+- 桌面运行、隔离验证和打包步骤见 [Electron 工作台说明](docs/手册/Electron工作台.md)。
+
 ## 1.2.3 更新（2026-11）
 
 - **分件合并 / 直接合并并行化提速（本次重点）**：原来是「一页做完取帧 → 判向 → OCR → 编码 → 写页，才开始下一页」的单线程串行，CPU 与 GPU 都吃不满；现在按「件」「组」分派到 worker 池并行，多件同时推进。
@@ -32,7 +40,7 @@ TIFF / PNG / JPG / 双层 PDF（可搜索 PDF）互转，**外加档案场景的
 
 | 入口 | 适合谁 | 怎么用 |
 |---|---|---|
-| **源码方式** | 开发 / 维护 / 排障 | 双击根目录 **`启动.bat`**（独立窗口）或 **`启动-浏览器版.bat`**（浏览器打开 `http://127.0.0.1:8000`）。首次运行自动装运行环境（需联网、需先装 [uv](https://docs.astral.sh/uv/)），之后离线可用 |
+| **源码方式** | 开发 / 维护 / 排障 | 双击根目录 **`启动.bat`**（Electron 桌面窗口）或 **`启动-浏览器版.bat`**（浏览器打开 `http://127.0.0.1:8000`）。首次运行自动装运行环境（需联网、需先装 [uv](https://docs.astral.sh/uv/)），之后离线可用 |
 | **绿色版** | 客户现场、不想装 | 把 **`release\green\OV双层PDF转换器\` 整个目录**拷到目标机器（onedir 包，exe 不能单独拷），双击根目录 **`启动-绿色版.bat`** 或目录内 `OV双层PDF转换器.exe`；分发用 `release\green\OV双层PDF转换器_1.2.3.zip`，解压即用 |
 | **安装包** | 正式分发 | 运行 `release\installer\OV双层PDF转换器_Setup_1.2.3.exe`，简体中文向导，按用户装到 `%LOCALAPPDATA%\Programs`，免管理员/UAC；同 AppId 新版覆盖升级 |
 
@@ -223,39 +231,13 @@ pnpm dev        # http://localhost:5173，/api 与 /ws 自动代理到 8000
 - 状态栏常驻：吞吐（滚动 10s 均值）、CPU、累计页数、队列深度
 - 任务页每行：分阶段耗时（解码 / OCR / 组装 / 渲染）
 
-## 独立窗口（桌面形态）
+## 桌面形态：Electron
 
-`desktop/launcher.py` 是打包后的入口，也是 `启动.bat` 的入口：先起本地服务，再套一层**原生窗口**。
+默认源码入口 `启动.bat` / `start.sh` 现在启动 Electron。主进程托管独立 Python 后端，等待就绪后加载同源工作台；支持原生目录选择、文件导出、单实例及任务运行中的退出确认。完整命令、数据位置和本机验证限制见 [Electron 工作台说明](docs/手册/Electron工作台.md)。
 
-窗口优先级（逐级降级，任何一级失败都自动落到下一级）：
+`desktop/launcher.py`、旧 pywebview 桥、既有绿色包和安装包继续作为兼容路径保留；它们不是新 Electron 的启动入口。已有 `release` 目录不在本轮覆盖范围。新版产物位于 `build/electron-*`，目录版必须保留整目录，不能只复制一个 exe。
 
-| 优先级 | 方式 | 说明 |
-|---|---|---|
-| 1 | `pywebview` + Edge **WebView2** | 真窗口：无地址栏、无标签页、有任务栏图标、可最小化/最大化；Win11 内置 Runtime，Win10 通常随 Edge 安装 |
-| 2 | `msedge --app=` / `chrome --app=` | 用系统已装 Chromium 开应用窗口，独立 `user-data-dir`（不污染用户浏览器） |
-| 3 | 默认浏览器 | 最保守兜底 |
-
-- 强制指定：`set OV_WINDOW_MODE=webview|app|browser`，或 `launcher.py --browser`。
-- 单实例：命名互斥体 + 端口探测，重复双击只会再开一个连到同一服务的窗口，不会起第二个服务。
-- 窗口关闭即退出并停服务；运行期间托盘常驻（打开界面 / 退出）。
-- 界面设置（默认 DPI、命名模板等）存在 WebView2 的 `storage_path`（`data/webview`），`private_mode=False` 才能持久化。
-- **非 Windows**：窗口方案（WebView2 / `msedge --app`）是 Windows 专用，launcher 会直接降级到默认浏览器；注册表 / 托盘 / WebView 导入都在函数内延迟导入并有 `sys.platform != "win32"` 分支，不会硬崩。
-
-### 打不开怎么办（2026-11-06 加固）
-
-| 现象 | 原因 | 处理 |
-|---|---|---|
-| 双击后弹出标题为 **Error** 的小窗，正文 `Failed to load Python DLL ... python312.dll` | onedir 包缺 `_internal`：只把 exe 拷出来 / 点到了构建中间目录里的 exe（PyInstaller 启动器在 Python 启动前就找不到运行库，所以没有中文提示） | 用完整文件夹里的 exe（绿色版 `release\green\OV双层PDF转换器\`、或安装目录），或双击根目录 **`启动-绿色版.bat`** |
-| 窗口开在看不见的地方 | 多显示器，窗口被放到副屏 | 已在启动器里固定居中到主屏 |
-| 双击没反应、也没有窗口 | 服务起不来 / 端口被占 / 安全软件拦截 | 双击 **`诊断.bat`**（macOS/Linux 用 `bash diagnose.sh`），把弹窗内容或 `logs\diagnose.txt` 发回；失败时启动器也会弹窗并写 `logs\crash.log` |
-
-启动日志：`<安装目录>\logs\app.log`（带时间戳的「阶段 1/4 … 4/4」）；崩溃：`logs\crash.log`；诊断：`logs\diagnose.txt`（源码方式对应仓库根目录 `logs\`）。
-
-**为什么不用 Electron / Tauri**
-
-- Electron 自带整套 Chromium：安装包 +180~250MB、内存翻倍；本软件后端是 Python，再塞一个 Node 运行时等于两套运行时并存。
-- Tauri 用系统 WebView2，体积最小，但需要 Rust 工具链编译，和现有 PyInstaller + Inno Setup 流水线是两套构建体系。
-- pywebview 同样用系统 WebView2，纯 Python，直接进现有流水线，增量约 2MB，窗口体验与 Electron 基本一致。
+Electron 数据目录优先复用已有配置，界面偏好由桌面专用文件持久化。帮助页显示实际数据和日志位置；每用户单实例，重复启动聚焦已有窗口。
 
 ## 主要接口
 
