@@ -39,6 +39,8 @@ PLAN = [
     ('test_flow_f_help', 'f-help', L.VIEWPORT, 'F 帮助页'),
     ('test_flow_g_edge', 'g-edge', L.VIEWPORT, 'G 异常与边界'),
     ('test_flow_h_engine', 'h-engine', L.VIEWPORT, 'H 引擎管理'),
+    ('test_flow_i_workbench', 'i-workbench', L.VIEWPORT, 'I 工作台'),
+    ('test_flow_j_workspace', 'j-workspace', L.VIEWPORT, 'J 操作工作面'),
 ]
 
 
@@ -96,7 +98,7 @@ def run_plan(only: set[str], headed: bool) -> list[dict]:
             mod = importlib.import_module(mod_name)
         except Exception:  # noqa: BLE001
             print(f'[加载失败] {mod_name}\n{traceback.format_exc()}')
-            runs.append({'scene': scene, 'title': title, 'cases': [], 'error': traceback.format_exc()})
+            runs.append({'scene': scene, 'title': title, 'cases': [], 'error': traceback.format_exc(), 'duration': round(time.time() - t0, 1)})
             continue
         cases = list(L.CASES)
         print(f'\n=== {title}（{scene}）· {len(cases)} 个用例 ===')

@@ -42,28 +42,14 @@ export function FirstRunGuide({ onOpenHelp }: Props) {
 
   return (
     <div
-      className="bg-primary/5 flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b px-2 py-1 text-[11px] leading-[1.5]"
+      className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b bg-muted/30 px-3 py-1 text-xs leading-relaxed text-muted-foreground sm:px-4"
       role="note"
       aria-label="首次使用引导"
     >
-      <span className="text-foreground shrink-0 font-medium">第一次用？三步上手：</span>
-      <span className="text-foreground/90">
-        <b className="num">1</b> 选原图像文件夹
-      </span>
-      <span className="text-muted-foreground">→</span>
-      <span className="text-foreground/90">
-        <b className="num">2</b> 选输出文件夹
-      </span>
-      <span className="text-muted-foreground">→</span>
-      <span className="text-foreground/90">
-        <b className="num">3</b> 看清单点「开始」
-      </span>
-      <span className="text-muted-foreground hidden lg:inline">
-        （想先核对可点「预览」，不写盘、不做 OCR）
-      </span>
+      <span className="min-w-0">选原图像文件夹和输出文件夹，核对清单后点「开始」。</span>
       <div className="ml-auto flex shrink-0 items-center gap-0.5">
         {onOpenHelp && (
-          <Button size="xs" variant="ghost" className="h-6 px-1.5" onClick={onOpenHelp}>
+          <Button size="xs" variant="ghost" className="h-6 rounded-[4px] px-1.5" onClick={onOpenHelp}>
             <HelpCircle className="size-3.5" />
             查看使用帮助
           </Button>
@@ -71,7 +57,7 @@ export function FirstRunGuide({ onOpenHelp }: Props) {
         <Button
           size="xs"
           variant="ghost"
-          className="h-6 px-1.5"
+          className="h-6 rounded-[4px] px-1.5"
           title="在资源管理器里打开当前输出根目录"
           onClick={() => {
             api.openOutputDir().catch((e) => toast.error(`打开输出文件夹失败：${friendlyError(e)}`))

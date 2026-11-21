@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pwlib as L
 
-SECTIONS = ['分件合并', '通用转换', '任务与结果', '常见问题']
+SECTIONS = ['第一次使用', '分件合并', '通用转换', '任务与结果', '更新软件', '数据与日志', '常见故障']
 
 
 @L.case('F1', '帮助页正文渲染',
@@ -21,7 +21,7 @@ def test_f1(app: L.App) -> None:
     for needle in ('页号规则', '档号命名与输出结构', '识别慢怎么办', '页数对不上', '双层PDF（可搜索）'):
         L.has_text(main, needle, '帮助正文要点')
     L.has_text(main, 'out/', '输出结构代码块')
-    L.eq(page.locator('main section[id^="help-"]').count(), 4, '帮助页章节数')
+    L.eq(page.locator('main section[id^="help-"]').count(), 7, '帮助页章节数')
     app.shot('f1-help')
 
 
@@ -31,15 +31,15 @@ def test_f1(app: L.App) -> None:
 def test_f2(app: L.App) -> None:
     page = app.page
     nav_btns = page.locator('main nav button')
-    L.eq(nav_btns.count(), 4, '帮助页目录项数')
+    L.eq(nav_btns.count(), 7, '帮助页目录项数')
 
-    L.button(page.locator('main nav'), '常见问题').click()
+    L.button(page.locator('main nav'), '常见故障').click()
     page.wait_for_timeout(900)
     scroll = page.evaluate(
         '() => { const a = [...document.querySelectorAll("main div")].find(d => d.scrollHeight > d.clientHeight + 20);'
         ' return a ? a.scrollTop : -1 }')
     L.check(scroll > 0, f'点击「常见问题」后正文没有滚动（scrollTop={scroll}）')
-    active = page.locator('main nav button').filter(has_text='常见问题').first
+    active = page.locator('main nav button').filter(has_text='常见故障').first
     L.check('font-medium' in (active.get_attribute('class') or ''), '目录项未高亮')
     box = page.locator('#help-faq').bounding_box()
     L.check(box is not None, '找不到 #help-faq')
@@ -85,3 +85,15 @@ def test_f4(app: L.App) -> None:
         page.wait_for_timeout(250)
         app.shot(f'f4-help-{tag}-bottom')
     app.resize(1440, 900)
+
+@L.case('F5', 'Electron 帮助显示实际数据和日志位置',
+       steps='桌面桥返回当前安装的数据与日志目录，打开使用帮助',
+       expect='显示Electron桌面版和真实路径，不用旧程序目录代替')
+def test_f5(app: L.App) -> None:
+    page = app.page
+    page.add_init_script("""window.ovDesktop = { pickFolder: async()=>'', pickFile:async()=>'', getInfo:async()=>({mode:'electron',version:'1.2.3',platform:'win32',packaged:false,dataDir:'C:/DesktopFixture/data',logDir:'C:/DesktopFixture/logs',mainLogDir:'C:/DesktopFixture/mainlogs'}) }""")
+    page.goto(L.BASE_URL + '/?nav=help', wait_until='networkidle')
+    runtime = page.get_by_test_id('desktop-runtime-info')
+    L.eq(runtime.count(), 1, '显示桌面运行信息')
+    for expected in ('Electron', 'C:/DesktopFixture/data', 'C:/DesktopFixture/logs', 'C:/DesktopFixture/mainlogs'):
+        L.has_text(runtime.inner_text(), expected, '桌面实际路径')

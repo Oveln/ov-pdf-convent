@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """E 设置页：默认参数持久化、非法值、恢复默认；输出目录（实际入口在转换页路径行）。
 
-源码事实（SettingsPage.tsx 文件头注释 + 页面底部说明）：输出目录**不在**设置页，
-而是在「合并 / 转换」页的路径行里选、选完即存（走 /api/config）。
-本场景按真实入口验证输出目录，并把这个「与直觉不一致」的位置登记为体验问题。
+输出目录仍在合并 / 转换页的路径行里选择并即时保存；设置页只留一条简短提示。
 """
 from __future__ import annotations
 
 import re
+
+from playwright.sync_api import expect
 
 import pwlib as L
 
@@ -15,7 +15,7 @@ E2E_OUT = L.OUT_ROOT / 'e2e-out'
 
 
 def _row(page, label: str):
-    return page.locator('main div.grid.h-8').filter(has_text=label).first
+    return page.locator(f'main [data-setting-label="{label}"]')
 
 
 def _input(page, label: str):
@@ -31,24 +31,39 @@ def _out_input(page):
 
 
 def _statusbar_path(page) -> str:
-    txt = page.inner_text('footer')
+    txt = page.get_by_test_id('app-statusbar').inner_text()
     m = re.search(r'输出：(.*)', txt)
     return (m.group(1) if m else '').strip()
 
 
 @L.case('E1', '设置页内容与「输出目录」的落点说明',
-       steps='进设置页，读六个默认参数行与底部说明',
-       expect='出现 默认 DPI / 默认 JPEG 质量 / 默认命名模板 / 默认布局 / 默认每卷合并 / 暗色主题；'
-              '底部说明写明输出目录在合并 / 转换页的路径行里选；页面上没有输出目录输入框')
+       steps='进设置页，核对常用默认值与高级设置折叠状态',
+       expect='常用默认值仍显示，输出目录只保留简短入口提示，并行线程数默认收起且展开后显示当前服务端值')
 def test_e1(app: L.App) -> None:
     page = app.page
     app.nav('settings')
     main = page.inner_text('main')
     for label in ('默认 DPI', '默认 JPEG 质量', '默认命名模板', '默认布局', '默认每卷合并', '暗色主题'):
         L.has_text(main, label, '设置行')
-    L.has_text(main, '输出目录改为在合并 / 转换页的路径行里直接选择', '输出目录位置说明')
     L.eq(page.locator('main input[placeholder*="输出"]').count(), 0, '设置页的输出目录输入框数量')
     L.eq(page.locator('main input[type=checkbox]').count(), 2, '设置页复选框数量（每卷合并 / 暗色主题）')
+    advanced = page.locator('details[data-testid=advanced-settings]')
+    L.eq(advanced.count(), 1, '高级设置区数量')
+    L.check(not advanced.evaluate('(el) => el.open'), '高级设置应默认收起')
+    L.check(advanced.locator('summary [data-testid=disclosure-chevron]').is_visible(),
+            '高级设置摘要应显示可展开指示')
+    manager = page.locator('details[data-testid=engine-manager]')
+    L.check(not manager.evaluate('(el) => el.open'), '引擎管理区应默认收起')
+    L.check(manager.locator('summary [data-testid=disclosure-chevron]').is_visible(),
+            '引擎管理摘要应显示可展开指示')
+    workers = advanced.locator('input[type=number]')
+    L.check(not workers.is_visible(), '并行线程数应默认隐藏在高级设置中')
+    expect(workers).to_be_enabled()
+    saved_workers = workers.input_value()
+    expect(advanced.locator('summary')).to_contain_text('并行线程数 ' + saved_workers)
+    advanced.locator('summary').click()
+    L.eq(workers.input_value(), str(L.api_json('/api/config')['workers']), '展开后显示已保存的线程数')
+    L.has_text(page.inner_text('main'), '输出目录在合并 / 转换页的路径行中设置', '输出目录简短提示')
     app.shot('e1-settings')
 
 
@@ -223,3 +238,31 @@ def test_e8(app: L.App) -> None:
                               '输入框已清空但状态栏仍显示旧路径')
     L.note(f'toast={toasts}')
     app.shot('e8-empty-outdir')
+
+@L.case('E9', '并发设置读取失败后可以就地重试',
+        steps='配置读取失败，点重试后返回成功数据',
+        expect='失败时禁用未知值，重试成功恢复已保存值和可编辑状态')
+def test_e9(app: L.App) -> None:
+    page = app.page
+    config = L.api_json('/api/config')
+    recovered = [False]
+    def get_config(route):
+        if recovered[0]:
+            route.fulfill(json=config)
+        else:
+            route.fulfill(status=503, json={'detail': '配置暂不可用'})
+    page.route('**/api/config', get_config)
+    try:
+        page.goto(L.BASE_URL + '/?nav=settings', wait_until='networkidle')
+        advanced = page.get_by_test_id('advanced-settings')
+        advanced.locator('summary').click()
+        workers = advanced.get_by_role('spinbutton', name='并行线程数')
+        expect(workers).to_be_disabled()
+        retry = page.get_by_role('button', name='重试读取并行线程数', exact=True)
+        L.eq(retry.count(), 1, '读取失败后有就地重试入口')
+        recovered[0] = True
+        retry.click()
+        expect(workers).to_be_enabled()
+        expect(workers).to_have_value(str(config['workers']))
+    finally:
+        page.unroute('**/api/config')

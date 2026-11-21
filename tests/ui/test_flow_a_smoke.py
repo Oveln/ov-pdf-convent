@@ -15,7 +15,7 @@ PAGE_MARKS = {
     'tasks': ['任务队列', '清理已结束', '全部', '进行中', '已结束'],
     'results': ['输出文件', '批'],
     'settings': ['设置', '默认 DPI', '默认 JPEG 质量', '默认命名模板', '默认布局', '恢复默认'],
-    'help': ['目录', '分件合并', '通用转换', '任务与结果', '常见问题'],
+    'help': ['目录', '分件合并', '通用转换', '任务与结果', '常见故障'],
 }
 
 
@@ -27,8 +27,9 @@ PAGE_MARKS = {
 def test_a1(app: L.App) -> None:
     page = app.page
     header = page.inner_text('header')
-    L.has_text(header, 'OV 双层 PDF', '顶栏产品名')
-    L.has_text(header, '档案数字化', '顶栏副标题')
+    brand = page.get_by_test_id('app-sidebar').inner_text()
+    L.has_text(brand, 'OV 双层 PDF', '侧栏产品名')
+    L.has_text(brand, '档案数字化', '侧栏副标题')
     L.has_text(header, '分件合并', '顶栏页面标题')
     app.assert_connection()
     L.has_text(header, '引擎', '顶栏引擎')
@@ -36,9 +37,10 @@ def test_a1(app: L.App) -> None:
 
     labels = page.eval_on_selector_all(
         'nav button', "els => els.map(e => [e.getAttribute('title'), e.innerText.trim()])")
-    L.eq(len(labels), 6, '侧栏页签数量')
+    L.eq(len(labels), 5, '侧栏入口数量')
     for key, label, title, _h in L.NAV_ITEMS:
-        L.check([title, label] in labels, f'侧栏缺少页签 {label}/{title}，实际 {labels}')
+        if key != 'results':
+            L.check([title, label] in labels, f'侧栏缺少入口 {label}/{title}，实际 {labels}')
 
     app.assert_active('split')
     app.assert_statusbar()
@@ -113,7 +115,7 @@ def test_a4(app: L.App) -> None:
                 f'页签「{label}」1440x900 出现横向滚动：{overflow}')
         L.check(overflow['sh'] <= overflow['ih'] + 1,
                 f'页签「{label}」1440x900 出现纵向滚动（整窗不应滚动）：{overflow}')
-        box = page.locator('footer').bounding_box()
+        box = page.get_by_test_id('app-statusbar').bounding_box()
         L.check(box is not None and box['y'] + box['height'] <= 901,
                 f'页签「{label}」底部状态栏不可见：{box}')
 

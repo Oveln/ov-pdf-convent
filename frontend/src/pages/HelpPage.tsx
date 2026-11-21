@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import type { ElectronDesktopInfo } from '@/lib/desktop-bridge'
 import type { ReactNode } from 'react'
 import { FolderOpen } from 'lucide-react'
 
@@ -51,6 +52,12 @@ export interface HelpPageProps {
 
 export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: HelpPageProps) {
   const [active, setActive] = useState<SectionId>('start')
+  const [desktopInfo, setDesktopInfo] = useState<ElectronDesktopInfo | null>(null)
+  useEffect(() => {
+    let alive = true
+    void window.ovDesktop?.getInfo().then(info => { if (alive) setDesktopInfo(info) }).catch(() => {})
+    return () => { alive = false }
+  }, [])
 
   const go = (id: SectionId) => {
     setActive(id)
@@ -65,7 +72,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
 
   return (
     <div className="flex min-h-0 flex-1">
-      <nav className="w-[180px] shrink-0 overflow-auto border-r py-2">
+      <nav aria-label="帮助目录" className="w-[180px] shrink-0 overflow-auto border-r py-2">
         <div className="sec-title px-3 pb-1">目录</div>
         {SECTIONS.map((s) => (
           <button
@@ -85,7 +92,12 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
       </nav>
 
       <div className="min-w-0 flex-1 overflow-auto">
-        <article className="px-4 py-3">
+        <article className="px-5 py-4">
+          {desktopInfo && <div data-testid="desktop-runtime-info" className="wb-runtime-info">
+            <h2>Electron 桌面版 <span>{desktopInfo.version}</span></h2>
+            <p>桌面宿主管理本地处理服务，文件选择直接使用系统对话框。</p>
+            <dl><dt>程序数据</dt><dd>{desktopInfo.dataDir}</dd><dt>处理日志</dt><dd>{desktopInfo.logDir}</dd><dt>桌面日志</dt><dd>{desktopInfo.mainLogDir}</dd></dl>
+          </div>}
           <section id="help-start" className="scroll-mt-2 border-b pb-3">
             <H2>第一次使用：三步上手</H2>
             <P>
@@ -106,7 +118,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
                 分件表（或点「按页流自动分件」再逐行补档号）。
               </li>
               <li>
-                <b>开始</b>后可在「任务队列」看进度；完成后行内即可打开文件夹、预览、打包下载。
+                <b>开始</b>后可在「任务中心 → 任务队列」看进度；完成后行内即可打开文件夹、预览、打包下载。
               </li>
             </UL>
             <P>
@@ -119,7 +131,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
             <H2>批量合并（直接合并 / 分件合并）</H2>
             <P>
               操作顺序与云鼎兰台一致：<b>选原图像存储文件夹 → 选输出根目录 → 看合并清单 → 预览 → 开始</b>。
-              工具条上切换「直接合并 / 分件合并」两种模式，右侧依次是 预览 / 开始 / 停止 / 导出清单 / 导出日志；任务运行中「开始」暂时禁用（防止重复提交整批），结束或停止后恢复。
+              工具条上切换「直接合并 / 分件合并」两种模式，右侧是预览 / 开始 / 停止，清单、元数据和日志从「文件操作」导出；任务运行中「开始」暂时禁用（防止重复提交整批），结束或停止后恢复。
               输出根目录只是「根」：每次运行会在它下面新建 <Code>{'<时间戳>_<任务号>'}</Code> 子目录，产物落在
               <Code>{'<输出根目录>/<时间戳>_<任务号>/'}</Code> 里，跑多次也不会互相覆盖。
             </P>
@@ -220,7 +232,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
               与「批量合并」同一套操作流：先填路径行（原图像存储文件夹 / 输出根目录），方向与 DPI 常驻顶部工具条，
               其余参数收在「转换选项」折叠区（默认收起，标题旁显示当前参数摘要，点标题展开），
               中间是待转换清单（直接显示每份产物的落盘位置，任务运行时状态列实时回填），
-              右侧是预览 / 开始转换 / 停止 / 导出清单 / 导出日志（任务运行中「开始转换」暂时禁用）。
+              右侧是预览 / 开始转换 / 停止，清单和日志从「文件操作」导出（任务运行中「开始转换」暂时禁用）。
             </P>
             <UL>
               <li>
@@ -257,7 +269,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
 
           <section id="help-tasks" className="scroll-mt-2 border-b py-3">
             <H2>任务与结果</H2>
-            <P>任务队列是密集表格：类型、状态、进度、页数、文件·输出、耗时分布、操作。</P>
+            <P>侧栏「任务中心」内有「任务队列 / 输出文件」两个视图。队列显示类型、状态、进度、页数、文件·输出、耗时分布和操作。</P>
             <UL>
               <li>工具条筛选 chips（全部 / 进行中 / 已结束，带计数），右侧搜索框按任务 id 或文件名过滤。</li>
               <li>进度列为细进度条 + 已完成/总页数；状态徽标：完成、进行中、失败、排队/取消。</li>
@@ -269,7 +281,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
               </li>
             </UL>
             <P>
-              结果页左侧是文件树（批次 → 案卷 → 文件），右侧是 PDF 分页预览与文本层框：绿框表示识别可靠，红框建议人工复核。
+              「任务中心 → 输出文件」左侧是文件树（批次 → 案卷 → 文件），右侧是 PDF 分页预览与文本层框：绿框表示识别可靠，红框建议人工复核。
             </P>
           </section>
 
@@ -298,17 +310,17 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
             <H2>数据、日志与排障位置</H2>
             <UL>
               <li>
-                <b>程序数据</b>：程序目录下的 <Code>data\</Code> —— <Code>config.json</Code>（输出目录/引擎设置）、
+                <b>程序数据</b>：<Code>{desktopInfo?.dataDir ?? 'data'}</Code> —— <Code>config.json</Code>（输出目录/引擎设置）、
                 <Code>runtimes\</Code>（引擎包）、<Code>incoming\</Code>（上传临时件，可清理）、<Code>tmp\</Code>。
               </li>
               <li>
-                <b>运行日志</b>：程序目录下的 <Code>logs\</Code> —— <Code>app.log</Code>（启动与运行日志）、
+                <b>运行日志</b>：<Code>{desktopInfo?.logDir ?? 'logs'}</Code> —— <Code>app.log</Code>（启动与运行日志）、
                 <Code>crash.log</Code>（崩溃信息，双击没反应时先看它）、<Code>diagnose.txt</Code>（自检报告，
                 运行「诊断.bat」或 <Code>OV双层PDF转换器.exe --diagnose</Code> 生成）。
               </li>
               <li>
                 <b>单个任务的日志</b>：任务队列行右侧「导出运行日志」按钮（失败任务的最后几行通常就是失败原因）；
-                分件合并 / 通用转换工具条上也有「导出日志」。
+                分件合并 / 通用转换的「文件操作」中也有「导出日志」。
               </li>
               <li>
                 排障顺序：先看 <Code>app.log</Code> / <Code>crash.log</Code> → 跑一次「诊断.bat」→ 仍解决不了，
@@ -347,8 +359,8 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
             <P className="mt-2 font-medium">识别慢怎么办？</P>
             <P>
               单页耗时主要在 OCR。分件合并与直接合并现在按「件 / 组」并行处理（设置页「并行线程数」可调，默认 4），
-              每个线程各用一个识别引擎，所以多件会同时推进，而不是一件一件排队。想更快可以调大并行线程数或降低 DPI（如 200）；
-              想准就保持 300 以上。状态栏能看到吞吐（页/秒）与 CPU 占用，曲线高说明正在满负荷工作，属正常现象。
+              每个线程各用一个识别引擎，多件可以同时推进。增加线程会提高内存与显存需求，并不总是更快；先比较同批文件的吞吐，再决定是否调整。
+              状态栏显示页/秒与 CPU 占用；这两个值都不代表 GPU 使用率。设置页可查看下次选择的运行库、最近加载记录和本机显卡。
             </P>
 
             <P className="mt-2 font-medium">页数对不上？</P>

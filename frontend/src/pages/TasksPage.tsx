@@ -295,6 +295,8 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
 
       <DenseTable
         cols={COLS}
+        className="wb-task-table"
+        minWidth={1100}
         isEmpty={rows.length === 0}
         empty={
           <EmptyHint
@@ -319,6 +321,7 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
           return (
             <tr
               key={t.id}
+              data-task-id={t.id}
               data-state={t.status === 'error' ? 'error' : undefined}
               onDoubleClick={(e) => {
                 if ((e.target as HTMLElement).closest('button, a')) return
@@ -473,7 +476,7 @@ export function TasksPage({ tasks, onPreview, onPurged, onGoResults }: TasksPage
         })}
       </DenseTable>
 
-      <div className="bg-card text-muted-foreground flex h-7 shrink-0 items-center gap-3 border-t px-2 text-[11px]">
+      <div data-testid="task-list-footer" className="bg-card text-muted-foreground flex h-7 shrink-0 items-center gap-3 border-t px-2 text-[11px]">
         <span>
           显示 <b className="num text-foreground">{rows.length}</b> / {filtered.length} 条
         </span>

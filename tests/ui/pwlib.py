@@ -48,12 +48,12 @@ CASE_TIMEOUT = 120
 
 #: 页签定义：key, 侧栏文字, 侧栏 title, 顶栏标题
 NAV_ITEMS = [
-    ('split', '分件', '分件合并（档案）', '分件合并'),
-    ('convert', '转换', '通用格式互转', '通用转换'),
-    ('tasks', '任务', '队列与历史', '任务队列'),
-    ('results', '结果', '输出文件与预览', '结果与预览'),
+    ('split', '分件合并', '分件合并（档案）', '分件合并'),
+    ('convert', '通用转换', '通用格式互转', '通用转换'),
+    ('tasks', '任务中心', '队列与历史', '任务中心'),
+    ('results', '输出文件', '队列与历史', '任务中心'),
     ('settings', '设置', '输出与默认参数', '设置'),
-    ('help', '帮助', '使用说明', '使用帮助'),
+    ('help', '使用帮助', '使用说明', '使用帮助'),
 ]
 NAV_TITLE = {k: t for k, _l, _ti, t in NAV_ITEMS}
 NAV_LABEL = {k: l for k, l, _ti, _t in NAV_ITEMS}
@@ -294,7 +294,9 @@ class App:
     def nav(self, key: str) -> None:
         assert self.page is not None
         assert key in NAV_RAIL_TITLE, f'未知页签 {key}'
-        self.page.click(f'nav button[title="{NAV_RAIL_TITLE[key]}"]')
+        self.page.click(f'nav[aria-label="功能导航"] button[title="{NAV_RAIL_TITLE[key]}"]')
+        if key in ('tasks', 'results'):
+            self.page.get_by_role('tab', name='任务队列' if key == 'tasks' else '输出文件', exact=True).click()
         self.page.wait_for_timeout(200)
         self.assert_active(key)
 
@@ -307,12 +309,12 @@ class App:
                   .find(e => e.getAttribute('title') === t);
                 if (!b) return null;
                 return {bar: !!b.querySelector('span.bg-primary'),
-                        cls: b.className.includes('font-medium')};
+                        current: b.getAttribute('aria-current')};
             }""",
             NAV_RAIL_TITLE[key],
         )
         check(active is not None, f'找不到页签按钮 {NAV_RAIL_TITLE[key]}')
-        check(active['bar'], f'页签「{NAV_LABEL[key]}」未显示激活竖条（{active}）')
+        check(active['bar'] and active['current'] == 'page', f'页签「{NAV_LABEL[key]}」未显示当前页面（{active}）')
 
     def header_text(self) -> str:
         assert self.page is not None
@@ -330,7 +332,7 @@ class App:
 
     def assert_statusbar(self) -> None:
         assert self.page is not None
-        txt = self.page.inner_text('footer')
+        txt = self.page.get_by_test_id('app-statusbar').inner_text()
         for needle in ('吞吐', 'CPU', '累计', '输出：'):
             has_text(txt, needle, '状态栏')
 
@@ -421,7 +423,7 @@ def open_section(page: Page, title: str, want: bool = True) -> None:
     state = sec.get_attribute('data-state')
     if state is None or (state == 'open') == want:
         return
-    sec.locator('div').first.click()
+    sec.get_by_role('button', name=re.compile('^' + re.escape(title))).click()
     page.wait_for_timeout(250)
     after = sec.get_attribute('data-state')
     eq(after, 'open' if want else 'closed', f'分区「{title}」切换后状态')
@@ -463,14 +465,15 @@ def dtable_rows(page: Page) -> Locator:
 
 def click_text(page: Page, text: str, root: Locator | None = None) -> None:
     """点击可见的 button / a / div（按字面文案）。"""
-    scope = root if root is not None else page
+    scope = root if root is not None else page.locator('main')
     loc = scope.get_by_text(text, exact=True).first
     loc.wait_for(state='visible')
     loc.click()
 
 
 def button(root: Locator | Page, text: str, exact: bool = True) -> Locator:
-    loc = root.locator('button').filter(has_text=re.compile(f'^{re.escape(text)}$' if exact else re.escape(text)))
+    scope = root.locator('main') if isinstance(root, Page) else root
+    loc = scope.locator('button').filter(has_text=re.compile(f'^{re.escape(text)}$' if exact else re.escape(text)))
     return loc.first
 
 
@@ -478,9 +481,9 @@ def pick_select(page: Page, trigger: Locator, option_text: str) -> None:
     """base-ui Select：点触发器 → 点 option → 断言触发器显示新标签。"""
     before = trigger.inner_text().strip()
     trigger.click()
-    popup = page.locator('[data-slot="select-content"]')
+    popup = page.locator('[data-slot="select-content"]:visible')
     popup.first.wait_for(state='visible')
-    opt = page.locator('[data-slot="select-item"]').filter(
+    opt = page.locator('[data-slot="select-item"]:visible').filter(
         has_text=re.compile(f'^{re.escape(option_text)}$'))
     opt.first.wait_for(state='visible')
     opt.first.click()

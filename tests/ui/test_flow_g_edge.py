@@ -211,7 +211,7 @@ def test_g7(app: L.App) -> None:
             ' sh: document.documentElement.scrollHeight, ih: window.innerHeight})')
         if ov['sw'] > ov['iw'] + 1:
             problems.append(f'{label}: 页面横向滚动 {ov["sw"]}>{ov["iw"]}')
-        footer = page.locator('footer').bounding_box()
+        footer = page.get_by_test_id('app-statusbar').bounding_box()
         if footer is None or footer['y'] + footer['height'] > 769:
             problems.append(f'{label}: 底部状态栏被挤出视口 {footer}')
         clipped = page.evaluate(
@@ -220,6 +220,11 @@ def test_g7(app: L.App) -> None:
                 for (const el of document.querySelectorAll('main button, main a[download], header button')) {
                     const r = el.getBoundingClientRect();
                     if (r.width === 0 || r.height === 0) continue;
+                    const tableScroll = el.closest(".dt-wrap");
+                    if (tableScroll) {
+                        const bounds = tableScroll.getBoundingClientRect();
+                        if (bounds.left >= 0 && bounds.right <= innerWidth + 1 && getComputedStyle(tableScroll).overflowX === "auto") continue;
+                    }
                     if (r.right > window.innerWidth + 1 || r.left < -1) {
                         bad.push(((el.innerText || el.title || '?').trim().slice(0, 10)) +
                                  '@' + Math.round(r.left) + '-' + Math.round(r.right));

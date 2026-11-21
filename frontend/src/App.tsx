@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Toaster } from '@/components/ui/sonner'
 import { AppShell } from '@/components/shell/AppShell'
+import { TaskCenterTabs } from '@/components/shell/TaskCenterTabs'
 import type { NavKey } from '@/components/shell/nav'
 import { api } from '@/lib/api'
 import { friendlyError } from '@/lib/errors'
@@ -18,8 +19,8 @@ import { TasksPage } from '@/pages/TasksPage'
 const NAV_TITLE: Record<NavKey, string> = {
   split: '分件合并',
   convert: '通用转换',
-  tasks: '任务队列',
-  results: '结果与预览',
+  tasks: '任务中心',
+  results: '任务中心',
   settings: '设置',
   help: '使用帮助',
 }
@@ -210,10 +211,7 @@ export default function App() {
         nav={nav}
         onNav={go}
         product={
-          <div className="flex items-baseline gap-1.5">
-            <span className="text-[13px] font-semibold tracking-tight">OV 双层 PDF</span>
-            <span className="text-muted-foreground text-[10px]">档案数字化</span>
-          </div>
+          <div className="wb-brand-text"><strong>OV 双层 PDF</strong><small>档案数字化工作台</small></div>
         }
         title={NAV_TITLE[nav]}
         topRight={
@@ -241,16 +239,16 @@ export default function App() {
           <>
             <span className="kv">
               <span className="kv-k">吞吐</span>
-              <span className="kv-v">{metrics?.pages_per_sec ?? 0}</span>
+              <span className="kv-v">{metrics?.pages_per_sec ?? '—'}</span>
               <span className="kv-k">页/s</span>
             </span>
             <span className="kv">
               <span className="kv-k">CPU</span>
-              <span className="kv-v">{metrics?.cpu_percent ?? 0}%</span>
+              <span className="kv-v">{metrics ? `${metrics.cpu_percent}%` : '—'}</span>
             </span>
             <span className="kv">
               <span className="kv-k">累计</span>
-              <span className="kv-v">{metrics?.total_pages ?? 0}</span>
+              <span className="kv-v">{metrics?.total_pages ?? '—'}</span>
               <span className="kv-k">页</span>
             </span>
           </>
@@ -270,6 +268,8 @@ export default function App() {
           </>
         }
       >
+        {(nav === 'tasks' || nav === 'results') && <TaskCenterTabs value={nav} onChange={go} />}
+        <div className="wb-page-surface" {...((nav === 'tasks' || nav === 'results') ? { role: 'tabpanel', id: 'task-center-panel', 'aria-labelledby': 'task-view-' + nav } : {})}>
         {nav === 'split' && (
           <SplitPage
             tasks={tasks}
@@ -294,7 +294,7 @@ export default function App() {
           <TasksPage tasks={tasks} onPreview={goResults} onPurged={onPurged} onGoResults={goResults} />
         )}
         {nav === 'results' && <ResultsPage tasks={tasks} focusTaskId={focusTask} />}
-        {nav === 'settings' && <SettingsPage />}
+        {nav === 'settings' && <SettingsPage tasksRunning={running > 0} />}
         {nav === 'help' && (
           <HelpPage
             appVersion={version}
@@ -303,6 +303,7 @@ export default function App() {
             onOpenOutput={openOutput}
           />
         )}
+        </div>
       </AppShell>
       {/* 右下角：toast 放上面（top-center）会盖住路径输入框与工具条 */}
       <Toaster richColors position="bottom-right" />

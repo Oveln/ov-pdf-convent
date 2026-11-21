@@ -19,7 +19,7 @@ CONCURRENCY_SLACK = 2
 
 def _chips(page) -> dict[str, int]:
     out: dict[str, int] = {}
-    for text in page.locator('main .tb button').all_inner_texts():
+    for text in page.locator('main .wb-page-toolbar button').all_inner_texts():
         m = re.match(r'\s*(全部|进行中|已结束)\s*(\d+)', text)
         if m:
             out[m.group(1)] = int(m.group(2))
@@ -27,7 +27,7 @@ def _chips(page) -> dict[str, int]:
 
 
 def _footer(page) -> str:
-    return page.locator('main > div').last.inner_text()
+    return page.get_by_test_id('task-list-footer').inner_text()
 
 
 def _badges(page) -> list[str]:
@@ -40,7 +40,7 @@ def _row_count(page) -> int:
 
 def _toolbar_btn(page, label: str):
     """工具条按钮（chip / 清理）文案后面还跟着计数，不能用精确匹配。"""
-    return page.locator('main .tb button').filter(has_text=label).first
+    return page.locator('main .wb-page-toolbar button').filter(has_text=label).first
 
 
 @L.case('D0', '准备数据：提交 1 页转换任务并等它完成',
@@ -91,7 +91,7 @@ def _check_chip(page, label: str) -> list[str]:
 def test_d1(app: L.App) -> None:
     page = app.page
     app.nav('tasks')
-    L.has_text(page.inner_text('main .tb'), '任务队列', '任务页标题')
+    L.has_text(page.inner_text('main .wb-page-toolbar'), '任务队列', '任务页标题')
     chips = _chips(page)
     L.check({'全部', '进行中', '已结束'} <= set(chips), f'缺少筛选 chips：{chips}')
     L.check(chips['全部'] > 0, '任务列表为空，无法验证筛选（需要至少一条任务）')
@@ -260,7 +260,7 @@ def test_d6(app: L.App) -> None:
 def test_d8(app: L.App) -> None:
     page = app.page
     app.nav('results')
-    aside = page.locator('aside')
+    aside = page.locator('main aside')
     rows = aside.locator('div.h-7')
     L.check(rows.count() > 0, '结果树为空（需要至少一个带输出的任务）')
     L.has_text(aside.inner_text(), '件', '结果树节点')

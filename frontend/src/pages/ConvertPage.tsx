@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   Ban,
   Download,
@@ -20,6 +20,7 @@ import { EmptyHint } from '@/components/dense/EmptyHint'
 import { PREF, readNumPref } from '@/components/dense/prefs'
 import { FolderBar } from '@/components/archive/FolderBar'
 import { errText } from '@/components/archive/format'
+import { FileActions } from '@/components/shell/FileActions'
 import { PageToolbar } from '@/components/shell/PageToolbar'
 import { FirstRunGuide } from '@/components/shell/FirstRunGuide'
 import { Section } from '@/components/shell/Section'
@@ -256,6 +257,10 @@ export function ConvertPage({
   const [scan, setScan] = useState<ScanResult | null>(() => (cached?.scan as ScanResult) ?? null)
   const [scanning, setScanning] = useState(false)
   const [desktop, setDesktop] = useState(() => api.isDesktop())
+  const targetId = useId()
+  const targetLabelId = useId()
+  const fmtId = useId()
+  const fmtLabelId = useId()
   const [target, setTarget] = useState<TargetKey>(() => {
     const t = cached?.target
     return typeof t === 'string' && isTargetKey(t) ? t : 'image2pdf'
@@ -787,7 +792,7 @@ export function ConvertPage({
   }, [outHint, target, fmt, dpi, quality, keepStructure, autoRotate, rotateDeg, merge, zipOutput, skipExisting, overwrite])
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       {dragging && (
         <div className="border-primary bg-primary/5 pointer-events-none fixed inset-0 z-50 flex items-center justify-center border-2 border-dashed">
           <div className="bg-card flex items-center gap-2 rounded-[4px] border px-3 py-1.5 text-[12px] font-medium shadow-sm">
@@ -807,8 +812,8 @@ export function ConvertPage({
         actions={
           <>
             <Button
-              size="xs"
-              variant="ghost"
+              size="sm"
+              variant="outline"
               disabled={!hasSource || previewing}
               onClick={() => void runPreview()}
               title="不写盘、不做 OCR，只算出将产出什么"
@@ -821,7 +826,7 @@ export function ConvertPage({
               预览
             </Button>
             <Button
-              size="xs"
+              size="sm"
               variant="default"
               disabled={busy || !hasSource || running || sourceStale}
               title={
@@ -837,8 +842,8 @@ export function ConvertPage({
               开始转换
             </Button>
             <Button
-              size="xs"
-              variant={confirmStop ? 'destructive' : 'ghost'}
+              size="sm"
+              variant={confirmStop ? 'destructive' : 'outline'}
               disabled={!running && !confirmStop}
               title={
                 confirmStop
@@ -850,55 +855,68 @@ export function ConvertPage({
               <Ban className="size-4" />
               {confirmStop ? '确认停止' : '停止'}
             </Button>
-            <Button
-              size="xs"
-              variant="ghost"
-              disabled={!taskId && !scan?.files.length}
-              title="导出「文件名 → 页数」Excel 清单"
-              onClick={() => void exportList()}
-            >
-              <FileSpreadsheet className="size-4" />
-              导出清单
-            </Button>
-            <Button size="xs" variant="ghost" disabled={!taskId} onClick={() => void exportLog()}>
-              <Download className="size-4" />
-              导出日志
-            </Button>
+            <FileActions
+              actions={[
+                {
+                  label: '导出清单',
+                  icon: FileSpreadsheet,
+                  disabled: !taskId && !scan?.files.length,
+                  title: '导出「文件名 → 页数」Excel 清单',
+                  onSelect: () => void exportList(),
+                },
+                {
+                  label: '导出日志',
+                  icon: Download,
+                  disabled: !taskId,
+                  onSelect: () => void exportLog(),
+                },
+              ]}
+            />
           </>
         }
       >
-        <Select
-          items={TARGET_ITEMS}
-          value={target}
-          onValueChange={(v) => {
-            if (typeof v === 'string' && isTargetKey(v)) {
-              setTarget(v)
-              setManualPick(true)
-              setPreview(null)
-            }
-          }}
-        >
-          <SelectTrigger size="sm" className="h-6 w-[148px] shrink-0 text-[12px]">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {TARGET_ITEMS.map((it) => (
-              <SelectItem key={it.value} value={it.value}>
-                {it.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <div className="flex items-center gap-2">
+          <label id={targetLabelId} htmlFor={targetId} className="font-medium text-[13px]">转换方向</label>
+          <Select
+            items={TARGET_ITEMS}
+            value={target}
+            onValueChange={(v) => {
+              if (typeof v === 'string' && isTargetKey(v)) {
+                setTarget(v)
+                setManualPick(true)
+                setPreview(null)
+              }
+            }}
+          >
+            <SelectTrigger
+              id={targetId}
+              aria-labelledby={targetLabelId}
+              size="sm"
+              className="w-40 text-[13px] data-[size=sm]:rounded-[4px]"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {TARGET_ITEMS.map((it) => (
+                <SelectItem key={it.value} value={it.value}>
+                  {it.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
 
-        <span className="text-muted-foreground shrink-0 text-[11px]">DPI</span>
-        <Input
-          type="number"
-          min={72}
-          max={600}
-          value={dpi}
-          onChange={(e) => setDpi(e.target.value)}
-          className="h-6 w-[62px] shrink-0 rounded-[3px] px-1.5 py-0 text-[12px] md:text-[12px]"
-        />
+        <label className="ml-1 flex items-center gap-2 text-[13px]">
+          <span className="font-medium">DPI</span>
+          <Input
+            type="number"
+            min={72}
+            max={600}
+            value={dpi}
+            onChange={(e) => setDpi(e.target.value)}
+            className="h-7 w-20 rounded-[4px] px-2 py-0 text-[13px] md:text-[13px]"
+          />
+        </label>
       </PageToolbar>
 
       <FirstRunGuide onOpenHelp={onOpenHelp} />
@@ -936,150 +954,160 @@ export function ConvertPage({
         onOpenChange={setOptOpen}
         className="shrink-0 border-b"
       >
-      <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 bg-card px-2 py-1 text-[12px]">
-        {target === 'image2pdf' && (
-          <>
-            <span
-              className="sec-title shrink-0"
-              title="双层PDF = 图像层 + 不可见文本层（可搜索，做 OCR）；普通PDF 不做 OCR，速度快"
-            >
-              输出格式
-            </span>
-            <Select
-              items={FMT_ITEMS}
-              value={fmt}
-              onValueChange={(v) => {
-                if (v === 'searchable' || v === 'pdf') setFmt(v)
-              }}
-            >
-              <SelectTrigger size="sm" className="h-6 w-40 shrink-0 text-[11px]">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {FMT_ITEMS.map((it) => (
-                  <SelectItem key={it.value} value={it.value}>
-                    {it.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <span className="text-muted-foreground shrink-0 text-[11px]">质量</span>
-            <Input
-              type="number"
-              min={50}
-              max={95}
-              value={quality}
-              onChange={(e) => setQuality(e.target.value)}
-              className="h-6 w-[54px] shrink-0 rounded-[3px] px-1.5 py-0 text-[12px] md:text-[12px]"
-            />
-            <span className="bg-border h-4 w-px" />
-          </>
-        )}
+        <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 bg-card px-3 py-2 text-[13px] sm:px-4">
+          {target === 'image2pdf' && (
+            <>
+              <div className="flex items-center gap-2">
+                <label
+                  id={fmtLabelId}
+                  htmlFor={fmtId}
+                  className="font-medium"
+                  title="双层PDF = 图像层 + 不可见文本层（可搜索，做 OCR）；普通PDF 不做 OCR，速度快"
+                >
+                  输出格式
+                </label>
+                <Select
+                  items={FMT_ITEMS}
+                  value={fmt}
+                  onValueChange={(v) => {
+                    if (v === 'searchable' || v === 'pdf') setFmt(v)
+                  }}
+                >
+                  <SelectTrigger
+                    id={fmtId}
+                    aria-labelledby={fmtLabelId}
+                    size="sm"
+                    className="w-40 text-[13px] data-[size=sm]:rounded-[4px]"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {FMT_ITEMS.map((it) => (
+                      <SelectItem key={it.value} value={it.value}>
+                        {it.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <label className="flex items-center gap-2">
+                <span className="font-medium">质量</span>
+                <Input
+                  type="number"
+                  min={50}
+                  max={95}
+                  value={quality}
+                  onChange={(e) => setQuality(e.target.value)}
+                  className="h-7 w-16 rounded-[4px] px-2 py-0 text-[13px] md:text-[13px]"
+                />
+              </label>
+            </>
+          )}
 
-        <label
-          className="flex shrink-0 items-center gap-1"
-          title="保留源目录层级：输出/<相对目录>/<原文件名>.<新扩展>；取消勾选则全部平铺到输出根"
-        >
-          <input
-            type="checkbox"
-            className="size-4 accent-primary"
-            checked={keepStructure}
-            onChange={(e) => {
-              setKeepStructure(e.target.checked)
-              setPreview(null)
-            }}
-          />
-          保持文件夹结构
-        </label>
-        <label
-          className="flex shrink-0 items-center gap-1"
-          title="按 EXIF 方向标签与文字方向自动把侧躺 90/270 的图转正（产物页面跟着正过来）；关掉则保持源方向"
-        >
-          <input
-            type="checkbox"
-            className="size-4 accent-primary"
-            checked={autoRotate}
-            onChange={(e) => {
-              setAutoRotate(e.target.checked)
-              setPreview(null)
-            }}
-          />
-          自动转正
-        </label>
-        <Select
-          items={ROT_ITEMS}
-          value={rotateDeg}
-          onValueChange={(v) => {
-            if (v) setRotateDeg(v)
-            setPreview(null)
-          }}
-        >
-          <SelectTrigger
-            size="sm"
-            className="h-6 w-[112px] shrink-0 text-[11px]"
-            title="人工兜底：整批先顺时针再转这个角度（自动转正之前生效），用于 180° 倒置等自动判不出的情况"
-          >
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {ROT_ITEMS.map((it) => (
-              <SelectItem key={it.value} value={it.value}>
-                {it.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        {target === 'image2pdf' && (
-          <label className="flex shrink-0 items-center gap-1" title="整批合成一份 PDF，名字取源文件夹名">
-            <input
-              type="checkbox"
-              className="size-4 accent-primary"
-              checked={merge}
-              onChange={(e) => {
-                setMerge(e.target.checked)
-                setPreview(null)
-              }}
-            />
-            合并为一个 PDF
-          </label>
-        )}
-        {ZIP_DIRS.has(target) && (
           <label
             className="flex shrink-0 items-center gap-1"
-            title="逐页出图（PDF→PNG/JPG、TIFF→PNG）：不勾选时每个源文件单独建一个同名文件夹（<原名>\p001.png…）；勾选后多页源打成一个 <原名>.png.zip（解压同样是 <原名>\p001.png…），单页源仍是一张图"
+            title="保留源目录层级：输出/<相对目录>/<原文件名>.<新扩展>；取消勾选则全部平铺到输出根"
           >
             <input
               type="checkbox"
               className="size-4 accent-primary"
-              checked={zipOutput}
+              checked={keepStructure}
               onChange={(e) => {
-                setZipOutput(e.target.checked)
+                setKeepStructure(e.target.checked)
                 setPreview(null)
               }}
             />
-            压缩成 ZIP
+            保持文件夹结构
           </label>
-        )}
-        <span className="bg-border h-4 w-px" />
-        <label className="flex shrink-0 items-center gap-1" title="产物已存在则跳过（状态=跳过）">
-          <input
-            type="checkbox"
-            className="size-4 accent-primary"
-            checked={skipExisting}
-            onChange={(e) => setSkipExisting(e.target.checked)}
-          />
-          跳过已存在
-        </label>
-        <label className="flex shrink-0 items-center gap-1" title="产物已存在则覆盖（优先于跳过）">
-          <input
-            type="checkbox"
-            className="size-4 accent-primary"
-            checked={overwrite}
-            onChange={(e) => setOverwrite(e.target.checked)}
-          />
-          覆盖
-        </label>
-      </div>
+          <label
+            className="flex shrink-0 items-center gap-1"
+            title="按 EXIF 方向标签与文字方向自动把侧躺 90/270 的图转正（产物页面跟着正过来）；关掉则保持源方向"
+          >
+            <input
+              type="checkbox"
+              className="size-4 accent-primary"
+              checked={autoRotate}
+              onChange={(e) => {
+                setAutoRotate(e.target.checked)
+                setPreview(null)
+              }}
+            />
+            自动转正
+          </label>
+          <Select
+            items={ROT_ITEMS}
+            value={rotateDeg}
+            onValueChange={(v) => {
+              if (v) setRotateDeg(v)
+              setPreview(null)
+            }}
+          >
+            <SelectTrigger
+              size="sm"
+              className="w-32 text-[13px] data-[size=sm]:rounded-[4px]"
+              aria-label="手动旋转方向"
+              title="人工兜底：整批先顺时针再转这个角度（自动转正之前生效），用于 180° 倒置等自动判不出的情况"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {ROT_ITEMS.map((it) => (
+                <SelectItem key={it.value} value={it.value}>
+                  {it.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          {target === 'image2pdf' && (
+            <label className="flex shrink-0 items-center gap-1" title="整批合成一份 PDF，名字取源文件夹名">
+              <input
+                type="checkbox"
+                className="size-4 accent-primary"
+                checked={merge}
+                onChange={(e) => {
+                  setMerge(e.target.checked)
+                  setPreview(null)
+                }}
+              />
+              合并为一个 PDF
+            </label>
+          )}
+          {ZIP_DIRS.has(target) && (
+            <label
+              className="flex shrink-0 items-center gap-1"
+              title="逐页出图（PDF→PNG/JPG、TIFF→PNG）：不勾选时每个源文件单独建一个同名文件夹（<原名>\p001.png…）；勾选后多页源打成一个 <原名>.png.zip（解压同样是 <原名>\p001.png…），单页源仍是一张图"
+            >
+              <input
+                type="checkbox"
+                className="size-4 accent-primary"
+                checked={zipOutput}
+                onChange={(e) => {
+                  setZipOutput(e.target.checked)
+                  setPreview(null)
+                }}
+              />
+              压缩成 ZIP
+            </label>
+          )}
+          <label className="flex shrink-0 items-center gap-1" title="产物已存在则跳过（状态=跳过）">
+            <input
+              type="checkbox"
+              className="size-4 accent-primary"
+              checked={skipExisting}
+              onChange={(e) => setSkipExisting(e.target.checked)}
+            />
+            跳过已存在
+          </label>
+          <label className="flex shrink-0 items-center gap-1" title="产物已存在则覆盖（优先于跳过）">
+            <input
+              type="checkbox"
+              className="size-4 accent-primary"
+              checked={overwrite}
+              onChange={(e) => setOverwrite(e.target.checked)}
+            />
+            覆盖
+          </label>
+        </div>
       </Section>
 
       <Section

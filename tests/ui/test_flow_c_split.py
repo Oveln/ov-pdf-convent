@@ -54,7 +54,7 @@ def test_c1(app: L.App) -> None:
     L.open_section(page, '合并选项')
     L.has_text(L.section_text(page, '合并清单'), '导入分件表或点「按页流自动分件」', '分件合并空态')
     # 任务书里写的是「三子模式」，实现只有两个模式按钮；「批量合并」是页面标题而不是模式
-    L.eq(page.locator('main .tb button').filter(has_text=re.compile('^(直接合并|分件合并)$')).count(), 2,
+    L.eq(page.get_by_role('main').get_by_role('group', name='合并模式', exact=True).get_by_role('button').count(), 2,
          '模式按钮数量（实现只有 直接合并 / 分件合并 两个）')
     L.note('任务书说「三子模式」，实际只有 直接合并 / 分件合并 两个；「批量合并」是页面标题')
     # 列号默认值 = 客户既有模板的固定列位（TEMPLATE_COLUMNS）；用锚定正则避免「页号」命中「终止页号分隔符」
@@ -86,7 +86,7 @@ def test_c2(app: L.App) -> None:
     rows = L.section_rows(page, '合并清单')
     L.wait_count(rows, 1, '合并清单行数')
     row = rows.first.inner_text()
-    for needle in ('archive', '1-40', '待处理', 'archive.pdf'):
+    for needle in ('根目录', '1-40', '待处理', '根目录.pdf'):
         L.has_text(row, needle, '直接合并清单行')
 
     src = page.locator('input[placeholder*="扫描件"]').first
@@ -137,7 +137,7 @@ def test_c4(app: L.App) -> None:
     L.has_text(L.section(page, '合并清单').inner_text(), '分组 3 个', '合并清单分组数')
     first = L.section_rows(page, '合并清单').first.inner_text()
     L.has_text(first, '001-002-0001-001', '合并清单档号')
-    L.has_text(first, '_示例：关于××的通知.pdf', '合并清单输出名（命名模板）')
+    L.has_text(first, '→ 示例：关于××的通知.pdf', '默认仅以题名生成输出名')
     L.has_text(first, '1-3', '合并清单页区间')
 
     # 表头与单元格必须按同一顺序（修复 P1 错位）：表头以 tbody 顺序为准
@@ -173,7 +173,7 @@ def test_c5(app: L.App) -> None:
     L.eq(row2.locator('td').nth(7).inner_text().strip(), '3', '第 2 行页数列')
 
     group2 = L.section_rows(page, '合并清单').nth(1).inner_text()
-    L.has_text(group2, '001-002-0001-002_测试报告.pdf', '合并清单第 2 行输出名')
+    L.has_text(group2, '→ 测试报告.pdf', '合并清单第 2 行按题名输出')
     L.has_text(group2, '4-6', '合并清单第 2 行页区间')
     L.has_text(_sheet_summary(page), '已覆盖 40 页', '编辑后覆盖页数')
     app.shot('c5-inline-edit')
@@ -247,6 +247,11 @@ def test_c8(app: L.App) -> None:
 def test_c9(app: L.App) -> None:
     page = app.page
     out = L.ART / 'c-split'
+    # 前两项用例有意留下空洞；主按钮必须先阻止缺页提交。
+    L.check(L.button(page, '开始').is_disabled(), '有空洞时不允许开始')
+    _fill_cell(page, 1, 2, '4-40')
+    L.wait_text(_sheet(app), '校验通过', '补齐页号后通过校验')
+    L.check(L.button(page, '开始').is_enabled(), '校验通过后可以开始')
     L.button(page, '开始').click()
     toast_text = L.toast(page, '已开始分件合并', timeout=15_000)
     m = re.search(r'([0-9a-f]{12})', toast_text)
@@ -262,12 +267,14 @@ def test_c9(app: L.App) -> None:
     app.shot('c9-footer-status')
 
     # 导出（留在本页，避免切页签把面板状态清掉）
+    page.get_by_role('main').locator('details > summary').filter(has_text='文件操作').click()
     log_path = L.download(page, L.button(page, '导出日志'), out / f'{tid}.log')
     log_text = log_path.read_text(encoding='utf-8', errors='replace')
     L.has_text(log_text, '任务创建', '导出日志内容')
     L.has_text(log_text, '任务结束', '导出日志内容（结束行）')
     sheet_xlsx = L.download(page, L.button(page, '导出分件表'), out / '分件表-导出.xlsx')
     L.check(L.xlsx_ok(sheet_xlsx), '导出的分件表不是合法 xlsx')
+    page.get_by_role('main').locator('details > summary').filter(has_text='文件操作').click()
     task_xlsx = L.download(page, L.button(page, '导出清单'), out / '任务清单-导出.xlsx')
     L.check(L.xlsx_ok(task_xlsx), '导出的任务清单不是合法 xlsx')
     L.note(f'日志 {log_path.stat().st_size}B；分件表 {sheet_xlsx.stat().st_size}B；'

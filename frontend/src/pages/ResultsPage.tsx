@@ -73,8 +73,8 @@ export function ResultsPage({ tasks, focusTaskId }: ResultsPageProps) {
   }
 
   return (
-    <div className="flex min-h-0 flex-1">
-      <aside className="flex w-[280px] shrink-0 flex-col border-r">
+    <div className="wb-results-page flex min-h-0 flex-1">
+      <aside className="wb-result-tree flex shrink-0 flex-col border-r">
         <PageToolbar
           title="输出文件"
           summary={`${previewable.length} 批`}

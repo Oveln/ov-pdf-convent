@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import {
   Ban,
@@ -47,6 +47,7 @@ import {
   readNumPref,
   readPref,
 } from '@/components/dense/prefs'
+import { FileActions } from '@/components/shell/FileActions'
 import { FirstRunGuide } from '@/components/shell/FirstRunGuide'
 import { PageToolbar } from '@/components/shell/PageToolbar'
 import { Section } from '@/components/shell/Section'
@@ -134,6 +135,7 @@ export function SplitPage({
   const initRef = useRef<Record<string, unknown> | null | undefined>(undefined)
   if (initRef.current === undefined) initRef.current = loadTab('split')
   const cached = initRef.current
+  const modeLabelId = useId()
   const [mode, setMode] = useState<Mode>(() => (cached?.mode === 'split' ? 'split' : 'direct'))
   const [sourceKind, setSourceKind] = useState<SourceKind>(() => {
     const k = cached?.sourceKind
@@ -984,7 +986,7 @@ export function SplitPage({
       : '导入分件表或点「按页流自动分件」；下方表格可逐行编辑'
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <input
         ref={dirInputRef}
         type="file"
@@ -1002,12 +1004,12 @@ export function SplitPage({
 
       <PageToolbar
         title="批量合并"
-        summary={mode === 'direct' ? '直接合并' : '分件合并'}
+        summary={mode === 'direct' ? '按末层目录合并为独立文件' : '按分件表的页号范围合并'}
         actions={
           <>
             <Button
-              size="xs"
-              variant="ghost"
+              size="sm"
+              variant="outline"
               disabled={!hasSource || previewing}
               onClick={() => void runPreview()}
               title="不写盘、不做 OCR，只算出将产出什么"
@@ -1021,7 +1023,7 @@ export function SplitPage({
             </Button>
             <span className="inline-flex" title={startHint}>
               <Button
-                size="xs"
+                size="sm"
                 variant="default"
                 disabled={!canStart || submitting}
                 onClick={() => void submit()}
@@ -1035,8 +1037,8 @@ export function SplitPage({
               </Button>
             </span>
             <Button
-              size="xs"
-              variant={confirmStop ? 'destructive' : 'ghost'}
+              size="sm"
+              variant={confirmStop ? 'destructive' : 'outline'}
               disabled={!running && !confirmStop}
               title={
                 confirmStop
@@ -1048,38 +1050,40 @@ export function SplitPage({
               <Ban className="size-4" />
               {confirmStop ? '确认停止' : '停止'}
             </Button>
-            <Button
-              size="xs"
-              variant="ghost"
-              disabled={!taskId && !scan?.files.length}
-              title="导出「文件名 → 页数」Excel 清单"
-              onClick={() => void exportList()}
-            >
-              <FileSpreadsheet className="size-4" />
-              导出清单
-            </Button>
-            <Button
-              size="xs"
-              variant="ghost"
-              disabled={!scan || scan.files.length === 0}
-              title="导出元数据 Excel（案卷分组的卷内起止页；已导入分件表时附「分件表」工作表，不必等转换）"
-              onClick={() => void exportMeta()}
-            >
-              <FileSpreadsheet className="size-4" />
-              导出元数据
-            </Button>
-            <Button size="xs" variant="ghost" disabled={!taskId} onClick={() => void exportLog()}>
-              <Download className="size-4" />
-              导出日志
-            </Button>
+            <FileActions
+              actions={[
+                {
+                  label: '导出清单',
+                  icon: FileSpreadsheet,
+                  disabled: !taskId && !scan?.files.length,
+                  title: '导出「文件名 → 页数」Excel 清单',
+                  onSelect: () => void exportList(),
+                },
+                {
+                  label: '导出元数据',
+                  icon: FileSpreadsheet,
+                  disabled: !scan || scan.files.length === 0,
+                  title: '导出元数据 Excel（案卷分组的卷内起止页；已导入分件表时附「分件表」工作表，不必等转换）',
+                  onSelect: () => void exportMeta(),
+                },
+                {
+                  label: '导出日志',
+                  icon: Download,
+                  disabled: !taskId,
+                  onSelect: () => void exportLog(),
+                },
+              ]}
+            />
           </>
         }
       >
-        <div className="flex items-center gap-0.5 rounded border p-0.5">
+        <span id={modeLabelId} className="font-medium text-[13px]">合并模式</span>
+        <div role="group" aria-labelledby={modeLabelId} className="flex items-center gap-0.5 rounded-[4px] border bg-muted/35 p-0.5">
           <Button
-            size="xs"
+            size="sm"
             variant={mode === 'direct' ? 'default' : 'ghost'}
-            className="h-5 px-2 text-[11px]"
+            aria-pressed={mode === 'direct'}
+            className="h-7 rounded-[4px] px-3 text-[13px]"
             onClick={() => {
               setMode('direct')
               setPreview(null)
@@ -1088,9 +1092,10 @@ export function SplitPage({
             直接合并
           </Button>
           <Button
-            size="xs"
+            size="sm"
             variant={mode === 'split' ? 'default' : 'ghost'}
-            className="h-5 px-2 text-[11px]"
+            aria-pressed={mode === 'split'}
+            className="h-7 rounded-[4px] px-3 text-[13px]"
             onClick={() => {
               setMode('split')
               setPreview(null)

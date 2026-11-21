@@ -346,13 +346,14 @@ export const api = {
   },
 
   /**
-   * 选本机文件夹：桌面窗口（pywebview）走原生对话框，浏览器模式返回 '' 由调用方退化上传。
+   * 选本机文件夹：桌面窗口优先 Electron、兼容 pywebview 原生对话框，浏览器模式返回 '' 由调用方退化上传。
    */
   pickFolder: async (initial = ''): Promise<string> => {
-    const bridge = typeof window !== 'undefined' ? window.pywebview?.api : undefined
-    if (!bridge?.pick_folder) return ''
+    const desktop = typeof window !== 'undefined' ? window.ovDesktop : undefined
+    const legacy = typeof window !== 'undefined' ? window.pywebview?.api : undefined
+    if (!desktop?.pickFolder && !legacy?.pick_folder) return ''
     try {
-      const p = await bridge.pick_folder(initial)
+      const p = desktop?.pickFolder ? await desktop.pickFolder(initial) : await legacy!.pick_folder(initial)
       return typeof p === 'string' ? p : ''
     } catch {
       return ''
@@ -361,19 +362,20 @@ export const api = {
 
   /** 选本机文件（Excel 等）：桌面窗口走原生对话框，浏览器模式返回 '' */
   pickFile: async (types: string[] = ['Excel 文件 (*.xlsx)']): Promise<string> => {
-    const bridge = typeof window !== 'undefined' ? window.pywebview?.api : undefined
-    if (!bridge?.pick_file) return ''
+    const desktop = typeof window !== 'undefined' ? window.ovDesktop : undefined
+    const legacy = typeof window !== 'undefined' ? window.pywebview?.api : undefined
+    if (!desktop?.pickFile && !legacy?.pick_file) return ''
     try {
-      const p = await bridge.pick_file(types)
+      const p = desktop?.pickFile ? await desktop.pickFile(types) : await legacy!.pick_file!(types)
       return typeof p === 'string' ? p : ''
     } catch {
       return ''
     }
   },
 
-  /** 是否运行在桌面窗口（pywebview 桥可用） */
+  /** 是否运行在桌面窗口（Electron 或 pywebview 桥可用） */
   isDesktop: (): boolean =>
-    typeof window !== 'undefined' && !!window.pywebview?.api?.pick_folder,
+    typeof window !== 'undefined' && !!(window.ovDesktop?.pickFolder || window.pywebview?.api?.pick_folder),
 
   /**
    * 桌面桥就绪回调。pywebview 的 `window.pywebview` 是**页面加载之后**才注入的，
@@ -381,7 +383,7 @@ export const api = {
    */
   onDesktopReady: (cb: () => void): (() => void) => {
     if (typeof window === 'undefined') return () => {}
-    if (window.pywebview?.api?.pick_folder) {
+    if (window.ovDesktop?.pickFolder || window.pywebview?.api?.pick_folder) {
       cb()
       return () => {}
     }
