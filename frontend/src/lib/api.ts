@@ -1,6 +1,5 @@
 import type {
   BoxLine,
-  IntakeResult,
   MetricsSnap,
   PreviewResult,
   ScanFile,
@@ -78,69 +77,7 @@ export const api = {
   metrics: (): Promise<MetricsSnap> => fetch('/api/metrics').then(j),
   tasks: (): Promise<TaskSummary[]> => fetch('/api/tasks').then(j),
 
-  /** 通用转换：直接带文件提交；deduped=true 表示后端命中同指纹活跃任务、未新建 */
-  submit: (files: File[], target: string, options: object): Promise<{ task_id: string; deduped?: boolean }> => {
-    const fd = new FormData()
-    files.forEach((f) => fd.append('files', f))
-    fd.append('target', target)
-    fd.append('options', JSON.stringify(options))
-    return fetch('/api/tasks', { method: 'POST', body: fd }).then(j)
-  },
-
-  /** 复用已上传的页流提交任务（分件合并走这条，避免二次上传）；deduped 同上 */
-  submitIntake: (
-    intakeId: string,
-    target: string,
-    options: object,
-  ): Promise<{ task_id: string; deduped?: boolean }> => {
-    const fd = new FormData()
-    fd.append('intake_id', intakeId)
-    fd.append('target', target)
-    fd.append('options', JSON.stringify(options))
-    return fetch('/api/tasks', { method: 'POST', body: fd }).then(j)
-  },
-
   /* ---------------- 分件合并 ---------------- */
-
-  /**
-   * 上传扫描件页流，返回总页数与逐文件页数。
-   * `rels` 与 files 同序，每项是该文件相对「用户所选根目录」的 POSIX 路径
-   * （webkitRelativePath 去掉第一段）；给出时后端按 rel 建目录落盘，
-   * 各案卷目录里的同名文件（001/1.jpg 与 002/1.jpg）不再互相覆盖。
-   */
-  intake: (
-    files: File[],
-    rels?: string[],
-    onProgress?: (pct: number) => void,
-  ): Promise<IntakeResult> =>
-    new Promise((resolve, reject) => {
-      const fd = new FormData()
-      files.forEach((f) => fd.append('files', f))
-      if (rels && rels.length === files.length) fd.append('rels', JSON.stringify(rels))
-      const xhr = new XMLHttpRequest()
-      xhr.open('POST', '/api/intake')
-      xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable && onProgress) onProgress((e.loaded / e.total) * 100)
-      }
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          try {
-            resolve(JSON.parse(xhr.responseText))
-          } catch (err) {
-            reject(err instanceof Error ? err : new Error('返回不是合法 JSON'))
-          }
-        } else {
-          reject(new Error(detailOf(xhr.responseText) || `上传失败（HTTP ${xhr.status}）`))
-        }
-      }
-      xhr.onerror = () => reject(new Error('上传失败（网络错误）'))
-      xhr.send(fd)
-    }),
-
-  getIntake: (id: string): Promise<IntakeResult> => fetch(`/api/intake/${id}`).then(j),
-
-  dropIntake: (id: string): Promise<{ ok: boolean }> =>
-    fetch(`/api/intake/${id}`, { method: 'DELETE' }).then(j),
 
   /**
    * 分件表校验：回填 start/end/pages/g_start/g_end/issues 与覆盖情况。
@@ -169,7 +106,7 @@ export const api = {
     return fetch('/api/sheet/parse', { method: 'POST', body: fd }).then(j)
   },
 
-  /** 导出分件表 / 卷内目录 xlsx（触发浏览器下载） */
+  /** 导出分件表 / 卷内目录 xlsx（触发文件下载） */
   exportSheet: async (
     rows: SheetRow[],
     totalPages: number,
@@ -281,10 +218,6 @@ export const api = {
 
   /* ---------------- 文件清单导出（文件名 → 页数） ---------------- */
 
-  /** 导出页流清单 xlsx：按上传顺序给出每个扫描件的页数与起止页 */
-  exportIntake: (iid: string, filename = '页流清单.xlsx'): Promise<void> =>
-    downloadBlob(`/api/intake/${iid}/export`, filename),
-
   /** 导出任务清单 xlsx：逐文件页数 / 中文状态 / 输出文件名 */
   exportTask: (tid: string, filename?: string): Promise<void> =>
     downloadBlob(`/api/tasks/${tid}/export`, filename ?? `${tid}_清单.xlsx`),
@@ -313,8 +246,7 @@ export const api = {
   /** dry-run 预览：不写盘、不做 OCR，只算将产出什么 */
   previewTask: (payload: {
     target: string
-    source_folder?: string
-    intake_id?: string
+    source_folder: string
     options: object
   }): Promise<PreviewResult> =>
     fetch('/api/tasks/preview', {
@@ -345,43 +277,16 @@ export const api = {
     return fetch('/api/tasks', { method: 'POST', body: fd }).then(j)
   },
 
-  /** 选本机文件夹：桌面窗口走 Electron 原生对话框；浏览器模式返回 '' 由调用方退化上传 */
+  /** 选本机文件夹：Electron 原生对话框（preload 注入的 ovDesktop 桥；桥不可用返回 ''） */
   pickFolder: async (initial = ''): Promise<string> => {
-    const desktop = typeof window !== 'undefined' ? window.ovDesktop : undefined
-    if (!desktop?.pickFolder) return ''
     try {
-      const p = await desktop.pickFolder(initial)
+      const p = await window.ovDesktop?.pickFolder(initial)
       return typeof p === 'string' ? p : ''
     } catch {
       return ''
     }
   },
 
-  /** 选本机文件（Excel 等）：桌面窗口走 Electron 原生对话框，浏览器模式返回 '' */
-  pickFile: async (types: string[] = ['Excel 文件 (*.xlsx)']): Promise<string> => {
-    const desktop = typeof window !== 'undefined' ? window.ovDesktop : undefined
-    if (!desktop?.pickFile) return ''
-    try {
-      const p = await desktop.pickFile(types)
-      return typeof p === 'string' ? p : ''
-    } catch {
-      return ''
-    }
-  },
-
-  /** 是否运行在桌面窗口（Electron 桥已注入） */
-  isDesktop: (): boolean =>
-    typeof window !== 'undefined' && !!window.ovDesktop?.pickFolder,
-
-  /**
-   * 桌面桥就绪回调。Electron 的 preload 在页面脚本执行前注入 `window.ovDesktop`，
-   * 挂载时即可判定；浏览器模式不触发回调，返回空退订函数。
-   */
-  onDesktopReady: (cb: () => void): (() => void) => {
-    if (typeof window === 'undefined') return () => {}
-    if (window.ovDesktop?.pickFolder) cb()
-    return () => {}
-  },
 }
 
 /**

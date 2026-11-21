@@ -91,7 +91,11 @@ def test_f4(app: L.App) -> None:
        expect='显示Electron桌面版和真实路径，不用旧程序目录代替')
 def test_f5(app: L.App) -> None:
     page = app.page
-    page.add_init_script("""window.ovDesktop = { pickFolder: async()=>'', pickFile:async()=>'', getInfo:async()=>({mode:'electron',version:'1.2.3',platform:'win32',packaged:false,dataDir:'C:/DesktopFixture/data',logDir:'C:/DesktopFixture/logs',mainLogDir:'C:/DesktopFixture/mainlogs'}) }""")
+    # context 级桥 mock 是不可写属性；本用例用 defineProperty 重定义 getInfo 的返回值
+    page.add_init_script("""Object.defineProperty(window, 'ovDesktop', { configurable: true, value: Object.freeze({
+      pickFolder: () => Promise.resolve(window.__ovPickFolder || ''),
+      getInfo: async () => ({mode:'electron',version:'1.2.3',platform:'win32',packaged:false,dataDir:'C:/DesktopFixture/data',logDir:'C:/DesktopFixture/logs',mainLogDir:'C:/DesktopFixture/mainlogs'})
+    }) })""")
     page.goto(L.BASE_URL + '/?nav=help', wait_until='networkidle')
     runtime = page.get_by_test_id('desktop-runtime-info')
     L.eq(runtime.count(), 1, '显示桌面运行信息')

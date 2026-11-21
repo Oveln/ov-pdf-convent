@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""一条命令跑完 OV 双层 PDF 转换器（浏览器版）的全部 UI 验收场景。
+"""一条命令跑完 OV 双层 PDF 转换器（Electron 工作台，ovDesktop 桥 mock）的全部 UI 验收场景。
 
 用法::
 
@@ -148,7 +148,7 @@ def write_report(runs: list[dict], meta: dict) -> Path:
     failed = [c for c in all_cases if c['status'] != 'pass']
 
     md: list[str] = []
-    md.append('# OV 双层 PDF 转换器 · 浏览器版 UI 验收报告\n')
+    md.append('# OV 双层 PDF 转换器 · 工作台 UI 验收报告（Electron 桥 mock）\n')
     md.append(f'- 运行时间：{meta["started"]}（用时 {meta["elapsed"]}s）')
     md.append(f'- 目标：{L.BASE_URL}（源码版托管 frontend/dist）')
     md.append(f'- 浏览器：Playwright {meta["pw_version"]} + 系统 Edge（channel=msedge, headless）')

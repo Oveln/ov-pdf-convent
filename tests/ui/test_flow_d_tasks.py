@@ -44,12 +44,12 @@ def _toolbar_btn(page, label: str):
 
 
 @L.case('D0', '准备数据：提交 1 页转换任务并等它完成',
-       steps='转换页上传 sample1.png → 点「开始转换」→ 任务页等已完成',
+       steps='转换页选含 sample1.png 的目录 → 点「开始转换」→ 任务页等已完成',
        expect='任务进入已完成并带 1 个 PDF 输出（后续用例需要「已完成且有输出」的行）')
 def test_d0(app: L.App) -> None:
     page = app.page
     app.nav('convert')
-    page.set_input_files('main input[type=file][accept]', str(L.SAMPLES / 'sample1.png'))
+    L.pick_src(app, L.sample_dir('d-tasks', ['sample1.png']), wait='扫描完成：1 个文件 / 1 页')
     L.wait_text(L.section(page, '待转换清单'), 'sample1.png', '待转换清单出现文件')
     L.button(page, '开始转换').click()
     L.toast(page, '已开始转换', kind='success', timeout=20_000)

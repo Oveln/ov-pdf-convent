@@ -19,7 +19,6 @@ from PIL import Image
 
 from .. import settings
 from ..core.errors import humanize
-from ..intake import intakes
 from ..metrics import metrics
 from ..pipeline import TARGETS, pipeline, task_fingerprint, validate_options
 from ..version import APP_VERSION, BUILD_CHANNEL
@@ -48,15 +47,6 @@ def _tmp_path(filename: str) -> Path:
     d = settings.DATA_DIR / "tmp"
     d.mkdir(parents=True, exist_ok=True)
     return d / f"{int(time.time() * 1000)}_{_safe_name(filename)}"
-
-
-def _incoming_dir() -> Path:
-    """上传暂存目录：`<毫秒时间戳>_<6位随机>`。
-
-    只用毫秒时间戳时，同毫秒并发上传（多开窗口 / 前端重试）会落进同一个
-    目录互相覆盖（P2）；后缀短随机保证目录名唯一。
-    """
-    return settings.DATA_DIR / "incoming" / f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
 
 
 async def _save_upload(uf: UploadFile, dest: Path) -> None:
@@ -377,13 +367,12 @@ def _scan_entries(folder: str, recursive: bool) -> tuple[list[tuple[str, Path]],
 
 @router.post("/tasks")
 async def create_task(
-    files: list[UploadFile] | None = File(None),
-    intake_id: str | None = Form(None),
     source_folder: str | None = Form(None),
     recursive: bool = Form(True),
     target: str = Form(...),
     options: str = Form("{}"),
 ):
+    """建任务：``source_folder`` 指向本机目录，直接读盘、不复制。"""
     if target not in TARGETS:
         raise HTTPException(400, f"未知 target: {target}")
     try:
@@ -393,65 +382,33 @@ async def create_task(
     if not isinstance(opts, dict):
         # 历史缺陷：options="[]"/"null" 会在 _run_task 里 AttributeError → 僵尸任务
         raise HTTPException(400, "options 必须是 JSON 对象")
-    # 选项校验也放在落盘之前：非法 dpi/格式/rows 直接 400，别先收几百 MB 再失败
+    # 选项校验放在扫目录之前：非法 dpi/格式/rows 直接 400，别建出注定失败的任务
     try:
         validate_options(target, opts)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
 
-    # 分件表校验放在**落盘之前**：否则 400 时已上传的几百 MB 扫描件会残留在
-    # data/incoming 里（P3-2）。excel 路径不存在时**不**在这里拦：让任务跑起来失败
+    # 分件表为空在建任务前拦下。excel 路径不存在时**不**在这里拦：让任务跑起来失败
     # 并把错误写进 Task.logs。
     if target == "split_merge":
         has_rows = bool(opts.get("rows")) or bool(str(opts.get("excel") or "").strip())
         if not has_rows:
             raise HTTPException(400, "分件表为空：请先导入或填写分件表")
 
-    # 提交幂等（P1）：同一批次（intake_id / source_folder）+ 同参数的任务还在
-    # 排队/运行中时，重复提交直接复用既有任务 —— 前端的防重复守卫一刷新就失效，
-    # 这里是最后一道防线。指纹用**原始 options**；直接 multipart 上传没有稳定
-    # 批次标识（每次落独立 incoming 目录），指纹为空、不参与去重。
-    fingerprint = task_fingerprint(
-        target,
-        str(intake_id or "").strip() or str(source_folder or "").strip(),
-        opts,
-    )
+    src_folder = str(source_folder or "").strip()
+    if not src_folder:
+        raise HTTPException(400, "source_folder 不能为空（请先选择要处理的文件夹）")
+
+    # 提交幂等（P1）：同一源目录 + 同参数的任务还在排队/运行中时，重复提交直接
+    # 复用既有任务 —— 前端的防重复守卫一刷新就失效，这里是最后一道防线。
+    # 指纹用**原始 options**，键序不同、值相同也算同一份提交。
+    fingerprint = task_fingerprint(target, src_folder, opts)
     dup = pipeline.find_active_by_fingerprint(fingerprint)
     if dup is not None:
         return {"task_id": dup.id, "deduped": True}
 
-    src_folder = str(source_folder or "").strip()
-    if src_folder:
-        # 路径式输入：直接读盘，绝不复制到 data/incoming（扫描件动辄几百 MB）
-        saved, src_folder = _scan_entries(src_folder, recursive)
-    elif intake_id:
-        # 复用已上传页流：分件合并的标准路径（避免二次上传几百 MB 扫描件）
-        it = intakes.get(intake_id)
-        if it is None:
-            raise HTTPException(404, "上传批次已过期，请重新选择文件")
-        saved = it.saved()
-        if target == "split_merge":
-            # 分件合并需要「根 / 案卷目录 / 图片」结构来按案卷目录分卷；
-            # 上传批次落盘根 = it.dir，传给 pipeline 后 rel/目录信息都齐全
-            src_folder = str(it.dir)
-    else:
-        if not files:
-            raise HTTPException(400, "没有文件")
-        in_dir = _incoming_dir()
-        saved = []
-        try:
-            for uf in files:
-                name = _safe_name(uf.filename or "file.bin")
-                dest = in_dir / name
-                await _save_upload(uf, dest)
-                saved.append((name, dest))
-        except Exception:
-            # 半途失败别留残目录
-            import shutil
-
-            shutil.rmtree(in_dir, ignore_errors=True)
-            raise
-
+    # 路径式输入：直接读盘，不复制文件（扫描件动辄几百 MB）
+    saved, src_folder = _scan_entries(src_folder, recursive)
     task = pipeline.create_task(target, opts, saved, source_folder=src_folder,
                                  fingerprint=fingerprint)
     return {"task_id": task.id}
@@ -469,16 +426,9 @@ def preview_task(payload: dict):
         raise HTTPException(400, "options 必须是对象")
 
     src_folder = str(body.get("source_folder") or "").strip()
-    iid = str(body.get("intake_id") or "").strip()
-    if src_folder:
-        entries, src_folder = _scan_entries(src_folder, bool(body.get("recursive", True)))
-    elif iid:
-        it = intakes.get(iid)
-        if it is None:
-            raise HTTPException(404, "上传批次已过期，请重新选择文件")
-        entries = [(p.name, Path(p)) for p in it.paths]
-    else:
-        raise HTTPException(400, "预览需要 source_folder 或 intake_id")
+    if not src_folder:
+        raise HTTPException(400, "预览需要 source_folder（请先选择要处理的文件夹）")
+    entries, src_folder = _scan_entries(src_folder, bool(body.get("recursive", True)))
 
     try:
         return pipeline.preview(target, opts, entries, source_folder=src_folder)
@@ -502,112 +452,6 @@ def task_log(tid: str):
         media_type="text/plain; charset=utf-8",
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(tid + '.log')}"},
     )
-
-
-# ---------------- 页流登记（Intake） ----------------
-
-def _safe_rel(rel: str) -> str:
-    """上传 rel → 安全相对路径（POSIX 分隔、禁 ``..``/盘符/绝对路径）。
-
-    用于浏览器上传保留「案卷目录/文件名」结构：各案卷目录里的同名文件
-    （``001/1.jpg`` 与 ``002/1.jpg``）落盘时不再互相覆盖。
-    """
-    text = str(rel or "").replace("\\", "/")
-    parts = [p for p in text.split("/") if p and p not in (".", "..")]
-    parts = [_safe_name(p) for p in parts]
-    parts = [p for p in parts if p and p != "file.bin"]
-    return "/".join(parts)
-
-
-@router.post("/intake")
-async def create_intake(
-    files: list[UploadFile] | None = File(None),
-    rels: str | None = Form(None),
-):
-    """上传扫描件得到页流：返回逐文件页数与总页数，供分件表实时校验。
-
-    ``rels``：可选 JSON 字符串数组，与 ``files`` 同序，每项是该文件相对用户所选
-    根目录的路径（如 ``J·JYN·5ZH3-1/001.jpg``）。给出时按相对路径落盘——这是
-    「根 / 案卷目录 / 图片」树在浏览器上传模式下保住结构（同名不覆盖）的唯一途径；
-    缺省时维持旧行为（全部平铺到同一目录，同名加序号）。
-    """
-    if not files:
-        raise HTTPException(400, "没有文件")
-    rel_list: list[str] | None = None
-    if rels:
-        try:
-            parsed = json.loads(rels)
-        except json.JSONDecodeError:
-            raise HTTPException(400, "rels 不是合法 JSON") from None
-        if not isinstance(parsed, list) or any(not isinstance(x, str) for x in parsed):
-            raise HTTPException(400, "rels 必须是字符串数组")
-        if len(parsed) not in (0, len(files)):
-            raise HTTPException(400, "rels 与 files 数量不一致")
-        rel_list = parsed or None
-    in_dir = _incoming_dir()
-    paths: list[Path] = []
-    try:
-        for i, uf in enumerate(files):
-            if rel_list is not None:
-                rel = _safe_rel(rel_list[i])
-                dest = in_dir / rel if rel else in_dir / _safe_name(uf.filename or "file.bin")
-            else:
-                dest = in_dir / _safe_name(uf.filename or "file.bin")
-            await _save_upload(uf, dest)
-            paths.append(dest)
-    except Exception as e:  # noqa: BLE001 - 上传中断：清临时目录并给中文原因
-        import shutil
-
-        shutil.rmtree(in_dir, ignore_errors=True)
-        raise HTTPException(400, f"上传失败：{humanize(e)}") from e
-    it = intakes.create(paths, root=in_dir)
-    return it.summary()
-
-
-@router.get("/intake/{iid}")
-def get_intake(iid: str):
-    it = intakes.get(iid)
-    if it is None:
-        raise HTTPException(404, "上传批次不存在或已过期")
-    return it.summary()
-
-
-@router.delete("/intake/{iid}")
-def drop_intake(iid: str, remove_files: bool = False):
-    ok = intakes.drop(iid, remove_files=remove_files)
-    if not ok:
-        raise HTTPException(404, "上传批次不存在")
-    return {"ok": True}
-
-
-@router.post("/intake/{iid}/export")
-def export_intake(iid: str):
-    """导出页流清单：文件名 → 页数（第 k 个文件起始页 = 前面页数之和 + 1）。
-
-    页流顺序即上传顺序（前端可拖动），因此这里按 ``Intake.files()`` 的现有顺序累加，
-    不再按文件名重排。
-    """
-    from ..core import report
-
-    it = intakes.get(iid)
-    if it is None:
-        raise HTTPException(404, "上传批次不存在或已过期")
-    rows: list[dict] = []
-    cursor = 1
-    for f in it.files():
-        pages = max(0, int(f.get("pages") or 0))
-        rows.append({
-            "name": f.get("name", ""),
-            "kind": f.get("kind", ""),
-            "pages": pages,
-            "start": cursor,
-            "end": cursor + pages - 1,
-            "size": f.get("size", 0),
-        })
-        cursor += pages
-    out = _tmp_path("页流清单.xlsx")
-    report.write_files_xlsx(rows, out, title="页流清单")
-    return _xlsx_response(out, "页流清单.xlsx")
 
 
 # ---------------- 分件表 ----------------
@@ -796,7 +640,7 @@ def cancel_task(tid: str):
 
 @router.delete("/tasks/{tid}")
 def delete_task(tid: str, delete_files: bool = False):
-    """清理单条任务记录。delete_files=True 时连带删除输出目录与上传原件。"""
+    """清理单条任务记录。delete_files=True 时连带删除本流水线自建的输出目录。"""
     try:
         ok = pipeline.remove(tid, delete_files=delete_files)
     except ValueError as e:

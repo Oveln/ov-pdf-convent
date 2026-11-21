@@ -6,9 +6,9 @@
 
 覆盖：
 1. 40 页样张生成（每页有唯一页码标记，便于验证切片是否错位）
-2. /api/intake 页流登记与页数统计
+2. /api/scan 扫描源目录，统计页流页数
 3. /api/sheet/validate 卷内页码模式（volume）判定与 g_start/g_end 换算
-4. /api/tasks split_merge 全流程：逐件双层 PDF / 按案卷归档 / 卷合并书签 / 卷内目录 xlsx
+4. /api/tasks split_merge 全流程（source_folder 提交）：逐件双层 PDF / 按案卷归档 / 卷合并书签 / 卷内目录 xlsx
 """
 from __future__ import annotations
 
@@ -105,6 +105,10 @@ def norm(s: str) -> str:
 
 
 def main() -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+    except Exception:
+        pass
     fails: list[str] = []
 
     def check(cond: bool, msg: str) -> None:
@@ -116,15 +120,13 @@ def main() -> int:
     pages = make_pages()
     print(f"   {len(pages)} 页 → {SAMPLES}")
 
-    print("== 2. 页流登记 /api/intake ==")
-    files = [("files", (p.name, open(p, "rb"), "image/png")) for p in pages]
-    r = requests.post(f"{BASE}/api/intake", files=files, timeout=300)
+    print("== 2. 扫描源目录 /api/scan ==")
+    r = requests.post(f"{BASE}/api/scan", json={"folder": str(SAMPLES)}, timeout=300)
     r.raise_for_status()
-    intake = r.json()
-    iid = intake["intake_id"]
-    print(f"   intake_id={iid} total_pages={intake['total_pages']}")
-    check(intake["total_pages"] == TOTAL_PAGES, f"页流总页数 = {TOTAL_PAGES}")
-    check(len(intake["files"]) == TOTAL_PAGES, "逐文件页数逐条返回")
+    scan = r.json()
+    print(f"   folder={scan['folder']} total_pages={scan['total_pages']}")
+    check(scan["total_pages"] == TOTAL_PAGES, f"页流总页数 = {TOTAL_PAGES}")
+    check(len(scan["files"]) == TOTAL_PAGES, "逐文件页数逐条返回")
 
     print("== 3. 分件表校验 /api/sheet/validate（卷内页码模式）==")
     r = requests.post(
@@ -171,7 +173,8 @@ def main() -> int:
     }
     r = requests.post(
         f"{BASE}/api/tasks",
-        data={"intake_id": iid, "target": "split_merge", "options": json.dumps(options, ensure_ascii=False)},
+        data={"source_folder": str(SAMPLES), "target": "split_merge",
+              "options": json.dumps(options, ensure_ascii=False)},
         timeout=120,
     )
     r.raise_for_status()

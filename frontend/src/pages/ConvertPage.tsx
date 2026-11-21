@@ -11,7 +11,6 @@ import {
   Play,
   RefreshCw,
   Trash,
-  Upload,
 } from 'lucide-react'
 import { toast } from 'sonner'
 
@@ -39,7 +38,6 @@ import type { OutputFormat, PreviewGroup, PreviewResult, ScanResult, TaskSummary
 import { OUTPUT_FORMAT_LABELS, STATUS_LABELS } from '@/lib/types'
 import { cn } from 'cn'
 
-const ACCEPT = ['.png', '.jpg', '.jpeg', '.tif', '.tiff', '.pdf']
 const TARGET_KEYS = ['image2pdf', 'pdf2png', 'pdf2jpg', 'pdf2tiff', 'tiff2png', 'png2tiff'] as const
 type TargetKey = (typeof TARGET_KEYS)[number]
 
@@ -65,9 +63,6 @@ const EXT: Record<TargetKey, string> = {
 }
 /** 逐页出图的方向：默认每个源文件一个同名文件夹（`<原名>\p001.png`…）；勾「压缩成 ZIP」才打成 `<stem>.<ext>.zip` */
 const ZIP_DIRS = new Set<TargetKey>(['pdf2png', 'pdf2jpg', 'tiff2png'])
-/** 单帧图片：页数可直接判定；PDF / 多页 TIFF 的页数由后端解析 */
-const ONE_PAGE = new Set(['png', 'jpg', 'jpeg', 'bmp', 'webp'])
-
 //: 人工兜底的整批旋转角度（在自动转正之前生效）
 const ROT_ITEMS = [
   { value: '0', label: '方向：不转' },
@@ -90,10 +85,9 @@ const COLS: DenseCol[] = [
   { key: 'size', label: '大小', width: '78px', align: 'right' },
   { key: 'status', label: '状态', width: '76px' },
   { key: 'out', label: '输出文件（相对输出目录）' },
-  { key: 'op', label: '移除', width: '48px', align: 'center' },
 ]
 
-/** 列表行：路径扫描与上传统一成一种形状 */
+/** 列表行：来自一次目录扫描 */
 interface Row {
   key: string
   name: string
@@ -247,16 +241,12 @@ export function ConvertPage({
   const initRef = useRef<Record<string, unknown> | null | undefined>(undefined)
   if (initRef.current === undefined) initRef.current = loadTab('convert')
   const cached = initRef.current
-  const [files, setFiles] = useState<File[]>(() =>
-    Array.isArray(cached?.pickedFiles) ? (cached.pickedFiles as File[]) : [],
-  )
   const [folder, setFolder] = useState(() =>
     typeof cached?.folder === 'string' ? cached.folder : '',
   )
   const [outFolder, setOutFolder] = useState(outputDir)
   const [scan, setScan] = useState<ScanResult | null>(() => (cached?.scan as ScanResult) ?? null)
   const [scanning, setScanning] = useState(false)
-  const [desktop, setDesktop] = useState(() => api.isDesktop())
   const targetId = useId()
   const targetLabelId = useId()
   const fmtId = useId()
@@ -278,7 +268,6 @@ export function ConvertPage({
   const [overwrite, setOverwrite] = useState(() => firstOpt.overwrite)
   const [zipOutput, setZipOutput] = useState(() => firstOpt.zipOutput)
   const [busy, setBusy] = useState(false)
-  const [dragging, setDragging] = useState(false)
   const [taskId, setTaskId] = useState(() =>
     typeof cached?.taskId === 'string' ? cached.taskId : '',
   )
@@ -287,8 +276,6 @@ export function ConvertPage({
   /** 转换选项默认收起：把版面让给待转换清单，需要改参数时再展开 */
   const [optOpen, setOptOpen] = useState<boolean>(() => cached?.optOpen === true)
   const [confirmStop, setConfirmStop] = useState(false)
-  const fileRef = useRef<HTMLInputElement>(null)
-  const dirRef = useRef<HTMLInputElement>(null)
   // in-flight 锁：setBusy 之后按钮才禁用，同一帧双击会建两个任务
   const submitLock = useRef(false)
   const stopTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -305,53 +292,28 @@ export function ConvertPage({
   useEffect(() => {
     saveTab(
       'convert',
-      { target, manualPick, pickedFiles: files, folder, scan, opt: optSnap, taskId, optOpen },
+      { target, manualPick, folder, scan, opt: optSnap, taskId, optOpen },
       ['target', 'folder', 'opt', 'optOpen'],
     )
-  }, [target, manualPick, files, folder, scan, optSnap, taskId, optOpen])
+  }, [target, manualPick, folder, scan, optSnap, taskId, optOpen])
 
   useEffect(() => setOutFolder(outputDir), [outputDir])
-  // 桌面桥是页面加载后才注入的：就绪后切到桌面模式（原生对话框 + 路径源）
-  useEffect(() => api.onDesktopReady(() => setDesktop(true)), [])
   useEffect(() => {
     return () => {
       if (stopTimer.current) clearTimeout(stopTimer.current)
     }
   }, [])
 
-  const sourceKind: 'none' | 'folder' | 'upload' = scan
-    ? 'folder'
-    : files.length
-      ? 'upload'
-      : 'none'
-  const hasSource = sourceKind !== 'none'
+  /** 扫到至少一个文件才算可用源（路径框改动未重扫由 sourceStale 拦住） */
+  const hasSource = !!scan && scan.files.length > 0
   const task = useMemo(() => tasks.find((t) => t.id === taskId) ?? null, [tasks, taskId])
   const running = !!task && (task.status === 'running' || task.status === 'queued')
   /** 路径框已改但还没重新扫描（回车/点「扫描」才提交）：清单与页数还是旧目录的，不能开始 */
-  const sourceStale = sourceKind === 'folder' && (!scan || scan.folder !== folder.trim())
+  const sourceStale = !!scan && scan.folder !== folder.trim()
 
-  const addFiles = useCallback((list: FileList | null) => {
-    if (!list || list.length === 0) return
-    const picked: File[] = []
-    for (const f of Array.from(list)) {
-      if (ACCEPT.includes(`.${extOf(f.name)}`)) picked.push(f)
-    }
-    if (picked.length === 0) {
-      toast.error(`不支持的文件类型，仅支持 ${ACCEPT.join(' / ')}`)
-      return
-    }
-    setScan(null)
-    setFolder('')
-    setPreview(null)
-    setFiles((prev) => {
-      const seen = new Set(prev.map((f) => `${f.name}:${f.size}`))
-      const add = picked.filter((f) => !seen.has(`${f.name}:${f.size}`))
-      return add.length ? [...prev, ...add] : prev
-    })
-  }, [])
-
-  const rows = useMemo<Row[]>(() => {    if (scan) {
-      return scan.files.map((f, i) => ({
+  const rows = useMemo<Row[]>(
+    () =>
+      scan?.files.map((f, i) => ({
         key: `s${i}:${f.path}`,
         name: f.name,
         rel: f.rel || f.name,
@@ -361,26 +323,11 @@ export function ConvertPage({
         outPath: '',
         status: 'pending',
         issues: [],
-      }))
-    }
-    return files.map((f, i) => {
-      const ext = extOf(f.name)
-      const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name
-      return {
-        key: `f${i}:${f.name}:${f.size}`,
-        name: f.name,
-        rel,
-        kind: ext,
-        size: f.size,
-        pages: ONE_PAGE.has(ext) ? 1 : -1,
-        outPath: '',
-        status: 'pending',
-        issues: [],
-      }
-    })
-  }, [scan, files])
+      })) ?? [],
+    [scan],
+  )
 
-  /** 合并模式下的产物名：路径式用源目录名，上传模式后端仍用「合并文档」 */
+  /** 合并模式下的产物名：取源目录名（与后端同规则） */
   const mergedName = useMemo(() => {
     if (!scan?.folder) return '合并文档'
     const segs = scan.folder.replace(/\//g, '\\').split('\\').filter(Boolean)
@@ -466,36 +413,6 @@ export function ConvertPage({
     setTarget(hasPdfSource ? 'pdf2png' : 'image2pdf')
   }, [hasPdfSource, manualPick, rows.length])
 
-  // 整窗拖拽：窗口任意位置松手都算添加（浏览器模式的上传入口）
-  useEffect(() => {
-    let depth = 0
-    const onEnter = () => {
-      depth += 1
-      setDragging(true)
-    }
-    const onLeave = () => {
-      depth = Math.max(0, depth - 1)
-      if (depth === 0) setDragging(false)
-    }
-    const onOver = (e: DragEvent) => e.preventDefault()
-    const onDrop = (e: DragEvent) => {
-      e.preventDefault()
-      depth = 0
-      setDragging(false)
-      addFiles(e.dataTransfer?.files ?? null)
-    }
-    window.addEventListener('dragenter', onEnter)
-    window.addEventListener('dragleave', onLeave)
-    window.addEventListener('dragover', onOver)
-    window.addEventListener('drop', onDrop)
-    return () => {
-      window.removeEventListener('dragenter', onEnter)
-      window.removeEventListener('dragleave', onLeave)
-      window.removeEventListener('dragover', onOver)
-      window.removeEventListener('drop', onDrop)
-    }
-  }, [addFiles])
-
   const totalSize = useMemo(() => rows.reduce((s, r) => s + r.size, 0), [rows])
   const totalPages = useMemo(
     () => rows.reduce((s, r) => s + (r.pages > 0 ? r.pages : 0), 0),
@@ -510,7 +427,6 @@ export function ConvertPage({
     try {
       const r = await api.scanFolder(p, true)
       setScan(r)
-      setFiles([])
       setPreview(null)
       if (r.files.length === 0) {
         toast.warning('没找到可处理的图像/PDF：支持 TIF/TIFF、PDF、PNG、JPG、BMP、WebP，请确认目录选对')
@@ -550,21 +466,13 @@ export function ConvertPage({
   }, [scanFolder])
 
   const pickFolder = async () => {
-    if (desktop) {
-      const p = await api.pickFolder(folder.trim())
-      if (!p) return
-      setFolder(p)
-      await scanFolder(p)
-      return
-    }
-    dirRef.current?.click()
+    const p = await api.pickFolder(folder.trim())
+    if (!p) return
+    setFolder(p)
+    await scanFolder(p)
   }
 
   const pickOutput = async () => {
-    if (!desktop) {
-      toast.info('浏览器模式：请直接输入服务端可写的绝对路径')
-      return
-    }
     const p = await api.pickFolder(outFolder.trim())
     if (!p) return
     setOutFolder(p)
@@ -596,17 +504,11 @@ export function ConvertPage({
       toast.error('任务运行中不能清空：清空不会停止任务，反而会让本页失去「停止」入口；请先等它结束或「停止」')
       return
     }
-    setFiles([])
     setScan(null)
     setFolder('')
     setManualPick(false)
     setPreview(null)
     setTaskId('')
-  }
-
-  const removeRow = (i: number) => {
-    setFiles((prev) => prev.filter((_, j) => j !== i))
-    setPreview(null)
   }
 
   /* ---------------- 预览 ---------------- */
@@ -630,8 +532,8 @@ export function ConvertPage({
       autoRotate, rotateDeg, zipOutput])
 
   const runPreview = async () => {
-    if (sourceKind !== 'folder') {
-      toast.info('预览需要本机文件夹路径（浏览器上传模式在提交后由后端解析）')
+    if (!scan) {
+      toast.error('请先选择并扫描原图像文件夹')
       return
     }
     setPreviewing(true)
@@ -661,23 +563,20 @@ export function ConvertPage({
       return
     }
     // 路径框改了但还没重扫：提交的目录与清单校验的数据不是同一份，先重扫再让用户开始
-    if (sourceKind === 'folder' && scan?.folder !== folder.trim()) {
+    if (scan && scan.folder !== folder.trim()) {
       toast.error('路径已修改但还没重新扫描：正在重新扫描，完成后请核对清单再点「开始转换」')
       void scanFolder(folder.trim())
       return
     }
     if (!hasSource) {
-      toast.error('请先选择文件夹或添加文件')
+      toast.error('请先选择文件夹')
       return
     }
     submitLock.current = true
     setBusy(true)
     try {
       const options = buildOptions()
-      const r =
-        sourceKind === 'folder'
-          ? await api.submitFolder(folder.trim(), target, options)
-          : await api.submit(files, target, options)
+      const r = await api.submitFolder(folder.trim(), target, options)
       setTaskId(r.task_id)
       // 不再弹「本次结果」面板：待转换清单本身就是逐行状态视图（任务进度实时回填到每行）
       if (r.deduped) {
@@ -793,21 +692,12 @@ export function ConvertPage({
 
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-      {dragging && (
-        <div className="border-primary bg-primary/5 pointer-events-none fixed inset-0 z-50 flex items-center justify-center border-2 border-dashed">
-          <div className="bg-card flex items-center gap-2 rounded-[4px] border px-3 py-1.5 text-[12px] font-medium shadow-sm">
-            <Upload className="size-4" />
-            松手即可添加文件
-          </div>
-        </div>
-      )}
-
       <PageToolbar
         title="通用转换"
         summary={
           rows.length
             ? `${DIR_LABELS[target]} · ${rows.length} 个文件 · ${fmtSize(totalSize)}`
-            : '选文件夹路径，或拖拽文件到窗口任意位置'
+            : '点「选择」挑原图像文件夹，或直接输入路径后点「扫描」'
         }
         actions={
           <>
@@ -923,7 +813,6 @@ export function ConvertPage({
 
       <FolderBar
         source={folder}
-        sourceLocked={false}
         sourceHint={sourceHint}
         onSourceChange={(v) => {
           setFolder(v)
@@ -942,7 +831,6 @@ export function ConvertPage({
         onOutputChange={setOutFolder}
         onOutputCommit={() => void saveOutput(outFolder)}
         onPickOutput={() => void pickOutput()}
-        desktop={desktop}
       />
 
       {/* 转换选项可收起：默认收起把版面让给待转换清单；段头摘要显示当前关键参数 */}
@@ -1114,14 +1002,12 @@ export function ConvertPage({
         title="待转换清单"
         summary={
           rows.length
-            ? `${rows.length} 个 · ${fmtSize(totalSize)} · ${
-                sourceKind === 'folder' ? '路径模式' : '上传模式'
-              }${preview ? ' · 已预览' : ''}`
-            : '支持 PNG / JPG / TIFF（多页）/ PDF，可整窗拖拽'
+            ? `${rows.length} 个 · ${fmtSize(totalSize)}${preview ? ' · 已预览' : ''}`
+            : '支持 PNG / JPG / TIFF（多页）/ PDF'
         }
         actions={
           <>
-            {sourceKind === 'folder' && (
+            {scan && (
               <Button
                 size="xs"
                 variant="ghost"
@@ -1130,12 +1016,6 @@ export function ConvertPage({
               >
                 <RefreshCw className="size-4" />
                 重新扫描
-              </Button>
-            )}
-            {sourceKind === 'upload' && (
-              <Button size="xs" variant="ghost" onClick={() => fileRef.current?.click()}>
-                <Upload className="size-4" />
-                添加文件
               </Button>
             )}
             {rows.length > 0 && (
@@ -1159,9 +1039,9 @@ export function ConvertPage({
           isEmpty={rows.length === 0}
           empty={
             <EmptyHint
-              icon={Upload}
-              title="拖拽文件/文件夹到这里，或填「原图像存储文件夹」后点扫描"
-              hint="桌面窗口可直接读本机目录；上传模式与 PDF / 多页 TIFF 的页数在提交后由后端解析"
+              icon={FolderOpen}
+              title="填「原图像存储文件夹」后点扫描，或点「选择」挑选"
+              hint="工作台直接读本机目录，页数由后端解析（PDF / 多页 TIFF 也准确）"
             />
           }
         >
@@ -1198,18 +1078,6 @@ export function ConvertPage({
                     '—'
                   )}
                 </span>
-              </td>
-              <td className="text-center">
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  className="h-[22px] w-[22px] px-0"
-                  title={sourceKind === 'folder' ? '路径模式以文件夹为准，移除不会影响提交' : '从列表移除'}
-                  disabled={sourceKind === 'folder'}
-                  onClick={() => removeRow(i)}
-                >
-                  <Trash className="size-3.5" />
-                </Button>
               </td>
             </tr>
           ))}
@@ -1270,33 +1138,6 @@ export function ConvertPage({
         </div>
       </div>
 
-      <input
-        ref={fileRef}
-        type="file"
-        multiple
-        accept={ACCEPT.join(',')}
-        className="hidden"
-        onChange={(e) => {
-          addFiles(e.target.files)
-          e.target.value = ''
-        }}
-      />
-      <input
-        ref={(el) => {
-          if (el) {
-            el.setAttribute('webkitdirectory', '')
-            el.setAttribute('directory', '')
-          }
-          dirRef.current = el
-        }}
-        type="file"
-        multiple
-        className="hidden"
-        onChange={(e) => {
-          addFiles(e.target.files)
-          e.target.value = ''
-        }}
-      />
     </div>
   )
 }

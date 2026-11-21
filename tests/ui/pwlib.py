@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""OV 双层 PDF 转换器 · 浏览器版 UI 验收公共库（Playwright 1.64 + 系统 Edge）。
+"""OV 双层 PDF 转换器 · 工作台 UI 验收公共库（Playwright 1.64 + 系统 Edge + ovDesktop 桥 mock）。
 
 设计要点
 --------
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import threading
 import time
 import traceback
@@ -61,6 +62,21 @@ NAV_RAIL_TITLE = {k: ti for k, _l, ti, _t in NAV_ITEMS}
 
 SAMPLE_PNG = [SAMPLES / 'sample1.png', SAMPLES / 'sample2.png']
 SAMPLE_MULTI = SAMPLES / 'sample_multi.tiff'
+
+#: Electron 桥 mock：产品只跑在 Electron 工作台里（preload 注入 window.ovDesktop），
+#: UI 验收在纯浏览器里驱动同一前端，因此注入等价桥面。pickFolder 的返回值由用例经
+#: ``window.__ovPickFolder`` 设定（见 pick_src），默认 '' = 用户取消对话框。
+_BRIDGE_JS = """
+window.__ovPickFolder = '';
+Object.defineProperty(window, 'ovDesktop', { configurable: true, value: Object.freeze({
+  pickFolder: (initial) => Promise.resolve(window.__ovPickFolder || ''),
+  getInfo: () => Promise.resolve(
+    { mode: 'electron', version: 'ui-验收', platform: 'win32', packaged: false,
+      dataDir: '', logDir: '', mainLogDir: '' }),
+  loadPreferences: () => ({ local: {}, session: {} }),
+  savePreferences: () => true,
+}) });
+"""
 
 
 # ---------------------------------------------------------------- 用例登记
@@ -250,6 +266,7 @@ class App:
         )
         self.ctx.set_default_timeout(STEP_TIMEOUT)
         self.ctx.set_default_navigation_timeout(25_000)
+        self.ctx.add_init_script(_BRIDGE_JS)
         self.page = self.ctx.new_page()
         self.collector.attach(self.page)
         self.open()
@@ -475,6 +492,28 @@ def button(root: Locator | Page, text: str, exact: bool = True) -> Locator:
     scope = root.locator('main') if isinstance(root, Page) else root
     loc = scope.locator('button').filter(has_text=re.compile(f'^{re.escape(text)}$' if exact else re.escape(text)))
     return loc.first
+
+
+def sample_dir(scene: str, names: list) -> Path:
+    """在证据目录里拼一个只含指定样张的源目录，返回绝对路径（给桥 mock 选用）。"""
+    d = ART / scene / 'src'
+    d.mkdir(parents=True, exist_ok=True)
+    for n in names:
+        shutil.copyfile(SAMPLES / n, d / n)
+    return d
+
+
+def pick_src(app, folder, wait: str | None = '扫描完成') -> None:
+    """Electron 桥路径选源目录：设定 mock 返回值 → 点「选择原图像存储文件夹」。
+
+    wait 给定时等待扫描成功 toast；预期扫描失败 / 目录为空时传 None，由调用方自行断言。
+    """
+    page = app.page
+    assert page is not None
+    page.evaluate('p => { window.__ovPickFolder = p }', str(folder))
+    page.get_by_role('button', name='选择原图像存储文件夹').click()
+    if wait:
+        toast(page, wait, kind='success', timeout=20_000)
 
 
 def pick_select(page: Page, trigger: Locator, option_text: str) -> None:

@@ -8,7 +8,7 @@
 2. 集成测试真发 HTTP 到**已在运行的源码版服务**（默认 ``http://127.0.0.1:8010``，
    可用环境变量 ``OV_QA_BASE_URL`` 覆盖）。服务不可达时整组 API 用例 skip，而不是
    让单元用例失败。
-3. 集成测试创建的任务 / 上传批次由 :class:`_helpers.Tracker` 在用例结束时回收；
+3. 集成测试创建的任务由 :class:`_helpers.Tracker` 在用例结束时回收；
    输出目录一律用 ``tmp_path`` 下的临时目录（通过 ``options.output_dir`` 指定），
    绝不写用户的「文档\\OV-PDF输出」。
 """
@@ -120,7 +120,7 @@ def out_root(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def src_dir(tmp_path: Path, sample_png: Path) -> Path:
-    """只放一张样张的源目录：用 ``source_folder`` 建任务时不产生上传残留。"""
+    """只放一张样张的源目录（source_folder 提交用）。"""
     d = tmp_path / "src"
     d.mkdir(parents=True, exist_ok=True)
     shutil.copy(sample_png, d / "sample1.png")
@@ -176,7 +176,7 @@ def api(live: str):
 
 @pytest.fixture
 def track(api, live):
-    """回收用例创建的任务 / 上传批次。"""
+    """回收用例创建的任务。"""
     t = Tracker(api, live)
     try:
         yield t
@@ -185,33 +185,35 @@ def track(api, live):
 
 
 @pytest.fixture
-def run_task(api, live, track):
-    """``run_task(target, files, options, source_folder=None) -> dict``。
+def make_src(tmp_path: Path):
+    """make_src((名字, 样张路径), ...) -> Path：把样张复制成本次用例的源目录。
 
-    建任务并轮询到终态，返回任务详情；任务 id 自动登记的回收列表里。
+    路径式提交用：任务直接读该目录，结束后随 tmp_path 一并清理。
+    """
+
+    def build(*pairs, name: str = "src") -> Path:
+        d = tmp_path / name
+        d.mkdir(parents=True, exist_ok=True)
+        for fname, src in pairs:
+            shutil.copy(src, d / fname)
+        return d
+
+    return build
+
+
+@pytest.fixture
+def run_task(api, live, track):
+    """run_task(target, source_folder, options) -> dict.
+
+    按 source_folder 建任务并轮询到终态，返回任务详情；任务 id 自动登记到回收列表。
     """
     import json as _json
-    from pathlib import Path as _Path
 
-    def create(target: str, files, options: dict | None = None,
-               source_folder: str | None = None, timeout: float = 180.0) -> dict:
-        data = {"target": target, "options": _json.dumps(options or {})}
-        if source_folder is not None:
-            data["source_folder"] = str(source_folder)
-        handles = []
-        try:
-            multipart = []
-            for name, content in files or []:
-                if isinstance(content, (str, _Path)):
-                    p = _Path(content)
-                    handles.append(open(p, "rb"))
-                    multipart.append(("files", (p.name, handles[-1], "application/octet-stream")))
-                else:
-                    multipart.append(("files", (name, content, "application/octet-stream")))
-            r = api.post(f"{live}/api/tasks", data=data, files=multipart or None, timeout=60)
-        finally:
-            for fh in handles:
-                fh.close()
+    def create(target: str, source_folder, options: dict | None = None,
+               timeout: float = 180.0) -> dict:
+        data = {"target": target, "options": _json.dumps(options or {}),
+                "source_folder": str(source_folder)}
+        r = api.post(f"{live}/api/tasks", data=data, timeout=60)
         assert r.status_code == 200, f"建任务失败：{r.status_code} {r.text[:400]}"
         tid = r.json()["task_id"]
         track.task(tid)

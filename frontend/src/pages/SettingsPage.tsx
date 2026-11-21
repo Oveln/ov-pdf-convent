@@ -232,7 +232,7 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
 
         </section>
         <section className="wb-settings-block"><div className="wb-block-heading"><h2>外观</h2></div>
-        <Row label="暗色主题" hint="立即生效，记录在本机浏览器">
+        <Row label="暗色主题" hint="立即生效，记录在本机桌面偏好">
           <input
             type="checkbox"
             aria-label="暗色主题"

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import time
 from pathlib import Path
 
@@ -55,8 +56,8 @@ def _wait_idle(api, live, timeout: float = 60.0) -> None:
     raise AssertionError("服务上仍有 queued/running 任务（可能僵尸）")
 
 
-def _submit(api, live, data: dict, files=None):
-    return api.post(f"{live}/api/tasks", data=data, files=files, timeout=60)
+def _submit(api, live, data: dict):
+    return api.post(f"{live}/api/tasks", data=data, timeout=60)
 
 
 def _task_log(api, live, tid: str) -> str:
@@ -102,15 +103,23 @@ def test_chinese_space_long_path_roundtrip(api, live, run_task, tmp_path: Path, 
     r = api.post(f"{live}/api/scan", json={"folder": str(src)}, timeout=30)
     assert r.status_code == 200, r.text[:300]
     assert r.json()["total_pages"] == 2
-    detail = run_task("image2pdf", [],
+    detail = run_task("image2pdf", str(src),
                       {"output_format": "pdf", "auto_rotate": False,
-                       "output_dir": str(tmp_path / "out_long")},
-                      source_folder=str(src))
+                       "output_dir": str(tmp_path / "out_long")})
     assert detail["status"] == "done", detail
     assert len(detail["files"]) == 2 and all(f["status"] == "done" for f in detail["files"])
 
 
 # ---------------------------------------------------------------- 文件损坏 / 伪装
+
+
+def _bad_src(tmp_path: Path, files: dict[str, bytes]) -> Path:
+    """把坏文件写进临时源目录（路径式提交用）。"""
+    d = tmp_path / "坏文件"
+    d.mkdir(parents=True, exist_ok=True)
+    for fname, payload in files.items():
+        (d / fname).write_bytes(payload)
+    return d
 
 
 @pytest.mark.parametrize(
@@ -121,14 +130,14 @@ def test_chinese_space_long_path_roundtrip(api, live, run_task, tmp_path: Path, 
         ("fake.pdf", b"this is not a pdf", "图片"),
     ],
 )
-def test_corrupt_input_task_error_chinese(api, live, sample_png, tmp_path, name, content, hint):
+def test_corrupt_input_task_error_chinese(api, live, tmp_path, name, content, hint):
     before = _queue_depth(api, live)
+    src = _bad_src(tmp_path, {name: content})
     r = _submit(
         api, live,
-        {"target": "image2pdf",
+        {"target": "image2pdf", "source_folder": str(src),
          "options": json.dumps({"output_format": "pdf", "auto_rotate": False,
                                 "output_dir": str(tmp_path / "out_bad")})},
-        files=[("files", (name, content, "application/octet-stream"))],
     )
     assert r.status_code == 200, r.text[:300]
     tid = r.json()["task_id"]
@@ -154,13 +163,12 @@ def test_corrupt_input_task_error_chinese(api, live, sample_png, tmp_path, name,
 def test_all_files_fail_summary_and_logs_each_name(api, live, tmp_path):
     """全部文件失败：任务级摘要给数量+首个原因，导出日志逐文件记「文件名 + 原因」。"""
     before = _queue_depth(api, live)
+    src = _bad_src(tmp_path, {"a_bad.png": b"x", "b_bad.png": b"y"})
     r = _submit(
         api, live,
-        {"target": "image2pdf",
+        {"target": "image2pdf", "source_folder": str(src),
          "options": json.dumps({"output_format": "pdf", "auto_rotate": False,
                                 "output_dir": str(tmp_path / "out_all_bad")})},
-        files=[("files", ("a_bad.png", b"x", "application/octet-stream")),
-               ("files", ("b_bad.png", b"y", "application/octet-stream"))],
     )
     assert r.status_code == 200, r.text[:300]
     tid = r.json()["task_id"]
@@ -181,13 +189,13 @@ def test_all_files_fail_summary_and_logs_each_name(api, live, tmp_path):
 
 def test_partial_failure_marks_error_and_logs_bad_file(api, live, tmp_path, sample_png):
     """部分失败：成功文件保持 done、失败文件 error；任务整体 error 且摘要指向坏文件。"""
+    src = _bad_src(tmp_path, {"bad.png": b"not an image"})
+    shutil.copy(sample_png, src / "good.png")  # 同一目录：好坏混放
     r = _submit(
         api, live,
-        {"target": "image2pdf",
+        {"target": "image2pdf", "source_folder": str(src),
          "options": json.dumps({"output_format": "pdf", "auto_rotate": False,
                                 "output_dir": str(tmp_path / "out_partial")})},
-        files=[("files", ("good.png", sample_png.read_bytes(), "image/png")),
-               ("files", ("bad.png", b"not an image", "application/octet-stream"))],
     )
     assert r.status_code == 200, r.text[:300]
     tid = r.json()["task_id"]
@@ -208,13 +216,12 @@ def test_partial_failure_marks_error_and_logs_bad_file(api, live, tmp_path, samp
 
 def test_merged_mode_all_fail_logs_each_file(api, live, tmp_path):
     """合并模式（image2pdf + merge）失败路径此前只发 WS 事件：导出日志必须逐文件可见。"""
+    src = _bad_src(tmp_path, {"m1.png": b"bad-1", "m2.png": b"bad-2"})
     r = _submit(
         api, live,
-        {"target": "image2pdf",
+        {"target": "image2pdf", "source_folder": str(src),
          "options": json.dumps({"output_format": "pdf", "auto_rotate": False, "merge": True,
                                 "output_dir": str(tmp_path / "out_merged_bad")})},
-        files=[("files", ("m1.png", b"bad-1", "application/octet-stream")),
-               ("files", ("m2.png", b"bad-2", "application/octet-stream"))],
     )
     assert r.status_code == 200, r.text[:300]
     tid = r.json()["task_id"]
@@ -239,18 +246,19 @@ def _blocked_output_dir(tmp_path: Path) -> Path:
     return f
 
 
-def test_output_dir_occupied_by_file_task_error_zh(api, live, run_task, tmp_path, sample_png):
+def test_output_dir_occupied_by_file_task_error_zh(api, live, run_task, make_src, tmp_path,
+                                                   sample_png):
     bad = _blocked_output_dir(tmp_path)
-    detail = run_task("image2pdf", [("a.png", sample_png)],
+    detail = run_task("image2pdf", make_src(("a.png", sample_png)),
                       {"output_format": "pdf", "auto_rotate": False, "output_dir": str(bad)})
     assert detail["status"] == "error"
     assert _zh(detail["error"]) and ("路径不可用" in detail["error"] or "输出目录" in detail["error"])
     # 任务在「建输出目录」阶段就失败：文件级错误允许为空，但任务级摘要必须可读
 
 
-def test_output_dir_missing_drive_task_error_zh(api, live, run_task, sample_png):
+def test_output_dir_missing_drive_task_error_zh(api, live, run_task, make_src, sample_png):
     # 不存在的盘符 = 最接近「磁盘不可用/写不进去」的可自动化模拟
-    detail = run_task("image2pdf", [("a.png", sample_png)],
+    detail = run_task("image2pdf", make_src(("a.png", sample_png)),
                       {"output_format": "pdf", "auto_rotate": False,
                        "output_dir": "Z:\\ov-robustness-nope\\out"})
     assert detail["status"] == "error"
@@ -293,7 +301,7 @@ def test_config_rejects_missing_drive_zh(api, live):
     ],
 )
 def test_invalid_options_400_zh(api, live, tmp_path, sample_png, options, hint):
-    # 参数校验必须在收文件之前：这里故意不传 files，仍应先报 400 而不是「没有文件」
+    # 参数校验先于源目录检查：这里故意不传 source_folder，仍应先报 400 而不是「source_folder 不能为空」
     r = _submit(api, live, {"target": "image2pdf", "options": json.dumps(options)})
     assert r.status_code == 400, f"{r.status_code} {r.text[:300]}"
     detail = _detail(r)
@@ -308,14 +316,6 @@ def test_options_non_object_400_zh(api, live):
 def test_options_not_json_400_zh(api, live):
     r = _submit(api, live, {"target": "image2pdf", "options": "{坏"})
     assert r.status_code == 400 and _zh(_detail(r))
-
-
-def test_invalid_options_do_not_leave_upload_residue(api, live, tmp_path, sample_png):
-    """非法参数在落盘前拦掉：响应后 data/incoming 下不应多出本次上传目录（行为断言见路由顺序）。"""
-    r = _submit(api, live,
-                {"target": "image2pdf", "options": json.dumps({"dpi": "abc"})},
-                files=[("files", ("a.png", sample_png.read_bytes(), "image/png"))])
-    assert r.status_code == 400 and "DPI" in _detail(r)
 
 
 # ---------------------------------------------------------------- 分件表
@@ -492,9 +492,6 @@ def test_no_zombie_tasks_after_matrix(api, live):
         ("get", "/api/results/nope/x.pdf", {}),
         ("get", "/api/preview/nope", {}),
         ("get", "/api/boxes/nope?file=x", {}),
-        ("get", "/api/intake/nope", {}),
-        ("delete", "/api/intake/nope", {}),
-        ("post", "/api/intake/nope/export", {}),
         ("post", "/api/engines/active", {"json": {}}),
         ("post", "/api/engines/install", {"json": {}}),
         ("get", "/api/engines/install/nope", {}),

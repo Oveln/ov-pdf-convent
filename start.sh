@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# OV 文档工作台，Electron 桌面入口；浏览器兼容入口见 start-browser.sh。
+# OV 文档工作台，Electron 桌面入口。
 set -euo pipefail
 cd "$(dirname "$0")"
 if ! command -v node >/dev/null 2>&1 || ! command -v pnpm >/dev/null 2>&1; then
-  echo "需要 Node.js 和 pnpm。安装后重新运行，或使用 start-browser.sh。" >&2
+  echo "需要 Node.js 和 pnpm，安装后重新运行。" >&2
   exit 1
 fi
 if [[ ! -x backend/.venv/bin/python ]]; then

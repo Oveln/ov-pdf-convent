@@ -1,6 +1,6 @@
 # Electron 独立桌面工程
 
-复用现有 React / FastAPI / Python OCR 流水线。Electron 是桌面壳；浏览器入口（`启动-浏览器版.bat`）继续兼容。旧 pywebview 启动器与 release 构建管线已于 2026-11-21 移除，不参与此构建。
+复用现有 React / FastAPI / Python OCR 流水线。Electron 是唯一界面外壳（浏览器入口与上传流已于 2026-11-21 移除）。旧 pywebview 启动器与 release 构建管线已于 2026-11-21 移除，不参与此构建。
 
 ## 开发
 
@@ -35,7 +35,7 @@ BrowserWindow 禁用 nodeIntegration，开启 contextIsolation、sandbox、webSe
 
 IPC 校验拥有窗口的 main frame、webContents、页面 URL 与参数；选择取消返回空串。独立 session 只向精确后端 HTTP/WS origin 注入随机 256-bit token，并先去除伪造 token 头。token 不进入 URL、页面或 getInfo。阻止外部请求、导航、新窗、iframe、webview、权限申请；下载只允许所属会话的同源资源及本地 blob。
 
-有 token 时 backend middleware 保护 HTTP（包括静态文件）和 WS，并校验 Host / Origin；无 token 的浏览器版行为不变。就绪需要真实服务启动、受保护健康检查与实际 PID 对应。
+有 token 时 backend middleware 保护 HTTP（包括静态文件）和 WS，并校验 Host / Origin；无 token 直连（开发/测试手动 uvicorn）仍是普通回环服务。就绪需要真实服务启动、受保护健康检查与实际 PID 对应。
 
 每用户单实例，第二次启动聚焦已有窗口；同一用户的多个便携副本共享该实例范围。OV_ELECTRON_USER_DATA 是测试/高级覆盖，不应通过不同 profile 并发写同一个 data。退出检查 queued/running 任务，默认继续运行；状态不可确认时也询问。冷启动退出会取消启动。正常退出先通过专属 stdin 优雅 shutdown，超时有界终止进程树。Windows 侧车使用 kill-on-close Job Object，POSIX 使用进程组；Python 同时清理引擎后代。主进程崩溃产生 stdin EOF 也会停止侧车。
 

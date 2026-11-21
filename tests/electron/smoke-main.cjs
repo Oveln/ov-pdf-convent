@@ -25,7 +25,7 @@ if (process.env.OV_ELECTRON_SMOKE_SECOND === '1') {
   const renderer = await contents.executeJavaScript(
     '(async () => { const info = await window.ovDesktop.getInfo(); const tasks = await fetch("/api/tasks"); const ws = await new Promise((resolve,reject) => { const socket = new WebSocket(location.origin.replace("http:","ws:") + "/ws"); const timeout = setTimeout(() => {socket.close();reject(Error("websocket timeout"))},5000); socket.onopen=()=>{clearTimeout(timeout);socket.close();resolve(true)};socket.onerror=()=>reject(Error("websocket unauthorized")); }); return { info, keys: Object.keys(window.ovDesktop).sort(), taskStatus: tasks.status, tasks: await tasks.json(), ws, node: typeof window.require, process: typeof window.process, text: document.body.innerText }; })()'
   );
-  assert.deepEqual(renderer.keys, ['getInfo', 'loadPreferences', 'pickFile', 'pickFolder', 'savePreferences']); assert.equal(renderer.info.mode, 'electron'); assert.equal(renderer.taskStatus, 200); assert.deepEqual(renderer.tasks, []); assert.equal(renderer.ws, true); assert.equal(renderer.node, 'undefined'); assert.equal(renderer.process, 'undefined'); assert.ok(renderer.text.includes('OV'));
+  assert.deepEqual(renderer.keys, ['getInfo', 'loadPreferences', 'pickFolder', 'savePreferences']); assert.equal(renderer.info.mode, 'electron'); assert.equal(renderer.taskStatus, 200); assert.deepEqual(renderer.tasks, []); assert.equal(renderer.ws, true); assert.equal(renderer.node, 'undefined'); assert.equal(renderer.process, 'undefined'); assert.ok(renderer.text.includes('OV'));
   result.info = renderer.info; record('real renderer top-level HTTP, API, WebSocket and narrow bridge');
   if (process.env.OV_ELECTRON_SMOKE_PHASE === 'restart') {
     const prefs = await contents.executeJavaScript('({dpi:localStorage.getItem("ov.dpi"),theme:localStorage.getItem("ov.theme")})');
@@ -37,8 +37,8 @@ if (process.env.OV_ELECTRON_SMOKE_SECOND === '1') {
     record('DPI/theme mutations persisted through renderer storage hook');
   }
   dialog.showOpenDialog = async () => ({ canceled: true, filePaths: [] });
-  const cancellation = await contents.executeJavaScript('(async()=>({folder:await window.ovDesktop.pickFolder(""), file:await window.ovDesktop.pickFile(["Excel (*.xlsx)"]),invalid:await window.ovDesktop.pickFolder({bad:true}).then(()=>false,()=>true)}))()');
-  assert.deepEqual(cancellation, { folder: '', file: '', invalid: true }); record('real IPC cancellation and invalid parameters');
+  const cancellation = await contents.executeJavaScript('(async()=>({folder:await window.ovDesktop.pickFolder(""),invalid:await window.ovDesktop.pickFolder({bad:true}).then(()=>false,()=>true)}))()');
+  assert.deepEqual(cancellation, { folder: '', invalid: true }); record('real IPC cancellation and invalid parameters');
   const downloadPath = path.join(artifacts, 'template.xlsx');
   const downloaded = new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(Error('relative download timeout')), 7000);

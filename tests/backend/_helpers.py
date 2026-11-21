@@ -145,32 +145,21 @@ def poll(api, base_url: str, tid: str, timeout: float = 180.0,
 
 
 class Tracker:
-    """记录用例创建的任务 / 上传批次，结束时尽力清理（失败不影响断言）。"""
+    """记录用例创建的任务，结束时尽力清理（失败不影响断言）。"""
 
     def __init__(self, api, base_url: str) -> None:
         self.api = api
         self.base_url = base_url
         self.tasks: list[str] = []
-        self.intakes: list[str] = []
 
     def task(self, tid: str) -> str:
         self.tasks.append(tid)
         return tid
-
-    def intake(self, iid: str) -> str:
-        self.intakes.append(iid)
-        return iid
 
     def close(self) -> None:
         for tid in reversed(self.tasks):
             try:
                 self.api.delete(f"{self.base_url}/api/tasks/{tid}",
                                 params={"delete_files": "true"}, timeout=20)
-            except Exception:  # noqa: BLE001
-                pass
-        for iid in reversed(self.intakes):
-            try:
-                self.api.delete(f"{self.base_url}/api/intake/{iid}",
-                                params={"remove_files": "true"}, timeout=20)
             except Exception:  # noqa: BLE001
                 pass

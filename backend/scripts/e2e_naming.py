@@ -14,7 +14,7 @@
 4. preview 的 out_path 与真跑一致（三条都覆盖）
 5. 通用转换 png2tiff（source_folder）→ out/项目01/001-002-0001/p01.tiff（保持目录+原名）
 6. image2pdf + merge（source_folder）→ out/扫描A.pdf，17 页
-7. 上传模式（无 source_folder）行为不变：产物落输出根、文件名 = stem
+7. 散图目录（文件在源根下）→ 产物落输出根、文件名 = stem
 """
 from __future__ import annotations
 
@@ -97,23 +97,6 @@ def create_task(target: str, options: dict, source_folder: str | None = None) ->
     r = requests.post(f"{BASE}/api/tasks", data=data, timeout=120)
     if r.status_code != 200:
         raise RuntimeError(f"建任务失败 {r.status_code}: {r.text[:300]}")
-    return r.json()["task_id"]
-
-
-def create_upload_task(target: str, options: dict, paths: list[Path]) -> str:
-    handles = [(p.name, open(p, "rb"), "image/png") for p in paths]
-    try:
-        r = requests.post(
-            f"{BASE}/api/tasks",
-            data={"target": target, "options": json.dumps(options, ensure_ascii=False)},
-            files=[("files", h) for h in handles],
-            timeout=120,
-        )
-    finally:
-        for _n, fh, _t in handles:
-            fh.close()
-    if r.status_code != 200:
-        raise RuntimeError(f"上传建任务失败 {r.status_code}: {r.text[:300]}")
     return r.json()["task_id"]
 
 
@@ -293,16 +276,19 @@ def case6_merge_named_by_folder() -> dict:
     return t
 
 
-def case7_upload_regression() -> dict:
-    section("用例7：上传模式行为不变（产物落输出根、文件名 = stem）")
+def case7_loose_files_regression() -> dict:
+    section("用例7：文件直接放在源根目录（产物落输出根、文件名 = stem）")
     opts = {"dpi": 200, "jpeg_quality": 80, "output_dir": str(OUT7)}
-    tid = create_upload_task(
-        "image2pdf", opts, [SAMPLES / "sample1.png", SAMPLES / "sample2.png"]
-    )
+    src = NAMING / "out7_src"
+    shutil.rmtree(src, ignore_errors=True)
+    src.mkdir(parents=True)
+    shutil.copy2(SAMPLES / "sample1.png", src / "sample1.png")
+    shutil.copy2(SAMPLES / "sample2.png", src / "sample2.png")
+    tid = create_task("image2pdf", opts, str(src))
     t = wait_task(tid)
     check(t["status"] == "done", "任务 done", t["status"])
     check([f["name"] for f in t["files"]] == ["sample1.png", "sample2.png"],
-          "任务行 = 上传文件名", [f["name"] for f in t["files"]])
+          "任务行 = 源目录文件名", [f["name"] for f in t["files"]])
     outs = sorted(o for f in t["files"] for o in f["outputs"])
     check(outs == ["sample1.pdf", "sample2.pdf"], "产物名仍是 stem", outs)
     check((OUT7 / "sample1.pdf").is_file() and (OUT7 / "sample2.pdf").is_file(),
@@ -332,7 +318,7 @@ def main() -> int:
     case4_preview_matches([c1, c2, c3])
     case5_convert_keeps_tree()
     case6_merge_named_by_folder()
-    case7_upload_regression()
+    case7_loose_files_regression()
 
     print(f"\n断言 {CHECKS} 项，失败 {len(FAILS)} 项")
     if FAILS:

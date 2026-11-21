@@ -7,22 +7,16 @@
 from __future__ import annotations
 
 import asyncio
-import io
 
 import pytest
 from fastapi import HTTPException
-from starlette.datastructures import UploadFile
 
 from app import pipeline as pl
 from app.api import routes
 
 
-def _upload(name: str, data: bytes) -> UploadFile:
-    return UploadFile(file=io.BytesIO(data), filename=name, size=len(data))
-
-
-def _create(files, target="image2pdf", options="{}", source_folder=None, intake_id=None):
-    return routes.create_task(files=files, intake_id=intake_id, source_folder=source_folder,
+def _create(target="image2pdf", options="{}", source_folder=None):
+    return routes.create_task(source_folder=source_folder,
                               recursive=True, target=target, options=options)
 
 
@@ -41,16 +35,16 @@ def _assert_rejected_before_task(coro_factory, status=400):
 # ---------------------------------------------------------------- 建任务
 
 
-def test_create_task_rejects_list_options(png_bytes):
+def test_create_task_rejects_list_options(archive_dir):
     """P0/P2：options="[]" 应为 400；现状会建任务，随后 _run_task 抛 AttributeError、
     任务永久 running（Lead 在 8010 上复现过）。"""
     _assert_rejected_before_task(
-        lambda: _create([_upload("a.png", png_bytes)], options="[]"))
+        lambda: _create(options="[]", source_folder=str(archive_dir)))
 
 
-def test_create_task_rejects_null_options(png_bytes):
+def test_create_task_rejects_null_options(archive_dir):
     _assert_rejected_before_task(
-        lambda: _create([_upload("a.png", png_bytes)], options="null"))
+        lambda: _create(options="null", source_folder=str(archive_dir)))
 
 
 def test_create_task_rejects_source_folder_that_is_a_file(sample_png):
@@ -64,18 +58,23 @@ def test_create_task_rejects_missing_source_folder(tmp_path):
         lambda: _create(None, source_folder=str(tmp_path / "nope")))
 
 
+def test_create_task_requires_source_folder():
+    """source_folder 必填：缺失直接 400 中文，而不是落进扫描。"""
+    _assert_rejected_before_task(lambda: _create(target="image2pdf"))
+
+
 def test_create_task_rejects_unknown_target_without_touching_pipeline():
-    _assert_rejected_before_task(lambda: _create(None, target="bogus"))
+    _assert_rejected_before_task(lambda: _create(target="bogus"))
 
 
-def test_create_task_rejects_split_merge_without_rows(png_bytes):
+def test_create_task_rejects_split_merge_without_rows(archive_dir):
     _assert_rejected_before_task(
-        lambda: _create([_upload("a.png", png_bytes)], target="split_merge"))
+        lambda: _create(target="split_merge", source_folder=str(archive_dir)))
 
 
-def test_create_task_rejects_invalid_json(png_bytes):
+def test_create_task_rejects_invalid_json(archive_dir):
     _assert_rejected_before_task(
-        lambda: _create([_upload("a.png", png_bytes)], options="{bad"))
+        lambda: _create(options="{bad", source_folder=str(archive_dir)))
 
 
 # ---------------------------------------------------------------- 提交幂等（P1）
@@ -102,8 +101,8 @@ def test_create_task_duplicate_active_submission_deduped(tmp_path):
     fp = pl.task_fingerprint("image2pdf", str(tmp_path), {"dpi": 300})
     _seed_task("duprun", fp, "running")
     try:
-        r = asyncio.run(_create(None, source_folder=str(tmp_path),
-                                options='{"dpi": 300}'))
+        r = asyncio.run(_create(source_folder=str(tmp_path),
+                            options='{"dpi": 300}'))
         assert r == {"task_id": "duprun", "deduped": True}
         # 没有建新任务（去重命中时连目录扫描都不该发生）
         assert set(pl.pipeline.tasks) == {"duprun"}
@@ -117,8 +116,8 @@ def test_create_task_finished_same_fingerprint_not_deduped(tmp_path):
     _seed_task("fin1", fp, "done")
     try:
         with pytest.raises(HTTPException) as ei:
-            asyncio.run(_create(None, source_folder=str(tmp_path),
-                                options='{"dpi": 300}'))
+            asyncio.run(_create(source_folder=str(tmp_path),
+                            options='{"dpi": 300}'))
         # 没命中去重才会走到目录扫描：空目录 → 400「没有可处理的图像/PDF」
         assert ei.value.status_code == 400
         assert "可处理" in ei.value.detail

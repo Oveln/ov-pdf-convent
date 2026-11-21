@@ -50,7 +50,7 @@ if not exist "frontend\node_modules\vite" (
 echo 正在启动 Electron 文档工作台...
 call pnpm electron:dev
 if errorlevel 1 (
-  echo 启动失败。请查看上方信息；浏览器入口可使用“启动-浏览器版.bat”。
+  echo 启动失败。请查看上方信息；详细排障见 docs\手册\Electron工作台.md 与 logs\app.log。
   pause
 )
 endlocal

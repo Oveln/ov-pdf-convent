@@ -1,6 +1,6 @@
 # Electron 文档工作台
 
-当前源码的默认桌面入口为 Electron。PDF、TIFF、OCR 仍由本机 Python 后端处理，浏览器入口继续保留。既有 release 安装包不会随源码更新自动变化。
+当前源码的桌面入口只有 Electron 工作台（浏览器版入口与上传流已于 2026-11-21 移除）。PDF、TIFF、OCR 仍由本机 Python 后端处理。既有 release 安装包不会随源码更新自动变化。
 
 ## 页面使用
 
@@ -29,7 +29,7 @@ cd ..
 pnpm electron:dev
 ```
 
-Windows 可双击根目录 `启动.bat`。**本机已知限制**：若从 D: 项目依赖目录启动时窗口未出现即退出（0x80000003），可将同版本完整 Electron 运行时放在普通权限目录，并设置 `OV_ELECTRON_EXECUTABLE` 指向其 electron.exe 后运行 `pnpm electron:start`（脚本会校验目录完整性与版本）；本机已验证此方式可正常启动。`pnpm electron:start` 使用已有前端构建；`pnpm electron:dev` 先构建再启动。macOS/Linux 源码入口为 `bash start.sh`，尚未进行这两个平台的实机验证。浏览器兼容入口为 `启动-浏览器版.bat` / `start-browser.sh`。
+Windows 可双击根目录 `启动.bat`。**本机已知限制**：若从 D: 项目依赖目录启动时窗口未出现即退出（0x80000003），可将同版本完整 Electron 运行时放在普通权限目录，并设置 `OV_ELECTRON_EXECUTABLE` 指向其 electron.exe 后运行 `pnpm electron:start`（脚本会校验目录完整性与版本）；本机已验证此方式可正常启动。`pnpm electron:start` 使用已有前端构建；`pnpm electron:dev` 先构建再启动。macOS/Linux 源码入口为 `bash start.sh`，尚未进行这两个平台的实机验证。
 
 ## 桌面数据与进程
 

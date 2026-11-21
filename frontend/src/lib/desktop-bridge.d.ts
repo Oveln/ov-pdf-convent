@@ -14,7 +14,6 @@ export interface DesktopPreferences {
 }
 export interface ElectronDesktopBridge {
   pickFolder(initial?: string): Promise<string>
-  pickFile(types?: string[]): Promise<string>
   getInfo(): Promise<ElectronDesktopInfo>
   loadPreferences(): DesktopPreferences
   savePreferences(value: DesktopPreferences): boolean

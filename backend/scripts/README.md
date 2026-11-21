@@ -23,9 +23,9 @@
 
 | 脚本 | 用途 | 典型命令 |
 |---|---|---|
-| `e2e.py` | 端到端 9 用例：样张 → 建任务 → 轮询 → 验证双层 PDF 文本层 → 打印指标 | `uv run python scripts\e2e.py` |
+| `e2e.py` | 端到端 9 用例：样张落盘 → source_folder 建任务 → 轮询 → 验证双层 PDF 文本层 → 打印指标 | `uv run python scripts\e2e.py` |
 | `e2e_convert.py` | 通用转换页预览/落盘一致性（9 用例）：保持源目录结构 + 原名、只换扩展名；预览 `out_path` == 真跑 | `set OV_BASE=http://127.0.0.1:8016` 后 `uv run python scripts\e2e_convert.py` |
-| `e2e_split.py` | 分件合并端到端：40 页页流 + 客户分件表 → 12 件 / 3 卷 / 卷内目录 xlsx | `uv run python scripts\e2e_split.py` |
+| `e2e_split.py` | 分件合并端到端：40 页样张 /api/scan 扫描 + 客户分件表 → 12 件 / 3 卷 / 卷内目录 xlsx | `uv run python scripts\e2e_split.py` |
 | `e2e_align.py` | 路径式批量合并操作流验收（87 项断言）：扫描 / 直接合并 / 列号 / 预览 == 真跑 / 日志 / 重跑跳过 | `uv run python scripts\e2e_align.py` |
 | `e2e_naming.py` | 命名与落盘规则 7 用例：keep_structure / 前缀+连接符 / 落输出根 / 预览一致 | `uv run python scripts\e2e_naming.py` |
 | `e2e_rotate.py` | 旋转/判向矩阵 12 用例：EXIF/TIFF Orientation、像素旋转自动判向、`/Rotate` 快路径、关闭自动转正 | `uv run python scripts\e2e_rotate.py` |

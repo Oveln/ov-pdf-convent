@@ -11,7 +11,7 @@ TIFF / PNG / JPG / 双层 PDF（可搜索 PDF）互转，**外加档案场景的
 当前源码已改为 Electron 桌面外壳，参考「沃闻档案工作台」重写文字导航、两行路径表单与分块设置；任务与结果统一到「任务中心」。Python 后端继续负责 PDF/OCR，Electron 管理后端启停、原生选择器及桌面会话。
 
 - 源码启动：安装 Node.js、pnpm 和后端虚拟环境后，运行 `pnpm install`、`pnpm --dir frontend install`，再运行 `pnpm electron:dev`，或双击 `启动.bat`。
-- 浏览器兼容入口：`启动-浏览器版.bat` / `start-browser.sh`；旧正式安装包仍为已有交付版本，源码修改不会自动替换它们。
+- 界面**只跑 Electron 工作台**：浏览器版入口（`启动-浏览器版.bat` / `start-browser.sh`）与配套上传流已于 2026-11-21 移除；旧正式安装包仍为已有交付版本，源码修改不会自动替换它们。
 - 桌面运行、隔离验证和打包步骤见 [Electron 工作台说明](docs/手册/Electron工作台.md)。
 
 ## 1.2.3 更新（2026-11）
@@ -36,14 +36,15 @@ TIFF / PNG / JPG / 双层 PDF（可搜索 PDF）互转，**外加档案场景的
 - **其余方向不变**：图像 → PDF、PDF → TIFF、PNG → TIFF、直接合并、分件合并的落盘规则都保持原样；1.1.0 及更早任务的旧产物仍可正常预览/下载。
 - 这样改是为了与分件合并「一件一个名字、按件/按卷分目录」的组织方式对称，不再给每页套一层文件名前缀。
 
-## 两个入口
+## 入口（Electron 单一入口）
 
 | 入口 | 适合谁 | 怎么用 |
 |---|---|---|
 | **Electron 工作台**（源码方式） | 开发 / 维护 / 日常使用 | 双击根目录 **`启动.bat`**（= `pnpm electron:dev`：构建前端 → 启动 Electron 桌面窗口，自动拉起 Python 后端）。前置：Node.js + pnpm + 后端虚拟环境（见[快速开始](#快速开始)） |
-| **浏览器版** | 排障 / 不装 Electron | 双击 **`启动-浏览器版.bat`**（浏览器打开 `http://127.0.0.1:8000`），或手动 `uvicorn`（见[运行](#运行)） |
 
-macOS / Linux 用根目录的 `start.sh` / `start-browser.sh`（见[快速开始](#快速开始)）。
+macOS / Linux 用根目录的 `start.sh`（见[快速开始](#快速开始)）。
+浏览器版入口已移除：界面依赖 Electron 桥（原生选目录/桌面偏好），不再提供网页退化路径；
+后端仍可手动 `uvicorn` 起服务，仅供开发与测试（见[运行](#运行)）。
 
 > 旧 pywebview 绿色版 / Inno 安装包（1.2.3 及以前）已停止构建：`desktop/launcher.py`、
 > `build_release.py`、`setup.iss`、`启动-绿色版.bat`、`诊断.bat` 等已删除，
@@ -79,18 +80,17 @@ macOS / Linux 用根目录的 `start.sh` / `start-browser.sh`（见[快速开始
 
 1. 装 [uv](https://docs.astral.sh/uv/)（后端依赖）、[Node.js](https://nodejs.org/) 与 [pnpm](https://pnpm.io/)（Electron 外壳与前端构建）。
 2. 双击 **`启动.bat`**：Electron 桌面窗口，自动构建前端并拉起 Python 后端（首次 `uv sync` + `pnpm install`，稍慢）。
-3. 打不开时先试 `启动-浏览器版.bat` 区分是后端还是外壳问题；Electron 数据/日志位置见
+3. 打不开时看 `logs\app.log` / `crash.log`，排障步骤见
    [Electron 工作台说明](docs/手册/Electron工作台.md)。
 
 ### macOS / Linux
 
 ```bash
 bash start.sh          # Electron 工作台（需 Node.js + pnpm；首次自动装依赖）
-bash start-browser.sh  # 浏览器版：http://127.0.0.1:8000（OV_PORT 可改端口）
 ```
 
 - 前置：安装 [uv](https://docs.astral.sh/uv/)；首次运行会 `uv sync` 拉取 CPython 3.12 与依赖（需联网）。
-- **平台说明（重要）**：POSIX 入口**未在 macOS/Linux 实机验证**；Electron 与浏览器版理论上跨平台，
+- **平台说明（重要）**：POSIX 入口**未在 macOS/Linux 实机验证**；Electron 理论上跨平台，
   原生窗口行为以 Windows 为准，交付目前只有 Windows 构建。
 
 ## 两个核心场景
@@ -194,8 +194,7 @@ pnpm electron:build                           # 产物在 build/electron-dist/
 
 ```powershell
 # 日常使用：双击根目录 启动.bat（独立窗口，自动起服务，无浏览器地址栏）
-# 排障/临时：双击 启动-浏览器版.bat（老方式，浏览器打开 http://127.0.0.1:8000）
-# 或手动：
+# 开发/测试需要单独起后端时手动：
 cd backend
 uv sync                 # 首次：自动装 CPython 3.12 + 全部依赖
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
@@ -223,7 +222,7 @@ Electron 数据目录优先复用已有配置，界面偏好由桌面专用文�
 
 ## 主要接口
 
-> 下表是日常集成/排障最常用的接口；完整 **34 个 REST + 1 个 WebSocket** 契约见
+> 下表是日常集成/排障最常用的接口；完整 REST + WebSocket 契约见
 > [`docs/交付/项目现状与架构.md`](docs/交付/项目现状与架构.md#7-rest-与-websocket-接口)。
 
 | 方法 | 路径 | 用途 |
@@ -231,15 +230,12 @@ Electron 数据目录优先复用已有配置，界面偏好由桌面专用文�
 | POST | `/api/scan` | 扫本机目录成页流（`files[]` 带 `path/rel/pages/size/kind`，`folders[]` 按目录聚合），不上传 |
 | POST | `/api/tasks/preview` | dry-run：返回分组/页数/输出路径/`new|skip|overwrite`，不写盘不 OCR |
 | GET | `/api/tasks/{id}/log` | 任务运行日志（纯文本，`HH:MM:SS 级别 消息`） |
-| POST | `/api/intake` | 上传扫描件得到页流（浏览器模式；桌面模式走 `/api/scan`） |
-| GET/DELETE | `/api/intake/{id}` | 查询 / 释放页流 |
 | POST | `/api/sheet/validate` | 回填起止页、页数、问题码，给出空洞与重叠区间（含 `mode`） |
 | POST | `/api/sheet/parse` | 导入分件表 xlsx |
 | POST | `/api/sheet/export` | 导出分件表 / 卷内目录 xlsx |
 | GET | `/api/sheet/template` | 下载空白分件表模板 |
-| POST | `/api/intake/{id}/export` | 导出**页流清单** xlsx（文件名 / 类型 / 页数 / 起止页 / 大小 / 合计） |
 | POST | `/api/tasks/{id}/export` | 导出**任务清单** xlsx（文件名 / 页数 / 状态 / 输出文件 / 合计） |
-| POST | `/api/tasks` | 建任务：`files`（通用）或 `intake_id`（分件合并），`target=split_merge` 时 options 带 `rows` |
+| POST | `/api/tasks` | 建任务（路径式 `source_folder`，服务端直接读盘不复制），`target=split_merge` 时 options 带 `rows` |
 | GET | `/api/tasks/{id}` `/api/tasks` | 任务详情 / 列表（分件任务额外带 `archive: {volumes, items, pages}`） |
 | GET | `/api/boxes/{id}` | 文本层框（预览页叠加，返回 `page_count`） |
 | GET | `/api/preview/{id}` | 输出页预览图 |
@@ -329,7 +325,7 @@ cd backend
 | `OV_JPEG_QUALITY` | 80 | 灰彩页 JPEG 质量 |
 | `OV_DATA_DIR` | backend/data | 输入暂存与输出目录 |
 
-服务端口：`OV_PORT`（默认 8000，浏览器版/手动 uvicorn 用；Electron 每次启动随机选回环端口）。
+服务端口：`OV_PORT`（默认 8000，手动 uvicorn 起服务时用；Electron 每次启动随机选回环端口）。
 旧 `--server-only` / `--diagnose` / `OV_WINDOW_MODE` 属已移除的 pywebview 启动器，不再可用。
 
 ## 已知边界
@@ -339,7 +335,7 @@ cd backend
 - 分件合并的「本卷页数」在末行未给显式区间时按总页数推算；页流与分件表不匹配时会在界面标空洞/重叠，请先修正分件表再执行
 - 卷合并只在同卷 ≥2 件时产出（单件卷合并没有意义）
 - 单批建议 ≤100 文件；多页 TIFF 超 500 帧自动截断保护
-- macOS/Linux 入口尚未实机验证；Electron 与浏览器版理论上跨平台，原生窗口行为以 Windows 为准；交付目前只有 Windows 构建
+- macOS/Linux 入口尚未实机验证；Electron 理论上跨平台，原生窗口行为以 Windows 为准；交付目前只有 Windows 构建
 - Electron 便携版按当前用户运行；删除程序目录不影响 Electron 用户数据目录里的偏好与 `data\` 输出数据（有意保留）
 
 ## 文档

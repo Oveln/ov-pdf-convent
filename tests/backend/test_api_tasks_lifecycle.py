@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-import shutil
+from pathlib import Path
 
 import pytest
 
@@ -12,17 +12,20 @@ from app import pipeline as pl
 pytestmark = pytest.mark.usefixtures("live")
 
 
-def _create(api, live, track, target, options, files=None, source_folder=None, timeout=120):
-    data = {"target": target, "options": json.dumps(options)}
-    if source_folder is not None:
-        data["source_folder"] = str(source_folder)
-    r = api.post(f"{live}/api/tasks", data=data, files=files, timeout=60)
+def _create(api, live, track, target, options, source_folder, timeout=120):
+    data = {"target": target, "options": json.dumps(options),
+            "source_folder": str(source_folder)}
+    r = api.post(f"{live}/api/tasks", data=data, timeout=60)
     assert r.status_code == 200, f"{r.status_code} {r.text[:300]}"
     return track.task(r.json()["task_id"])
 
 
-def _png_multipart(png_bytes, name="a.png"):
-    return [("files", (name, png_bytes, "image/png"))]
+def _png_src(tmp_path, png_bytes, name="a.png") -> Path:
+    """把样张写成本次用例的源目录（路径式提交用）。"""
+    d = tmp_path / "src"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / name).write_bytes(png_bytes)
+    return d
 
 
 def _task_ids(api, live):
@@ -47,32 +50,17 @@ def test_create_task_bad_json_400(api, live):
     assert r.status_code == 400 and "不是合法 JSON" in r.json()["detail"]
 
 
-def test_create_task_without_files_400(api, live):
+def test_create_task_without_source_folder_400(api, live):
     r = api.post(f"{live}/api/tasks", data={"target": "image2pdf"}, timeout=20)
-    assert r.status_code == 400 and "没有文件" in r.json()["detail"]
+    assert r.status_code == 400 and "source_folder" in r.json()["detail"]
 
 
-def test_create_task_split_merge_without_sheet_400(api, live, png_bytes):
-    r = api.post(f"{live}/api/tasks", data={"target": "split_merge"},
-                 files=_png_multipart(png_bytes), timeout=30)
+def test_create_task_split_merge_without_sheet_400(api, live, tmp_path, sample_png):
+    src = _png_src(tmp_path, sample_png.read_bytes())
+    r = api.post(f"{live}/api/tasks",
+                 data={"target": "split_merge", "source_folder": str(src)}, timeout=30)
     assert r.status_code == 400
     assert "分件表为空" in r.json()["detail"]
-
-
-def test_split_merge_400_does_not_leave_upload_behind(api, live, backend_root, png_bytes):
-    """RESULTS.md P3：``split_merge`` 的 400 在校验前已把 upload 落盘，目录不会回收。"""
-    incoming = backend_root / "data" / "incoming"
-    before = {p.name for p in incoming.iterdir()} if incoming.exists() else set()
-    r = api.post(f"{live}/api/tasks", data={"target": "split_merge"},
-                 files=_png_multipart(png_bytes), timeout=30)
-    assert r.status_code == 400
-    after = {p.name for p in incoming.iterdir()} if incoming.exists() else set()
-    new = after - before
-    try:
-        assert new == set(), f"400 请求残留了上传目录：{sorted(new)}"
-    finally:
-        for name in new:                     # 清理本次用例产生的残留，避免污染 backend/data
-            shutil.rmtree(incoming / name, ignore_errors=True)
 
 
 def test_create_task_source_folder_missing_is_client_error(api, live, tmp_path):
@@ -168,7 +156,8 @@ def test_task_list_is_relative_to_created_task(api, live, track, tmp_path, png_b
     before = _task_ids(api, live)
     tid = _create(api, live, track, "image2pdf",
                   {"output_format": "pdf", "auto_rotate": False,
-                   "output_dir": str(tmp_path / "out")}, files=_png_multipart(png_bytes))
+                   "output_dir": str(tmp_path / "out")},
+                  source_folder=_png_src(tmp_path, png_bytes))
     rows = api.get(f"{live}/api/tasks", timeout=20).json()
     ids = [t["id"] for t in rows]
     assert tid in ids
@@ -180,7 +169,8 @@ def test_task_list_is_relative_to_created_task(api, live, track, tmp_path, png_b
 def test_task_detail_fields(api, live, track, tmp_path, png_bytes):
     tid = _create(api, live, track, "image2pdf",
                   {"output_format": "pdf", "auto_rotate": False,
-                   "output_dir": str(tmp_path / "out")}, files=_png_multipart(png_bytes))
+                   "output_dir": str(tmp_path / "out")},
+                  source_folder=_png_src(tmp_path, png_bytes))
     detail = poll(api, live, tid)
     assert detail["status"] == "done"
     assert detail["target"] == "image2pdf"
@@ -197,7 +187,8 @@ def test_task_detail_fields(api, live, track, tmp_path, png_bytes):
 def test_task_log_download(api, live, track, tmp_path, png_bytes):
     tid = _create(api, live, track, "image2pdf",
                   {"output_format": "pdf", "auto_rotate": False,
-                   "output_dir": str(tmp_path / "out")}, files=_png_multipart(png_bytes))
+                   "output_dir": str(tmp_path / "out")},
+                  source_folder=_png_src(tmp_path, png_bytes))
     poll(api, live, tid)
     r = api.get(f"{live}/api/tasks/{tid}/log", timeout=20)
     assert r.status_code == 200
@@ -218,7 +209,8 @@ def test_task_log_unknown_404(api, live):
 def test_task_export_xlsx(api, live, track, tmp_path, png_bytes):
     tid = _create(api, live, track, "image2pdf",
                   {"output_format": "pdf", "auto_rotate": False,
-                   "output_dir": str(tmp_path / "out")}, files=_png_multipart(png_bytes))
+                   "output_dir": str(tmp_path / "out")},
+                  source_folder=_png_src(tmp_path, png_bytes))
     poll(api, live, tid)
     r = api.post(f"{live}/api/tasks/{tid}/export", timeout=30)
     assert r.status_code == 200
@@ -244,7 +236,8 @@ def test_task_export_unknown_404(api, live):
 def test_cancel_finished_task_is_idempotent(api, live, track, tmp_path, png_bytes):
     tid = _create(api, live, track, "image2pdf",
                   {"output_format": "pdf", "auto_rotate": False,
-                   "output_dir": str(tmp_path / "out")}, files=_png_multipart(png_bytes))
+                   "output_dir": str(tmp_path / "out")},
+                  source_folder=_png_src(tmp_path, png_bytes))
     poll(api, live, tid)
     r = api.post(f"{live}/api/tasks/{tid}/cancel", timeout=20)
     assert r.status_code == 200 and r.json() == {"ok": True}
@@ -255,7 +248,7 @@ def test_cancel_unknown_404(api, live):
 
 
 def test_delete_finished_task(api, live, track, tmp_path, src_dir):
-    # 用 source_folder 建任务：不留 data/incoming 垃圾（上传型用例见 delete_files 那条）
+    # 全部用例都走 source_folder：原件留在 tmp_path，随用例一起清理
     tid = _create(api, live, track, "image2pdf",
                   {"output_format": "pdf", "auto_rotate": False,
                    "output_dir": str(tmp_path / "out")}, source_folder=src_dir)
@@ -274,7 +267,7 @@ def test_delete_files_keeps_custom_output_dir(api, live, track, tmp_path, png_by
     out = tmp_path / "自定义输出"
     tid = _create(api, live, track, "image2pdf",
                   {"output_format": "pdf", "auto_rotate": False, "output_dir": str(out)},
-                  files=_png_multipart(png_bytes))
+                  source_folder=_png_src(tmp_path, png_bytes))
     poll(api, live, tid)
     r = api.delete(f"{live}/api/tasks/{tid}", params={"delete_files": "true"}, timeout=20)
     assert r.status_code == 200
@@ -329,6 +322,7 @@ def test_404_chain(api, live):
 def test_boxes_requires_file_param(api, live, track, tmp_path, png_bytes):
     tid = _create(api, live, track, "image2pdf",
                   {"output_format": "pdf", "auto_rotate": False,
-                   "output_dir": str(tmp_path / "out")}, files=_png_multipart(png_bytes))
+                   "output_dir": str(tmp_path / "out")},
+                  source_folder=_png_src(tmp_path, png_bytes))
     poll(api, live, tid)
     assert api.get(f"{live}/api/boxes/{tid}", timeout=10).status_code == 422

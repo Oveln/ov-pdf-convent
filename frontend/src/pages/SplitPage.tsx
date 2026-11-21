@@ -37,8 +37,8 @@ import {
   volumeCount,
 } from '@/components/archive/model'
 import type { PanelRow, RowOpts } from '@/components/archive/panel'
-import { directRows, lastSeg, overlayPreview, segments, sheetRows } from '@/components/archive/panel'
-import { errText, isScanFile, toRanges } from '@/components/archive/format'
+import { directRows, overlayPreview, sheetRows } from '@/components/archive/panel'
+import { errText, toRanges } from '@/components/archive/format'
 import {
   NAME_PATTERN_DEFAULT,
   PREF,
@@ -57,8 +57,6 @@ import { loadTab, saveTab } from '@/lib/tabState'
 import type {
   MergeOptions,
   PreviewResult,
-  ScanFile,
-  ScanFolder,
   ScanResult,
   SheetValidation,
   SplitMergeOptions,
@@ -79,7 +77,6 @@ export interface SplitPageProps {
 }
 
 type Mode = 'direct' | 'split'
-type SourceKind = 'none' | 'folder' | 'intake'
 
 /** 与设置页无关的固定默认值 */
 const BASE_OPT: MergeOptions = {
@@ -137,22 +134,12 @@ export function SplitPage({
   const cached = initRef.current
   const modeLabelId = useId()
   const [mode, setMode] = useState<Mode>(() => (cached?.mode === 'split' ? 'split' : 'direct'))
-  const [sourceKind, setSourceKind] = useState<SourceKind>(() => {
-    const k = cached?.sourceKind
-    if (k === 'folder' || k === 'intake') return k
-    return 'none'
-  })
   const [srcFolder, setSrcFolder] = useState(() =>
     typeof cached?.srcFolder === 'string' ? cached.srcFolder : '',
   )
   const [outFolder, setOutFolder] = useState(outputDir)
-  const [desktop, setDesktop] = useState(() => api.isDesktop())
   const [scan, setScan] = useState<ScanResult | null>(() => (cached?.scan as ScanResult) ?? null)
   const [scanning, setScanning] = useState(false)
-  const [progress, setProgress] = useState<number | null>(null)
-  const [intakeId, setIntakeId] = useState(() =>
-    typeof cached?.intakeId === 'string' ? cached.intakeId : '',
-  )
   const [opt, setOpt] = useState<MergeOptions>(() => ({
     ...defaultOpt(),
     ...((cached?.opt as Partial<MergeOptions> | undefined) ?? {}),
@@ -199,18 +186,14 @@ export function SplitPage({
   const [previewing, setPreviewing] = useState(false)
   /** 合并选项默认收起：把版面让给合并清单，需要改参数时再展开 */
   const [optOpen, setOptOpen] = useState<boolean>(() => cached?.optOpen === true)
-  const [dragOver, setDragOver] = useState(false)
   const [confirmStop, setConfirmStop] = useState(false)
 
   /* ---------------- refs ---------------- */
-  const dirInputRef = useRef<HTMLInputElement>(null)
   const sheetInputRef = useRef<HTMLInputElement>(null)
-  const pickedRef = useRef<File[]>([])
   const rowsRef = useRef<EditableRow[]>([])
   const selectedRef = useRef<Set<number>>(new Set())
   const validateTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const validateSeq = useRef(0)
-  const addFilesRef = useRef<(files: File[]) => void>(() => {})
   const deleteRef = useRef<() => void>(() => {})
   // in-flight 锁：setSubmitting 之后按钮才禁用，同一帧双击会建两个任务
   const submitLock = useRef(false)
@@ -229,13 +212,10 @@ export function SplitPage({
   useEffect(() => {
     saveTab(
       'split',
-      { mode, sourceKind, srcFolder, intakeId, scan, rows, extra, opt, taskId, optOpen, sheetOpen },
+      { mode, srcFolder, scan, rows, extra, opt, taskId, optOpen, sheetOpen },
       ['mode', 'srcFolder', 'rows', 'extra', 'opt', 'optOpen', 'sheetOpen'],
     )
-  }, [mode, sourceKind, srcFolder, intakeId, scan, rows, extra, opt, taskId, optOpen, sheetOpen])
-
-  // 桌面桥是页面加载后才注入的：就绪后切到"桌面模式"（原生对话框 + 路径源）
-  useEffect(() => api.onDesktopReady(() => setDesktop(true)), [])
+  }, [mode, srcFolder, scan, rows, extra, opt, taskId, optOpen, sheetOpen])
 
   // ?folder=<绝对路径> 深链：把文件夹拖到 exe/快捷方式上打开，或命令行带参数启动时直接扫目录
   useEffect(() => {
@@ -244,30 +224,20 @@ export function SplitPage({
     const f = q.trim()
     if (!f) return
     setSrcFolder(f)
-    setSourceKind('folder')
     void scanFolder(f)
     history.replaceState(null, '', location.pathname)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
-  // 浏览器模式的文件夹选择：webkitdirectory 不在 React 类型里
-  useEffect(() => {
-    const el = dirInputRef.current
-    if (!el) return
-    el.setAttribute('webkitdirectory', '')
-    el.setAttribute('directory', '')
   }, [])
 
   const totalPages = scan?.total_pages ?? 0
   const fileCount = scan?.files.length ?? 0
   /** 案卷目录页数表：按 rel 一级目录聚合（「根 / 案卷目录 / 图片」树才有；null = 全局页流语义） */
   const volumePages = useMemo<VolumePages[] | null>(() => scanVolumes(scan), [scan])
-  const hasSource =
-    sourceKind === 'folder' ? srcFolder.trim().length > 0 : sourceKind === 'intake' && !!intakeId
+  const hasSource = srcFolder.trim().length > 0
   const task = useMemo(() => tasks.find((t) => t.id === taskId) ?? null, [tasks, taskId])
   const running = !!task && (task.status === 'running' || task.status === 'queued')
   /** 路径框已改但还没重新扫描（回车/点「扫描」才提交）：清单/校验/页数还是旧目录的，不能开始 */
-  const sourceStale = sourceKind === 'folder' && (!scan || scan.folder !== srcFolder.trim())
+  const sourceStale = !!scan && scan.folder !== srcFolder.trim()
 
   /* ---------------- 分件表校验 ---------------- */
   const runValidate = useCallback(
@@ -366,48 +336,28 @@ export function SplitPage({
   }, [])
 
   const onSourceChange = (v: string) => {
-    if (sourceKind === 'intake') return
     setSrcFolder(v)
-    if (v.trim()) {
-      setSourceKind('folder')
-    } else {
-      setSourceKind('none')
-      setScan(null)
-    }
+    if (!v.trim()) setScan(null)
   }
 
   const onSourceCommit = () => {
-    if (sourceKind === 'intake') return
     const f = srcFolder.trim()
     if (!f) {
-      setSourceKind('none')
       setScan(null)
       return
     }
-    setSourceKind('folder')
     if (scan?.folder === f) return
     void scanFolder(f)
   }
 
   const pickSource = async () => {
-    if (desktop) {
-      const p = await api.pickFolder(srcFolder.trim())
-      if (!p) return
-      setSrcFolder(p)
-      setSourceKind('folder')
-      setIntakeId('')
-      pickedRef.current = []
-      await scanFolder(p)
-      return
-    }
-    dirInputRef.current?.click()
+    const p = await api.pickFolder(srcFolder.trim())
+    if (!p) return
+    setSrcFolder(p)
+    await scanFolder(p)
   }
 
   const pickOutput = async () => {
-    if (!desktop) {
-      toast.info('浏览器模式：请直接输入服务端可写的绝对路径')
-      return
-    }
     const p = await api.pickFolder(outFolder.trim())
     if (!p) return
     setOutFolder(p)
@@ -437,140 +387,6 @@ export function SplitPage({
       // 非法路径留在框里，让用户就地改（回填会把刚输入的内容吞掉）
       toast.error(`保存输出目录失败：${errText(e)}`)
     }
-  }
-
-  /* ---------------- 浏览器上传（退化路径） ---------------- */
-  const runIntake = useCallback(async (files: File[]) => {
-    setProgress(0)
-    try {
-      // rel = webkitRelativePath 去掉第一段（用户所选根目录名）后的 POSIX 路径：
-      // 后端按 rel 建目录落盘，各案卷目录里的同名文件（001/1.jpg 与 002/1.jpg）不再互相覆盖
-      const relOf = (f: File): string => {
-        const wrp = (f as File & { webkitRelativePath?: string }).webkitRelativePath || ''
-        const segs = wrp.replace(/\\/g, '/').split('/').filter(Boolean)
-        return segs.length > 1 ? segs.slice(1).join('/') : f.name
-      }
-      const rels = files.map(relOf)
-      const res = await api.intake(files, rels, (p) => setProgress(Math.round(p)))
-      const sf: ScanFile[] = res.files.map((f, i) => {
-        // 优先用后端返回的 rel（落盘用的就是它）；老后端没有 rel 时退回本地算的
-        const rel = f.rel || rels[i] || f.name
-        return { path: rel, name: f.name, rel, pages: f.pages, size: f.size, kind: f.kind }
-      })
-      const dirs = new Map<string, ScanFolder>()
-      for (const f of sf) {
-        const dir = segments(f.rel).slice(0, -1).join('\\')
-        const cur = dirs.get(dir)
-        if (cur) {
-          cur.files += 1
-          cur.pages += f.pages
-        } else {
-          dirs.set(dir, {
-            path: dir,
-            name: lastSeg(dir) || '根目录',
-            files: 1,
-            pages: f.pages,
-            rel: dir,
-          })
-        }
-      }
-      const pages = sf.reduce((s, f) => s + f.pages, 0)
-      // 根目录显示名 = webkitRelativePath 的第一段（用户所选目录名）；拖拽上传没有目录信息
-      const first = files[0] as (File & { webkitRelativePath?: string }) | undefined
-      const root =
-        (first?.webkitRelativePath || '').replace(/\\/g, '/').split('/').filter(Boolean)[0] ||
-        '上传目录'
-      setScan({ folder: root, files: sf, total_pages: pages, folders: [...dirs.values()] })
-      setIntakeId(res.intake_id)
-      setSourceKind('intake')
-      setSrcFolder(root)
-      setPreview(null)
-      toast.success(`已上传 ${sf.length} 个文件 / ${pages} 页`)
-    } catch (e) {
-      toast.error(`上传失败：${errText(e)}`)
-    } finally {
-      setProgress(null)
-    }
-  }, [])
-
-  // 上传身份 = webkitRelativePath（含目录结构）；只按 f.name 去重会把各案卷目录里
-  // 同名的 001.jpg 静默丢掉（真实客户树每个卷目录都有 001.jpg）
-  const fileIdent = (f: File): string =>
-    (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name
-
-  const addFiles = useCallback(
-    (incoming: File[]) => {
-      if (incoming.length === 0) return
-      const scanFiles = incoming.filter((f) => isScanFile(f.name))
-      if (scanFiles.length === 0) {
-        toast.error('仅支持 TIF / TIFF / PDF / PNG / JPG / BMP')
-        return
-      }
-      const have = new Set(pickedRef.current.map(fileIdent))
-      const fresh: File[] = []
-      for (const f of scanFiles) {
-        const id = fileIdent(f)
-        if (have.has(id)) continue
-        have.add(id)
-        fresh.push(f)
-      }
-      if (fresh.length === 0) {
-        toast.info('这些文件已在上传列表中')
-        return
-      }
-      const merged = [...pickedRef.current, ...fresh]
-      pickedRef.current = merged
-      void runIntake(merged)
-    },
-    [runIntake],
-  )
-
-  useEffect(() => {
-    addFilesRef.current = addFiles
-  }, [addFiles])
-
-  // 整窗拖拽（浏览器模式补充上传；桌面模式走路径）
-  useEffect(() => {
-    let depth = 0
-    const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes('Files')
-    const onEnter = (e: DragEvent) => {
-      if (!hasFiles(e)) return
-      depth += 1
-      setDragOver(true)
-    }
-    const onOver = (e: DragEvent) => {
-      if (!hasFiles(e)) return
-      e.preventDefault()
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
-    }
-    const onLeave = () => {
-      depth = Math.max(0, depth - 1)
-      if (depth === 0) setDragOver(false)
-    }
-    const onDrop = (e: DragEvent) => {
-      if (!hasFiles(e)) return
-      e.preventDefault()
-      depth = 0
-      setDragOver(false)
-      const files = Array.from(e.dataTransfer?.files ?? [])
-      if (files.length) addFilesRef.current(files)
-    }
-    window.addEventListener('dragenter', onEnter)
-    window.addEventListener('dragover', onOver)
-    window.addEventListener('dragleave', onLeave)
-    window.addEventListener('drop', onDrop)
-    return () => {
-      window.removeEventListener('dragenter', onEnter)
-      window.removeEventListener('dragover', onOver)
-      window.removeEventListener('dragleave', onLeave)
-      window.removeEventListener('drop', onDrop)
-    }
-  }, [])
-
-  const onPickSourceFiles = (e: ChangeEvent<HTMLInputElement>) => {
-    const list = e.target.files
-    if (list && list.length) addFiles(Array.from(list))
-    e.target.value = ''
   }
 
   /* ---------------- 分件表操作 ---------------- */
@@ -712,7 +528,7 @@ export function SplitPage({
     try {
       const r = await api.previewTask({
         target: mode === 'direct' ? 'direct_merge' : 'split_merge',
-        ...(sourceKind === 'folder' ? { source_folder: srcFolder.trim() } : { intake_id: intakeId }),
+        source_folder: srcFolder.trim(),
         options: buildOptions(),
       })
       setPreview(r)
@@ -765,7 +581,7 @@ export function SplitPage({
       return
     }
     // 路径框改了但还没重扫：分件表是按旧页流切的，提交新目录会静默产出错页序的档案
-    if (sourceKind === 'folder' && scan?.folder !== srcFolder.trim()) {
+    if (scan && scan.folder !== srcFolder.trim()) {
       toast.error('路径已修改但还没重新扫描：正在重新扫描，完成后请核对分件表与清单再点「开始」')
       void scanFolder(srcFolder.trim())
       return
@@ -787,10 +603,7 @@ export function SplitPage({
     try {
       const target = mode === 'direct' ? 'direct_merge' : 'split_merge'
       const options = buildOptions()
-      const r =
-        sourceKind === 'folder'
-          ? await api.submitFolder(srcFolder.trim(), target, options)
-          : await api.submitIntake(intakeId, target, options)
+      const r = await api.submitFolder(srcFolder.trim(), target, options)
       setTaskId(r.task_id)
       // 不再弹「本次结果」面板：合并清单本身就是逐行状态视图（任务进度实时回填到每行）
       if (r.deduped) {
@@ -929,7 +742,7 @@ export function SplitPage({
   }, [mode, scan, opt, extra, rows, preview, task, outFolder, ext])
 
   // 来源表只画前 RENDER_CAP 行（task-4：12202 行 ≈ 8.5 万 DOM 节点会卡数十秒）；
-  // 校验 / 预览 / 导出 / 任务仍按全量 rows 执行，flowRanges 等纯计算不受影响
+  // 校验 / 预览 / 导出 / 任务仍按全量 rows 执行，不受渲染截断影响
   const rowsShown = rows.length > RENDER_CAP ? rows.slice(0, RENDER_CAP) : rows
   const rowsViewShown = rowsView.length > RENDER_CAP ? rowsView.slice(0, RENDER_CAP) : rowsView
 
@@ -976,9 +789,7 @@ export function SplitPage({
 
   const sourceHint = scan
     ? `${fileCount} 个文件 · ${totalPages} 页 · ${scan.folders.length} 个目录`
-    : progress !== null
-      ? `上传中 ${progress}%`
-      : ''
+    : ''
 
   const emptyHint =
     mode === 'direct'
@@ -987,13 +798,6 @@ export function SplitPage({
 
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-      <input
-        ref={dirInputRef}
-        type="file"
-        multiple
-        className="hidden"
-        onChange={onPickSourceFiles}
-      />
       <input
         ref={sheetInputRef}
         type="file"
@@ -1110,7 +914,6 @@ export function SplitPage({
 
       <FolderBar
         source={srcFolder}
-        sourceLocked={sourceKind === 'intake'}
         sourceHint={sourceHint}
         onSourceChange={onSourceChange}
         onSourceCommit={onSourceCommit}
@@ -1125,7 +928,6 @@ export function SplitPage({
         onOutputChange={setOutFolder}
         onOutputCommit={() => void commitOutput()}
         onPickOutput={() => void pickOutput()}
-        desktop={desktop}
       />
 
       {/* 合并选项可收起：默认收起把版面让给合并清单；段头摘要显示当前关键参数 */}
@@ -1163,7 +965,7 @@ export function SplitPage({
           <Button
             size="xs"
             variant="ghost"
-            disabled={!hasSource || scanning || sourceKind !== 'folder'}
+            disabled={!scan || scanning}
             onClick={() => void scanFolder(srcFolder)}
           >
             <RefreshCw className="size-4" />
@@ -1277,7 +1079,6 @@ export function SplitPage({
         <span className="min-w-0 truncate" title={outFolder}>
           输出 <span className="font-mono">{outFolder || '—'}</span>
         </span>
-        {progress !== null && <span className="text-blue-600 shrink-0">上传 {progress}%</span>}
         {scanning && <span className="text-blue-600 shrink-0">扫描中…</span>}
         <div className="ml-auto flex shrink-0 items-center gap-2">
           {task && (
@@ -1310,15 +1111,6 @@ export function SplitPage({
           </Button>
         </div>
       </div>
-
-      {dragOver && (
-        <div className="border-primary bg-primary/5 pointer-events-none absolute inset-1 z-30 flex items-center justify-center border-2 border-dashed">
-          <div className="bg-background flex items-center gap-2 rounded px-3 py-1.5 text-[12px] shadow-sm">
-            <Upload className="size-4" />
-            松开导入扫描件（浏览器模式上传；桌面模式请用「选择」选目录）
-          </div>
-        </div>
-      )}
     </div>
   )
 }

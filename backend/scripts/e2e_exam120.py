@@ -122,21 +122,12 @@ class Watch:
 
 
 def post_task(target: str, options: dict, source_folder: str | None = None,
-              recursive: bool = True, files: list[Path] | None = None) -> str:
+              recursive: bool = True) -> str:
     data = {"target": target, "options": json.dumps(options, ensure_ascii=False)}
     if source_folder:
         data["source_folder"] = source_folder
         data["recursive"] = "true" if recursive else "false"
-    if files:
-        handles = [(p.name, open(p, "rb"), "application/octet-stream") for p in files]
-        try:
-            r = requests.post(f"{BASE}/api/tasks", data=data,
-                              files=[("files", h) for h in handles], timeout=600)
-        finally:
-            for _n, fh, _t in handles:
-                fh.close()
-    else:
-        r = requests.post(f"{BASE}/api/tasks", data=data, timeout=600)
+    r = requests.post(f"{BASE}/api/tasks", data=data, timeout=600)
     if r.status_code != 200:
         raise RuntimeError(f"建任务失败 {r.status_code}: {r.text[:300]}")
     return r.json()["task_id"]
@@ -1034,7 +1025,7 @@ def case_D12(pid: int | None) -> None:
 
 
 def case_D13(pid: int | None) -> None:
-    section("D13", "转换参数校验：未知方向 / 缺源目录 / 空目录 / 上传模式")
+    section("D13", "转换参数校验：未知方向 / 缺源目录 / 空目录 / 散图源根")
     r = requests.post(f"{BASE}/api/tasks", data={"target": "nope", "options": "{}"}, timeout=30)
     check(r.status_code == 400, "未知 target → 400", r.status_code)
     r = requests.post(f"{BASE}/api/tasks", data={"target": "pdf2png", "options": "{}"}, timeout=30)
@@ -1051,15 +1042,21 @@ def case_D13(pid: int | None) -> None:
     r = requests.post(f"{BASE}/api/tasks", data={"target": "pdf2png", "options": "{}",
                                                 "source_folder": str(DERIVED / "nope")}, timeout=30)
     check(r.status_code == 400, "目录不存在 → 400", r.status_code)
-    # 上传模式：无 source_folder → 产物落输出根
+    # 散图直接放在源根目录（rel 为空）→ 产物落输出根、保持原名
     out = OUT / "D13_upload"
     reset(out)
     up = [OUT / "D4_tiff2png" / "0001.png", OUT / "D4_tiff2png" / "0004.png"]
     up = [p for p in up if p.is_file()]
     if up:
-        tid = post_task("image2pdf", {"dpi": DPI, "output_format": "pdf", "output_dir": str(out)}, files=up)
+        src = OUT / "D13_upload_src"
+        reset(src)
+        src.mkdir(parents=True, exist_ok=True)
+        for p in up:
+            shutil.copy2(p, src / p.name)
+        tid = post_task("image2pdf", {"dpi": DPI, "output_format": "pdf", "output_dir": str(out)},
+                        source_folder=str(src))
         t = wait_task(tid, timeout=600)
-        check(t["status"] == "done", "上传模式任务完成", t["status"])
+        check(t["status"] == "done", "散图源根任务完成", t["status"])
         check(rel_files(out) == sorted(p.stem + ".pdf" for p in up), "产物落输出根、保持原名", rel_files(out))
 
 

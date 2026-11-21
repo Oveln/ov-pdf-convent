@@ -1,7 +1,7 @@
 # frontend —— 前端（React + TypeScript + Vite）
 
 界面源码：`src/`（`pages/` 页面、`components/` 组件、`lib/` API 与类型）。
-构建产物 `dist/` 由后端直接托管（浏览器版），也是 Electron 桌面交付的前端输入。
+构建产物 `dist/` 由后端托管，作为 Electron 桌面交付的前端输入（界面只跑 Electron 工作台；UI 验收在纯浏览器里注入 ovDesktop 桥 mock 驱动同一构建）。
 
 ## 常用命令
 

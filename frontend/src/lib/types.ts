@@ -108,21 +108,6 @@ export interface SheetRow {
   issues: string[]
 }
 
-export interface IntakeFile {
-  name: string
-  pages: number
-  size: number
-  kind: string
-  /** 相对上传根目录的 POSIX 路径（带 rels 上传时后端按 rel 落盘，同名不再互相覆盖） */
-  rel?: string
-}
-
-export interface IntakeResult {
-  intake_id: string
-  total_pages: number
-  files: IntakeFile[]
-}
-
 /** 逐卷对账明细（/api/sheet/validate、/api/tasks/preview 的 volumes[]） */
 export interface VolumeCheck {
   /** 案卷级档号（卷没出现在表里时 = 目录名） */
@@ -321,7 +306,7 @@ export interface SplitMergeOptions extends MergeOptions {
   export_catalog: boolean
   columns: SheetColumns
   page_sep: string
-  /** 桌面模式下的分件表 xlsx 绝对路径（Excel分件数据上传） */
+  /** 分件表 xlsx 绝对路径（API / 脚本入口用；界面导入走 options.rows） */
   excel?: string
 }
 

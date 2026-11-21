@@ -10,9 +10,9 @@ import pytest
 pytestmark = pytest.mark.usefixtures("live")
 
 
-def test_image2pdf_searchable_end_to_end(api, live, run_task, tmp_path, sample_png):
+def test_image2pdf_searchable_end_to_end(api, live, run_task, make_src, tmp_path, sample_png):
     out = tmp_path / "OCR输出"
-    detail = run_task("image2pdf", [("sample1.png", sample_png)],
+    detail = run_task("image2pdf", make_src(("sample1.png", sample_png)),
                       {"output_dir": str(out), "dpi": 200}, timeout=300)
 
     assert detail["status"] == "done", detail
@@ -63,14 +63,15 @@ def test_image2pdf_searchable_end_to_end(api, live, run_task, tmp_path, sample_p
     assert z.status_code == 200
 
 
-def test_boxes_key_consistency_for_image2pdf(api, live, run_task, tmp_path, sample_png):
+def test_boxes_key_consistency_for_image2pdf(api, live, run_task, make_src, tmp_path,
+                                             sample_png):
     """P2（已修）：``_image2pdf`` 的 ``t.boxes`` 键统一为**产物文件名**。
 
     修复前用源文件名当键，而 ``/api/boxes`` 的 ``page_count`` 按产物名反查，
     「框」和「页数」永远有一个是空的；前端结果页因此看不到文本层叠框。
     """
     out = tmp_path / "out"
-    detail = run_task("image2pdf", [("sample1.png", sample_png)],
+    detail = run_task("image2pdf", make_src(("sample1.png", sample_png)),
                       {"output_dir": str(out), "dpi": 200}, timeout=300)
     assert detail["status"] == "done"
     output_name = detail["files"][0]["outputs"][0]

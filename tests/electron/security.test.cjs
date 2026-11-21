@@ -27,13 +27,11 @@ test('bridge rejects a different sender, subframe and remote navigation', () => 
     assert.throws(() => assertTrustedSender(event, contents, origin), /拒绝|sender|frame|trusted/i);
   }
 });
-test('dialog parameters reject nonstrings, control characters and arbitrary filters', () => {
-  const { validateFolder, fileFilters } = security();
+test('dialog parameters reject nonstrings, control characters and urls', () => {
+  const { validateFolder } = security();
   assert.equal(validateFolder('D:/扫描'), 'D:/扫描');
   assert.equal(validateFolder(undefined), '');
   for (const input of [null, {}, 42, 'x\0y', 'a'.repeat(4097), 'https://example.com']) assert.throws(() => validateFolder(input));
-  assert.deepEqual(fileFilters(['Excel 文件 (*.xlsx)', '图片 (*.png;*.jpg)']), [{ name: 'Excel 文件', extensions: ['xlsx'] }, { name: '图片', extensions: ['png', 'jpg'] }]);
-  for (const input of [null, 'xlsx', [42], ['x (*../exe)'], new Array(21).fill('xlsx')]) assert.throws(() => fileFilters(input));
 });
 test('session header only reaches exact owned loopback origin and strips spoofed values', () => {
   const { requestHeaders, isWorkbenchUrl } = security();
@@ -50,8 +48,7 @@ test('dialog cancellation returns empty string and unauthorized calls never open
   const handlers = createBridgeHandlers({ contents, origin, getWindow: () => ({}), dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) }, info: { mode: 'electron', version: '1.2.3' } });
   const event = { sender: contents, senderFrame: frame };
   assert.equal(await handlers.pickFolder(event, ''), '');
-  assert.equal(await handlers.pickFile(event, ['Excel (*.xlsx)']), '');
-  await assert.rejects(async () => handlers.pickFile({ sender: {} }, ['xlsx']));
+  await assert.rejects(async () => handlers.pickFolder({ sender: {} }, ''));
   assert.deepEqual(handlers.getInfo(event), { mode: 'electron', version: '1.2.3' });
   assert.throws(() => handlers.getInfo(event, 'extra'));
 });

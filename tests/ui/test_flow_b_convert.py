@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""B 转换页：上传 → 清单/合计 → 方向 → 开始 → 状态流转 → 结果页预览 → 返回。"""
+"""B 转换页：选目录扫描 → 清单/合计 → 方向 → 开始 → 状态流转 → 结果页预览 → 返回。"""
 from __future__ import annotations
 
 import re
@@ -7,8 +7,8 @@ import time
 
 import pwlib as L
 
-#: 两个单页 PNG + 一个多页 TIFF（多页 TIFF 用来验证结果页翻页控件）
-UPLOAD = [L.SAMPLES / 'sample1.png', L.SAMPLES / 'sample2.png', L.SAMPLES / 'sample_multi.tiff']
+#: 源目录：两个单页 PNG + 一个多页 TIFF（多页 TIFF 用来验证结果页翻页控件）
+B_SRC = L.sample_dir('b-convert', ['sample1.png', 'sample2.png', 'sample_multi.tiff'])
 
 _STATUS_SET = {'排队中', '进行中', '已完成', '失败', '已取消', '等待'}
 STATE: dict[str, str] = {}
@@ -45,13 +45,13 @@ def _watch_status(page, tid: str, timeout: int = 90_000) -> list[str]:
     L.check(False, f'任务 {tid} 90s 内未到「已完成」，观察到 {seq}')
 
 
-@L.case('B1', '上传三份样张并核对待转换清单 / 合计',
-       steps='转换页 → 选择文件（sample1.png / sample2.png / sample_multi.tiff）→ 读清单表格与底部合计',
-       expect='清单 3 行且文件名、类型、大小齐全；单页图像页数=1、多页 TIFF 上传阶段显示「—」；'
-              '汇总条「3 个 · 上传模式」；底部「共 3 个文件」；开始转换按钮可用')
+@L.case('B1', '选样张目录并核对待转换清单 / 合计',
+       steps='转换页 → 「选择」样张目录（Electron 桥）→ 等扫描完成 → 读清单表格与底部合计',
+       expect='清单 3 行且文件名、类型、大小齐全；页数由后端解析（多页 TIFF=3）；'
+              '路径行统计「3 个文件 · 5 页」；底部「共 3 个文件 / 5 页」；开始转换按钮可用')
 def test_b1(app: L.App) -> None:
     page = _open_convert(app)
-    page.set_input_files('main input[type=file][accept]', [str(p) for p in UPLOAD])
+    L.pick_src(app, B_SRC, wait='扫描完成：3 个文件 / 5 页')
     rows = L.section_rows(page, '待转换清单')
     L.wait_count(rows, 3, '待转换清单行数')
 
@@ -65,10 +65,11 @@ def test_b1(app: L.App) -> None:
 
     summary = L.section(page, '待转换清单').locator('div').first.inner_text()
     L.has_text(summary, '3 个', '清单汇总')
-    L.has_text(summary, '上传模式', '清单模式标记')
+    L.has_text(page.inner_text('main'), '3 个文件 · 5 页', '路径行统计（文件/页数）')
 
     footer = page.inner_text('main > div:last-child')
     L.has_text(footer, '共 3 个文件', '底部合计（文件数）')
+    L.has_text(footer, '5 页', '底部合计（页数）')
     L.has_text(footer, '方向 图像 → PDF', '底部方向（自动推荐）')
 
     start = page.locator('main button').filter(has_text=re.compile('^开始转换$')).first
@@ -106,19 +107,20 @@ def test_b2(app: L.App) -> None:
     app.shot('b2-direction-back')
 
 
-@L.case('B3', '上传模式下点「预览」的提示',
-       steps='点工具条「预览」',
-       expect='浏览器上传模式不能干跑预览，应给出 info 级提示「预览需要本机文件夹路径…」且不提交任务')
+@L.case('B3', '预览干跑：算出产物、不建任务',
+       steps='点工具条「预览」→ 读 toast 与清单段头',
+       expect='toast「预览：3 份产物 / 5 页」（success）；清单段头出现「已预览」；'
+              '不发出 POST /api/tasks 任务提交（只有 /api/tasks/preview）')
 def test_b3(app: L.App) -> None:
     page = app.page
-    before = len(app.collector.requests)
+    before = len([r for r in app.collector.requests if r.text.endswith('/api/tasks')])
     L.button(page, '预览').click()
-    text = L.toast(page, '预览需要本机文件夹路径')
-    dtype = page.locator('[data-sonner-toast]').filter(has_text='预览需要本机文件夹路径').first.get_attribute('data-type')
-    L.eq(dtype, 'info', '提示级别')
-    L.eq(len(app.collector.requests), before, '点预览不应发出 POST/DELETE 请求')
+    text = L.toast(page, '预览：3 份产物 / 5 页', kind='success')
+    L.has_text(L.section_text(page, '待转换清单'), '已预览', '清单段头「已预览」')
+    L.eq(len([r for r in app.collector.requests if r.text.endswith('/api/tasks')]),
+         before, '预览不应提交任务')
     L.note(f'toast 原文：{text}')
-    app.shot('b3-preview-hint')
+    app.shot('b3-preview-dryrun')
 
 
 @L.case('B4', '开始转换 → 待转换清单逐行状态 → 任务状态流转 → 产出落盘',

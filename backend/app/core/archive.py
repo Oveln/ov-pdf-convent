@@ -39,7 +39,7 @@ def kind_of(path: Path) -> str:
 
 
 def page_count(path: Path) -> int:
-    """只数页，不解码像素（intake 阶段用，几百个文件也很快）。"""
+    """只数页，不解码像素（扫描/规划用，几百个文件也很快）。"""
     ext = path.suffix.lower()
     try:
         if ext in PDF_EXT:

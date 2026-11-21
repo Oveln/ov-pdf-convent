@@ -1,9 +1,10 @@
-"""端到端自测：样张 → 建任务 → 轮询 → 验证双层 PDF 文本层 → 打印指标。"""
-import io
+"""端到端自测：样张落盘 → source_folder 建任务 → 轮询 → 验证双层 PDF 文本层 → 打印指标。"""
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -12,6 +13,30 @@ import requests
 
 BASE = (os.environ.get("OV_BASE") or "http://127.0.0.1:8000").rstrip("/")
 SAMPLES = Path(__file__).resolve().parent.parent / "data" / "samples"
+STAGED: list[str] = []  # 本次运行落盘的临时源目录，结束时统一清理
+
+
+def stage(*items: tuple[str, Path]) -> str:
+    """把样张复制进独立临时目录，返回目录路径（任务只读这个目录）。
+
+    每个任务一个目录：批内文件集合不同，混在一个目录会互相串页。
+    """
+    d = Path(tempfile.mkdtemp(prefix="e2e_src_"))
+    STAGED.append(str(d))
+    for name, src in items:
+        shutil.copy(src, d / name)
+    return str(d)
+
+
+def submit(target: str, options: dict, folder: str) -> str:
+    r = requests.post(
+        f"{BASE}/api/tasks",
+        data={"target": target, "options": json.dumps(options),
+              "source_folder": folder},
+        timeout=120,
+    )
+    r.raise_for_status()
+    return r.json()["task_id"]
 
 
 def wait_task(tid: str, timeout: float = 600.0) -> dict:
@@ -28,16 +53,9 @@ def main() -> int:
     print("== system ==", requests.get(f"{BASE}/api/system", timeout=10).json())
 
     # 1) 图像 → 双层 PDF
-    files = [
-        ("files", ("sample1.png", open(SAMPLES / "sample1.png", "rb"), "image/png")),
-        ("files", ("sample2.png", open(SAMPLES / "sample2.png", "rb"), "image/png")),
-    ]
-    r = requests.post(
-        f"{BASE}/api/tasks",
-        data={"target": "image2pdf", "options": json.dumps({"dpi": 200})},
-        files=files, timeout=120,
-    )
-    tid = r.json()["task_id"]
+    tid = submit("image2pdf", {"dpi": 200},
+                 stage(("sample1.png", SAMPLES / "sample1.png"),
+                       ("sample2.png", SAMPLES / "sample2.png")))
     print("image2pdf task:", tid)
     task = wait_task(tid)
     print(json.dumps(task, ensure_ascii=False, indent=2))
@@ -62,34 +80,21 @@ def main() -> int:
     doc.close()
 
     # 2) 双页 TIFF → PNG
-    with open(SAMPLES / "sample_multi.tiff", "rb") as fh:
-        r = requests.post(
-            f"{BASE}/api/tasks", data={"target": "tiff2png", "options": "{}"},
-            files=[("files", ("sample_multi.tiff", fh, "image/tiff"))], timeout=120,
-        )
-    t2 = wait_task(r.json()["task_id"])
+    t2 = wait_task(submit("tiff2png", {},
+                          stage(("sample_multi.tiff", SAMPLES / "sample_multi.tiff"))))
     print("tiff2png:", t2["status"], [o for f in t2["files"] for o in f["outputs"]])
 
     # 2b) JPG 输入 → 双层 PDF（验证 JPEG 格式支持）
-    with open(SAMPLES / "sample1.jpg", "rb") as fh:
-        r = requests.post(
-            f"{BASE}/api/tasks", data={"target": "image2pdf", "options": json.dumps({"dpi": 200})},
-            files=[("files", ("sample1.jpg", fh, "image/jpeg"))], timeout=120,
-        )
-    t_jpg = wait_task(r.json()["task_id"])
+    t_jpg = wait_task(submit("image2pdf", {"dpi": 200},
+                             stage(("sample1.jpg", SAMPLES / "sample1.jpg"))))
     print("jpg2pdf:", t_jpg["status"], [o for f in t_jpg["files"] for o in f["outputs"]])
 
     # 2c) 批量：一次提交 3 个文件（png×2 + jpg×1）
-    files = [
-        ("files", ("sample1.png", open(SAMPLES / "sample1.png", "rb"), "image/png")),
-        ("files", ("sample2.png", open(SAMPLES / "sample2.png", "rb"), "image/png")),
-        ("files", ("sample1.jpg", open(SAMPLES / "sample1.jpg", "rb"), "image/jpeg")),
-    ]
-    r = requests.post(
-        f"{BASE}/api/tasks", data={"target": "image2pdf", "options": json.dumps({"dpi": 200})},
-        files=files, timeout=120,
-    )
-    t_batch = wait_task(r.json()["task_id"])
+    t_batch = wait_task(submit(
+        "image2pdf", {"dpi": 200},
+        stage(("sample1.png", SAMPLES / "sample1.png"),
+              ("sample2.png", SAMPLES / "sample2.png"),
+              ("sample1.jpg", SAMPLES / "sample1.jpg"))))
     done_files = sum(1 for f in t_batch["files"] if f["status"] == "done")
     print(f"batch image2pdf: {t_batch['status']}, {done_files}/{len(t_batch['files'])} files done")
     all_zip_ok = requests.get(
@@ -98,12 +103,8 @@ def main() -> int:
     print("zip-all download:", "PASS" if all_zip_ok else "FAIL")
 
     # 2c-3) 多页 G4 TIFF → 多页可搜索 PDF
-    with open(SAMPLES / "sample_multi.tiff", "rb") as fh:
-        r = requests.post(
-            f"{BASE}/api/tasks", data={"target": "image2pdf", "options": json.dumps({"dpi": 200})},
-            files=[("files", ("sample_multi.tiff", fh, "image/tiff"))], timeout=300,
-        )
-    t_tp = wait_task(r.json()["task_id"])
+    t_tp = wait_task(submit("image2pdf", {"dpi": 200},
+                            stage(("sample_multi.tiff", SAMPLES / "sample_multi.tiff"))))
     tp_pdfs = [o for f in t_tp["files"] for o in f["outputs"] if o.endswith(".pdf")]
     tp_ok = t_tp["status"] == "done" and len(tp_pdfs) == 1 and t_tp["files"][0]["pages"] == 3
     if tp_ok:
@@ -124,18 +125,12 @@ def main() -> int:
     print(f"output_dir: {cfg['output_dir']}")
     print(f"direct-to-disk: task_dir={tdir.name}, pdf_count={len(list(tdir.glob('*.pdf'))) if tdir.exists() else 0}", "PASS" if disk_ok else "FAIL")
 
-    # 2d) 多图合并为一个 PDF（merge:true，验证多页 + 页序）——重新打开文件句柄
-    files = [
-        ("files", ("sample1.png", open(SAMPLES / "sample1.png", "rb"), "image/png")),
-        ("files", ("sample2.png", open(SAMPLES / "sample2.png", "rb"), "image/png")),
-        ("files", ("sample1.jpg", open(SAMPLES / "sample1.jpg", "rb"), "image/jpeg")),
-    ]
-    r = requests.post(
-        f"{BASE}/api/tasks",
-        data={"target": "image2pdf", "options": json.dumps({"dpi": 200, "merge": True})},
-        files=files, timeout=300,
-    )
-    t_m = wait_task(r.json()["task_id"])
+    # 2d) 多图合并为一个 PDF（merge:true，验证多页 + 页序）
+    t_m = wait_task(submit(
+        "image2pdf", {"dpi": 200, "merge": True},
+        stage(("sample1.png", SAMPLES / "sample1.png"),
+              ("sample2.png", SAMPLES / "sample2.png"),
+              ("sample1.jpg", SAMPLES / "sample1.jpg"))))
     merge_pdfs = [o for f in t_m["files"] for o in f["outputs"] if o.endswith(".pdf")]
     merge_ok = t_m["status"] == "done" and len(merge_pdfs) == 1
     if merge_ok:
@@ -153,19 +148,12 @@ def main() -> int:
     else:
         print("merge: FAIL", t_m["status"], merge_pdfs)
 
-    # 3) PDF → TIFF（回转，验证快路径） + PDF → JPG
-    r = requests.post(
-        f"{BASE}/api/tasks", data={"target": "pdf2tiff", "options": json.dumps({"dpi": 200})},
-        files=[("files", ("sample1.pdf", open(pdf_path, "rb"), "application/pdf"))], timeout=120,
-    )
-    t3 = wait_task(r.json()["task_id"])
+    # 3) PDF → TIFF（回转，验证快路径） + PDF → JPG（产物 PDF 再落盘成源目录提交）
+    pdf_src = stage(("sample1.pdf", pdf_path))
+    t3 = wait_task(submit("pdf2tiff", {"dpi": 200}, pdf_src))
     print("pdf2tiff:", t3["status"], [o for f in t3["files"] for o in f["outputs"]])
 
-    r = requests.post(
-        f"{BASE}/api/tasks", data={"target": "pdf2jpg", "options": json.dumps({"dpi": 200})},
-        files=[("files", ("sample1.pdf", open(pdf_path, "rb"), "application/pdf"))], timeout=120,
-    )
-    t4 = wait_task(r.json()["task_id"])
+    t4 = wait_task(submit("pdf2jpg", {"dpi": 200}, pdf_src))
     print("pdf2jpg:", t4["status"], [o for f in t4["files"] for o in f["outputs"]])
 
     print("== metrics ==", json.dumps(requests.get(f"{BASE}/api/metrics", timeout=10).json(), ensure_ascii=False))
@@ -187,4 +175,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    finally:
+        for d in STAGED:
+            shutil.rmtree(d, ignore_errors=True)

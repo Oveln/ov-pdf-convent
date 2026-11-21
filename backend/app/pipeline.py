@@ -541,7 +541,7 @@ def plan_convert_groups(
     ``<原文件名>_p001.<ext>`` 这种「文件名当前缀」）；``zip_output=True`` 多页源打成一个
     ``<原文件名>.<ext>.zip``（内含 ``<原文件名>/p001.<ext>``…），单页源仍是一张
     ``<原文件名>.<ext>``。``image2pdf + merge`` 是整批合成一份，名字取源目录名
-    （上传模式仍「合并文档」）。
+    
     """
     if target == "image2pdf" and bool(options.get("merge")):
         from .core import catalog
@@ -786,12 +786,11 @@ class Task:
 
 
 def task_fingerprint(target: str, source_key: str, options: dict) -> str:
-    """提交幂等指纹：target + 源标识（source_folder / intake_id）+ 原始 options。
+    """提交幂等指纹：target + 源标识（source_folder）+ 原始 options。
 
     `options` 用**提交进来的原始 dict**（校验/规范化之前），按排序键序列化 ——
-    键序不同、值相同也算同一份提交。没有稳定源标识（直接 multipart 上传，每次
-    都落独立的 incoming 目录）时返回空串：空指纹不参与去重，避免把「同名文件的
-    不同批次」误判成重复提交。
+    键序不同、值相同也算同一份提交。源标识为空时返回空串：空指纹不参与去重，
+    避免把「不同来源的同名批次」误判成重复提交。
     """
     if not source_key:
         return ""
@@ -929,8 +928,7 @@ class Pipeline:
     ) -> Task:
         """建任务。``saved`` 是 ``(任务内文件名, 绝对路径)``；路径式输入不会复制文件。
 
-        带 ``source_folder`` 时按源相对目录填 ``t.rel``（通用转换要保持目录结构）；
-        上传 / intake 模式一律 ``""``（产物落输出根，与旧行为一致）。
+        带 ``source_folder`` 时按源相对目录填 ``t.rel``（通用转换要保持目录结构）。
         ``fingerprint``：提交幂等指纹；路由层已查过一次，这里再查一次是为了关掉
         「并发双击」在检查与登记之间的竞态窗口 —— 命中时直接复用既有任务。
         """
@@ -1029,54 +1027,17 @@ class Pipeline:
         return removed
 
     def _delete_task_files(self, t: Task) -> None:
-        """只删本流水线自己创建的两个位置，不碰用户其他文件。
+        """只删本流水线自建的产物目录，不碰用户其他文件。
 
-        intake 上传目录可能被多个任务共享：同一批次先提「直接合并」再提
-        「分件合并」，原件都在同一个 data/incoming/<时间戳>_<随机> 下。删前
-        检查其余任务是否仍引用该目录（source_folder 或任一输入文件落在其中），
-        引用中就跳过该目录并记日志，其余清理照常。
+        路径式输入的原件在用户目录里，任何情况下都不删；产物目录名不是本流水线
+        的命名格式（用户自选输出目录）时同样跳过。
         """
-        targets: set[Path] = set()
-        if t.out_dir:
-            d = Path(t.out_dir)
-            # 输出目录名不是本流水线的命名格式就跳过，避免把用户输出根目录整个删掉
-            if _TASK_OUT_RE.match(d.name):
-                targets.add(d)
-        # 路径式输入（source_folder）的原件在用户目录里，任何情况下都不删
-        if not t.source_folder:
-            for p in t.paths.values():
-                d = Path(p).parent  # data/incoming/<毫秒时间戳>_<短随机>，一批上传可多任务共享
-                if d.parent.name == "incoming":
-                    targets.add(d)
-        for d in targets:
-            if self._dir_used_by_other_tasks(d, t):
-                _log(t, "warn", f"上传目录 {d} 仍被其它任务使用，跳过删除")
-                continue
+        if not t.out_dir:
+            return
+        d = Path(t.out_dir)
+        # 输出目录名不是本流水线的命名格式就跳过，避免把用户输出根目录整个删掉
+        if _TASK_OUT_RE.match(d.name):
             shutil.rmtree(d, ignore_errors=True)
-
-    def _dir_used_by_other_tasks(self, d: Path, exclude: Task) -> bool:
-        """`d` 是否仍被其它任务引用：source_folder 或任一输入文件落在 `d` 之下。
-
-        本任务自身（`exclude`）不算 —— 正常流程（remove）里它已被摘出
-        `self.tasks`，直调时靠参数排除。排队/运行中/已结束的其它任务一并
-        检查：已结束任务的记录还在，它的原图也不该被别的任务的清理顺带删掉。
-        """
-        # 快照迭代：并发插入/删除会让「dictionary changed size」抛 RuntimeError
-        for other in list(self.tasks.values()):
-            if other is exclude:
-                continue
-            if other.source_folder:
-                sf = Path(other.source_folder)
-                if sf == d or d in sf.parents:
-                    return True
-            for p in other.paths.values():
-                try:
-                    pp = Path(p)
-                except (TypeError, ValueError):
-                    continue
-                if pp == d or d in pp.parents:
-                    return True
-        return False
 
     def _run_task(self, t: Task) -> None:
         """任务入口：**无论发生什么**都要收尾（状态 / finished / queue_depth / 事件）。
@@ -1892,7 +1853,7 @@ class Pipeline:
                 f.status = "done"
                 bus.publish("file_update", _file_evt(t, f))
 
-        # 合并产物的题名/文件名：路径式输入用源目录名（§6.1），上传模式仍「合并文档」
+        # 合并产物的题名/文件名：取源目录名（§6.1）
         name = _MERGE_STEM
         if t.source_folder:
             from .core import catalog

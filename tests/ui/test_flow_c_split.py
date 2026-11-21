@@ -70,34 +70,32 @@ def test_c1(app: L.App) -> None:
     app.shot('c1-direct-mode')
 
 
-@L.case('C2', '点「选择」上传样张目录（浏览器模式退化路径）',
-       steps='点「原图像存储文件夹」右侧的「选择」→ 用 webkitdirectory 送入 backend/data/samples/archive',
-       expect='上传 40 个文件 / 40 页；路径框只读显示上传根名 archive；合并清单 1 组（档号 archive、页号 1-40、状态待处理）；'
-              '「扫描」按钮禁用（已上传无需扫描）')
+@L.case('C2', '点「选择」挑样张目录（Electron 原生对话框路径）',
+       steps='点「原图像存储文件夹」右侧的「选择」→ 桥 mock 返回 backend/data/samples/archive → 自动扫描',
+       expect='toast「扫描完成：40 个文件 / 40 页 / …」；路径框显示所选绝对路径且可改；'
+              '合并清单 1 组（组名=源文件夹名 archive、页号 1-40、状态待处理、archive.pdf）；「扫描」按钮可用（可强制重扫）')
 def test_c2(app: L.App) -> None:
     page = app.page
     choose = page.locator('input[placeholder*="扫描件"] ~ button').nth(0)
     L.has_text(choose.inner_text(), '选择', '源目录选择按钮')
-    page.set_input_files('main input[webkitdirectory]', str(L.ARCHIVE))
-    L.toast(page, '已上传 40 个文件 / 40 页', kind='success')
+    L.pick_src(app, L.ARCHIVE, wait='扫描完成：40 个文件 / 40 页')
     page.wait_for_timeout(400)
 
     L.has_text(L.section(page, '合并清单').inner_text(), '分组 1 个', '合并清单分组数')
     rows = L.section_rows(page, '合并清单')
     L.wait_count(rows, 1, '合并清单行数')
     row = rows.first.inner_text()
-    for needle in ('根目录', '1-40', '待处理', '根目录.pdf'):
+    for needle in (L.ARCHIVE.name, '1-40', '待处理', L.ARCHIVE.name + '.pdf'):
         L.has_text(row, needle, '直接合并清单行')
 
     src = page.locator('input[placeholder*="扫描件"]').first
-    L.eq(src.input_value(), 'archive', '上传后的源路径框（根目录名）')
-    L.check(src.get_attribute('readonly') is not None, 'intake 模式下源路径框应只读')
-    hint = L.section_text(page, '合并清单')
+    L.eq(src.input_value(), str(L.ARCHIVE), '选择后的源路径框（绝对路径）')
+    L.check(src.get_attribute('readonly') is None, '路径模式下源路径框应可编辑')
     scan_btn = page.locator('input[placeholder*="扫描件"] ~ button').nth(1)
-    L.check(scan_btn.is_disabled(), '上传模式下「扫描」应禁用')
-    L.has_text(page.inner_text('main'), '40 个文件 · 40 页 · 1 个目录', '路径行统计')
+    L.check(scan_btn.is_enabled(), '「扫描」应可点（可强制重扫刷新统计）')
+    L.has_text(page.inner_text('main'), '40 个文件 · 40 页', '路径行统计')
     L.has_text(page.inner_text('main > div:last-child'), '共 40 个文件', '底部文件数')
-    app.shot('c2-dir-upload')
+    app.shot('c2-dir-pick')
 
 
 @L.case('C3', '下载分件表模板（空白 xlsx）',

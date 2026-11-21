@@ -128,35 +128,32 @@ def test_purge_finished_keeps_active(pipe):
 
 
 def test_delete_task_files_only_touches_own_dirs(pipe, tmp_path):
+    """只删本流水线命名的产物目录；用户自选目录与源文件目录一律不碰。"""
     own = tmp_path / "20260101_120000_abcdef"
     own.mkdir()
     (own / "a.pdf").write_bytes(b"x")
-    foreign = tmp_path / "用户目录"
-    foreign.mkdir()
-    (foreign / "b.pdf").write_bytes(b"x")
-    incoming = tmp_path / "data" / "incoming" / "1700000000000"
-    incoming.mkdir(parents=True)
-    (incoming / "c.png").write_bytes(b"x")
+    custom = tmp_path / "用户自选输出"
+    custom.mkdir()
+    (custom / "b.pdf").write_bytes(b"x")
 
     t = _add_task(pipe, "t1", out_dir=str(own))
     pipe._delete_task_files(t)
     assert not own.exists()                    # 本流水线命名格式 → 删
-    assert foreign.exists()                    # 用户目录 → 保留
 
-    t2 = _add_task(pipe, "t2", out_dir=str(foreign))
-    t2.paths["c.png"] = str(incoming / "c.png")
+    t2 = _add_task(pipe, "t2", out_dir=str(custom))
     pipe._delete_task_files(t2)
-    assert incoming.exists() is False          # data/incoming/<ts> → 删
-    assert foreign.exists()                    # 输出目录名不匹配 → 保留
+    assert custom.exists()                     # 输出目录名不匹配 → 保留
 
 
-def test_delete_task_files_skips_incoming_for_path_mode(pipe, tmp_path):
-    incoming = tmp_path / "incoming" / "1700000000001"
-    incoming.mkdir(parents=True)
-    t = _add_task(pipe, "t3", source_folder=str(tmp_path))
-    t.paths["x.png"] = str(incoming / "x.png")
+def test_delete_task_files_never_touches_source_dir(pipe, tmp_path):
+    """路径式输入：原件在用户目录里，delete_files 也不删源目录。"""
+    src = tmp_path / "扫描件"
+    src.mkdir()
+    (src / "x.png").write_bytes(b"x")
+    t = _add_task(pipe, "t3", source_folder=str(src))
+    t.paths["x.png"] = str(src / "x.png")
     pipe._delete_task_files(t)
-    assert incoming.exists()                   # 路径式输入：原件永不删
+    assert src.exists() and (src / "x.png").is_file()
 
 
 # ---------------------------------------------------------------- 方向 / 高亮框

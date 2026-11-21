@@ -16,7 +16,7 @@
 6. skip_existing=true 二次运行 → 全部跳过（status=done，产物不改）
 7. pdf2png：默认每个源文件一个同名文件夹（<stem>/p001.png…）；勾 zip_output 才出 <stem>.png.zip
    （zip 内同样是 <stem>/p001.png…，预览同规则）
-8. 上传模式（无 source_folder）→ 落输出根、保持原名（旧行为不变）
+8. 散图在源根目录下（rel 为空）→ 落输出根、保持原名
 9. 预览的 skipped / out_root 字段与实际输出目录一致
 """
 from __future__ import annotations
@@ -104,23 +104,6 @@ def create_task(target: str, options: dict, source_folder: str | None = None) ->
     r = requests.post(f"{BASE}/api/tasks", data=data, timeout=120)
     if r.status_code != 200:
         raise RuntimeError(f"建任务失败 {r.status_code}: {r.text[:300]}")
-    return r.json()["task_id"]
-
-
-def create_upload_task(target: str, options: dict, paths: list[Path]) -> str:
-    handles = [(p.name, open(p, "rb"), "image/png") for p in paths]
-    try:
-        r = requests.post(
-            f"{BASE}/api/tasks",
-            data={"target": target, "options": json.dumps(options, ensure_ascii=False)},
-            files=[("files", h) for h in handles],
-            timeout=120,
-        )
-    finally:
-        for _n, fh, _t in handles:
-            fh.close()
-    if r.status_code != 200:
-        raise RuntimeError(f"上传建任务失败 {r.status_code}: {r.text[:300]}")
     return r.json()["task_id"]
 
 
@@ -355,13 +338,12 @@ def case7_pdf2png() -> None:
           "zip 内 3 张图（与不压缩时同结构）", names)
 
 
-def case8_upload() -> None:
-    section("用例8：上传模式（无 source_folder）落输出根，旧行为不变")
+def case8_loose_files() -> None:
+    section("用例8：散图直接放在源根目录（rel 为空）落输出根、保持原名")
     out = OUT6 / "up"
     shutil.rmtree(out, ignore_errors=True)
-    srcs = sorted((SRC / "散图").glob("*.png"))
     o = {"dpi": 120, "jpeg_quality": 75, "output_format": "pdf", "output_dir": str(out)}
-    tid = create_upload_task("image2pdf", o, srcs)
+    tid = create_task("image2pdf", o, str(SRC / "散图"))
     t = wait_task(tid)
     check(t["status"] == "done", "任务完成", t["status"])
     check(rel_files(out) == ["s01.pdf", "s02.pdf"], "落盘根目录、保持原名", rel_files(out))
@@ -396,7 +378,7 @@ def main() -> int:
     case5_flat()
     case6_skip_existing()
     case7_pdf2png()
-    case8_upload()
+    case8_loose_files()
     case9_preview_api_guard()
     print(f"\n合计 {CHECKS} 项，失败 {len(FAILS)} 项")
     if FAILS:

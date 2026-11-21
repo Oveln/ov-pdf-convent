@@ -8,7 +8,6 @@ function preferences(channel, ...args) {
 if (process.isMainFrame) {
   contextBridge.exposeInMainWorld('ovDesktop', Object.freeze({
     pickFolder: (initial) => ipcRenderer.invoke('ov:pickFolder', initial),
-    pickFile: (types) => ipcRenderer.invoke('ov:pickFile', types),
     getInfo: () => ipcRenderer.invoke('ov:getInfo'),
     loadPreferences: () => preferences('ov:loadPreferences'),
     savePreferences: (value) => preferences('ov:savePreferences', value),

@@ -1,6 +1,5 @@
 import { useId } from 'react'
 import { FolderOpen, LoaderCircle, Search } from 'lucide-react'
-import { cn } from 'cn'
 
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -10,8 +9,6 @@ interface Props {
   source: string
   /** 源路径框标题（默认「原图像存储文件夹」） */
   sourceLabel?: string
-  /** intake（浏览器上传）模式下路径框只读 */
-  sourceLocked: boolean
   sourceHint: string
   onSourceChange: (v: string) => void
   /** 回车/失焦触发扫描（同目录未变化时跳过，避免失焦重复扫） */
@@ -27,8 +24,6 @@ interface Props {
   onOutputChange: (v: string) => void
   onOutputCommit: () => void
   onPickOutput: () => void
-  /** 桌面窗口（原生选择器可用） */
-  desktop: boolean
 }
 
 /** 输出根目录的说明：实际落盘位置比路径行多一层 `<时间戳>_<任务号>` 子目录 */
@@ -44,7 +39,6 @@ const ACTION = 'h-7 rounded-[4px] text-[13px]'
 export function FolderBar({
   source,
   sourceLabel = '原图像存储文件夹',
-  sourceLocked,
   sourceHint,
   onSourceChange,
   onSourceCommit,
@@ -56,12 +50,10 @@ export function FolderBar({
   onOutputChange,
   onOutputCommit,
   onPickOutput,
-  desktop,
 }: Props) {
   const sourceId = useId()
   const outputId = useId()
   const hintId = useId()
-  const showHint = Boolean(sourceHint) || !desktop
 
   return (
     <div role="group" aria-label="源与输出路径" className="grid shrink-0 gap-2 border-b bg-card px-3 py-3 text-[13px] sm:px-4">
@@ -69,13 +61,12 @@ export function FolderBar({
         <label htmlFor={sourceId} className={LABEL}>{sourceLabel}</label>
         <Input
           id={sourceId}
-          className={cn(INPUT, sourceLocked && 'opacity-70')}
+          className={INPUT}
           value={source}
-          readOnly={sourceLocked}
           spellCheck={false}
           placeholder="D:\扫描件\2024批次"
           title={source || '本机绝对路径'}
-          aria-describedby={showHint ? hintId : undefined}
+          aria-describedby={sourceHint ? hintId : undefined}
           onChange={(e) => onSourceChange(e.target.value)}
           onBlur={onSourceCommit}
           onKeyDown={(e) => {
@@ -96,21 +87,16 @@ export function FolderBar({
           size="sm"
           variant="ghost"
           className={ACTION}
-          disabled={scanning || !source.trim() || sourceLocked}
+          disabled={scanning || !source.trim()}
           onClick={onScan ?? onSourceCommit}
-          title={
-            sourceLocked
-              ? '浏览器模式已上传，无需扫描'
-              : '扫描 / 重新扫描目录（目录里新添或删除了文件也点这里刷新统计）'
-          }
+          title="扫描 / 重新扫描目录（目录里新添或删除了文件也点这里刷新统计）"
         >
           {scanning ? <LoaderCircle className="size-4 animate-spin" /> : <Search className="size-4" />}
           扫描
         </Button>
-        {showHint && (
+        {sourceHint && (
           <div id={hintId} className="col-span-full flex flex-wrap gap-x-2 text-xs text-muted-foreground sm:[grid-column:2/-1]">
-            {sourceHint && <span className="num" role="status">{sourceHint}</span>}
-            {!desktop && <span title="浏览器模式：选择源目录会上传文件夹">浏览器模式</span>}
+            <span className="num" role="status">{sourceHint}</span>
           </div>
         )}
       </div>
@@ -135,7 +121,7 @@ export function FolderBar({
           className={ACTION}
           aria-label={`选择${outputLabel}`}
           onClick={onPickOutput}
-          title={desktop ? '选择输出根目录（产物落在 <该目录>/<时间戳>_<任务号>/）' : '浏览器模式：直接输入服务端可写路径'}
+          title="选择输出根目录（产物落在 <该目录>/<时间戳>_<任务号>/）"
         >
           <FolderOpen className="size-4" />
           选择

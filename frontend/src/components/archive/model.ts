@@ -10,15 +10,6 @@ export interface EditableRow extends SheetRow {
   uid: number
 }
 
-/** 扫描件页流里的一条（来自 api.intake 的 files，附原始 File 以便重传） */
-export interface FlowEntry {
-  name: string
-  pages: number
-  size: number
-  kind: string
-  file?: File
-}
-
 /** 行内编辑焦点坐标：r = 行下标，c = 可编辑列下标（SHEET_FIELDS） */
 export interface FocusCell {
   r: number
@@ -284,24 +275,6 @@ export function recalcRows(
     const pages = start >= 1 && end >= start ? end - start + 1 : 0
     return { ...row, idx: i, start, end, pages, g_start: gStart, g_end: gEnd, issues }
   })
-}
-
-/** 页流累计：给每个文件算出「起止页」 */
-export interface FlowRange extends FlowEntry {
-  start: number
-  end: number
-}
-
-export function flowRanges(entries: FlowEntry[]): FlowRange[] {
-  const out: FlowRange[] = []
-  let cursor = 0
-  for (const e of entries) {
-    const start = e.pages > 0 ? cursor + 1 : cursor
-    const end = cursor + e.pages
-    cursor = end
-    out.push({ ...e, start, end })
-  }
-  return out
 }
 
 /**

@@ -92,32 +92,32 @@ def test_g2(app: L.App) -> None:
         page.wait_for_timeout(300)
 
 
-@L.case('G3', '上传非图像文件（txt）被拒绝',
-       steps='转换页上传 notimage.txt；分件页上传同一 txt',
-       expect='两处都弹出错误 toast 且清单不增加文件；分件页提示「仅支持 TIF / TIFF / PDF / PNG / JPG / BMP」')
+@L.case('G3', '目录里没有可处理文件：扫描给出明确警告',
+       steps='转换页 / 分件页分别「选择」一个只含 notimage.txt 的目录',
+       expect='两处都弹 warning「没找到可处理的图像/PDF：支持 TIF/TIFF、PDF、PNG、JPG、BMP、WebP」；'
+              '清单保持空态、「开始」不可用，绝不拿空清单跑任务')
 def test_g3(app: L.App) -> None:
     page = app.page
-    txt = L.ART / 'g-edge' / 'notimage.txt'
-    txt.parent.mkdir(parents=True, exist_ok=True)
+    txtdir = L.ART / 'g-edge' / 'txtdir'
+    txtdir.mkdir(parents=True, exist_ok=True)
+    txt = txtdir / 'notimage.txt'
     txt.write_text('not an image', encoding='utf-8')
 
     app.nav('convert')
-    page.set_input_files('main input[type=file][accept]', str(txt))
-    text = L.toast(page, '不支持的文件类型', kind='error')
-    L.has_text(text, '.pdf', '支持类型列表')
+    L.pick_src(app, txtdir, wait=None)
+    text = L.toast(page, '没找到可处理的图像/PDF', kind='warning')
+    L.has_text(text, 'TIF', '支持类型列表')
     L.eq(L.section_rows(page, '待转换清单').count(), 1, '转换页清单行数（应为空态占位行）')
-    app.shot('g3-convert-txt-rejected')
+    start = page.locator('main button').filter(has_text=re.compile('^开始转换$')).first
+    L.check(start.is_disabled(), '空清单时「开始转换」应禁用')
+    app.shot('g3-convert-no-image')
 
     app.nav('split')
-    # webkitdirectory 只接受目录：造一个只含 txt 的目录，验证文件类型过滤
-    txtdir = L.ART / 'g-edge' / 'txtdir'
-    txtdir.mkdir(parents=True, exist_ok=True)
-    (txtdir / 'notimage.txt').write_text('not an image', encoding='utf-8')
-    page.set_input_files('main input[webkitdirectory]', str(txtdir))
-    text2 = L.toast(page, '仅支持 TIF', kind='error', timeout=10_000)
+    L.pick_src(app, txtdir, wait=None)
+    text2 = L.toast(page, '没找到可处理的图像/PDF', kind='warning', timeout=10_000)
     L.has_text(text2, 'PNG', '分件页支持类型列表')
     L.has_text(L.section_text(page, '合并清单'), '分组 0 个', '分件页分组数')
-    app.shot('g3-split-txt-rejected')
+    app.shot('g3-split-no-image')
 
 
 @L.case('G4', '防重复提交：双击「开始」只产生一个任务',
@@ -323,13 +323,13 @@ def test_g10(app: L.App) -> None:
 
 
 @L.case('G11', '输出文件被删后，结果页的提示是否说清原因',
-       steps='跑一个 1 页任务 → 等已完成 → 删掉磁盘上的输出目录 → 结果页选中该文件 → 读提示与 console',
+       steps='选含 sample1.png 的目录跑一个 1 页任务 → 等已完成 → 删掉磁盘上的输出目录 → 结果页选中该文件 → 读提示与 console',
        expect='预览区提示「预览加载失败：文件可能已被清理」并给「打开输出文件夹」按钮，'
               '不再显示成「该文件不支持预览」这种能力问题（期望已按修复后行为更新）')
 def test_g11(app: L.App) -> None:
     page = app.page
     app.nav('convert')
-    page.set_input_files('main input[type=file][accept]', str(L.SAMPLES / 'sample1.png'))
+    L.pick_src(app, L.sample_dir('g-edge', ['sample1.png']), wait='扫描完成：1 个文件 / 1 页')
     L.wait_text(L.section(page, '待转换清单'), 'sample1.png', '待转换清单出现文件')
     L.button(page, '开始转换').click()
     L.toast(page, '已开始转换', kind='success', timeout=20_000)
@@ -367,7 +367,7 @@ def test_g11(app: L.App) -> None:
 
 
 @L.case('G9', '输出目录不可写 → 任务立刻「失败」并回收队列',
-       steps='转换页上传 sample1.png → 输出目录设为可写的临时目录（保存成功）→ 在磁盘上把该目录换成同名文件 '
+       steps='转换页选含 sample1.png 的目录 → 输出目录设为可写的临时目录（保存成功）→ 在磁盘上把该目录换成同名文件 '
              '→ 点「开始转换」→ 从底部状态栏取本任务 id → 任务页观察 6 秒 → 读队列数字 → 再改回正常输出目录',
        expect='任务在几秒内落到终态「失败」（不再永久进行中）、队列数字回落到提交前，'
               '失败任务允许「从列表移除」——期望已按后端修复后行为更新（原先断言「永久进行中 + 不可移除 + 队列虚高」）')
@@ -383,7 +383,7 @@ def test_g9(app: L.App) -> None:
     observed: dict[str, object] = {}
     try:
         app.nav('convert')
-        page.set_input_files('main input[type=file][accept]', str(L.SAMPLES / 'sample1.png'))
+        L.pick_src(app, L.sample_dir('g-edge', ['sample1.png']), wait='扫描完成：1 个文件 / 1 页')
         L.wait_text(L.section(page, '待转换清单'), 'sample1.png', '待转换清单出现文件')
         out = page.locator('main input[placeholder*="输出"]').first
         out.fill(str(blocking))

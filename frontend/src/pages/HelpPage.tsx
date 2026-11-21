@@ -106,8 +106,8 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
             </P>
             <UL>
               <li>
-                <b>原图像存储文件夹</b>：扫描件（TIF / PDF / PNG / JPG / BMP / WebP）所在目录。桌面窗口点「选择」
-                直接读本机目录，也可以把文件夹拖到窗口上；浏览器模式会退化为上传。
+                <b>原图像存储文件夹</b>：扫描件（TIF / PDF / PNG / JPG / BMP / WebP）所在目录。点「选择」
+                用系统对话框挑目录，或直接输入路径后点「扫描」；把文件夹拖到程序图标 / 快捷方式上也能直达。
               </li>
               <li>
                 <b>输出根目录</b>：产物存放位置。每次运行会在它下面新建
@@ -171,7 +171,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
             <P className="mt-2 font-medium">分件合并的专属选项</P>
             <UL>
               <li>
-                <b>Excel 分件表</b>：桌面窗口里用「选择」直接选 xlsx 路径；浏览器模式用「导入分件表」把行读进来。
+                <b>Excel 分件表</b>：点「导入分件表」选中 xlsx / xls，行会读进下方表格，可继续编辑再开始。
               </li>
               <li>
                 <b>5 个列位置</b>：案卷级档号 / 文件级档号 / 页号 / 题名 / 自定义各在第几列（1 基）。
@@ -277,7 +277,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
               <li>操作列：取消、预览、打开文件夹、打包下载、从列表移除；双击任务行进入结果页。</li>
               <li>取消 / 从列表移除要「再点一次」确认：首次点击按钮变红，<b>4 秒内</b>再点才生效（超时自动撤销）。</li>
               <li>
-                历史默认只显示最近 20 条已结束任务，底部「展开全部历史」可展开。清理已结束默认只动列表、不删文件；勾选「同时删除输出文件」才会连带删除输出目录与上传临时件。
+                历史默认只显示最近 20 条已结束任务，底部「展开全部历史」可展开。清理已结束默认只动列表、不删文件；勾选「同时删除输出文件」才会连带删除输出目录。
               </li>
             </UL>
             <P>
@@ -311,7 +311,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
             <UL>
               <li>
                 <b>程序数据</b>：<Code>{desktopInfo?.dataDir ?? 'data'}</Code> —— <Code>config.json</Code>（输出目录/引擎设置）、
-                <Code>runtimes\</Code>（引擎包）、<Code>incoming\</Code>（上传临时件，可清理）、<Code>tmp\</Code>。
+                <Code>runtimes\</Code>（引擎包）、<Code>tmp\</Code>。
               </li>
               <li>
                 <b>运行日志</b>：<Code>{desktopInfo?.logDir ?? 'logs'}</Code> —— <Code>app.log</Code>（启动与运行日志）、
@@ -322,7 +322,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
                 分件合并 / 通用转换的「文件操作」中也有「导出日志」。
               </li>
               <li>
-                排障顺序：先看 <Code>app.log</Code> / <Code>crash.log</Code> → 用「启动-浏览器版.bat」确认服务是否正常 →
+                排障顺序：先看 <Code>app.log</Code> / <Code>crash.log</Code> → 失败任务在任务页「导出运行日志」看最后几行 →
                 仍解决不了，把整个 <Code>logs\</Code> 文件夹打包发给技术支持（里面不含档案原文）。
               </li>
             </UL>
@@ -364,7 +364,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
 
             <P className="mt-2 font-medium">页数对不上？</P>
             <UL>
-              <li>页流顺序 = 上传列表的顺序（可用上移/下移调整），先确认列表顺序与纸档案一致。</li>
+              <li>页流顺序 = 目录扫描顺序（文件名自然排序）；先在清单里核对它与纸档案一致。</li>
               <li>PDF 的页码从 1 开始；多页 TIFF 每页各算一页；页流总页数取各文件页数之和。</li>
               <li>看顶部汇总：覆盖页数少于总页数说明有空洞，多于总页数说明有重叠，按提示改页号即可。</li>
             </UL>

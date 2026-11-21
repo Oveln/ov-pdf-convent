@@ -72,8 +72,4 @@ export function extOf(name: string): string {
   return i >= 0 ? name.slice(i + 1).toLowerCase() : ''
 }
 
-export const SCAN_EXTS = ['tif', 'tiff', 'pdf', 'png', 'jpg', 'jpeg', 'bmp', 'webp']
 
-export function isScanFile(name: string): boolean {
-  return SCAN_EXTS.includes(extOf(name))
-}
