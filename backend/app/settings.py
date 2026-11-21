@@ -1,6 +1,8 @@
 """全局配置：环境变量可覆盖，默认值面向 12400F + 7800XT 本机。"""
 import json
 import os
+import tempfile
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent  # backend/
@@ -14,6 +16,7 @@ ENGINE = os.environ.get("OV_ENGINE", "auto")
 DATA_DIR = Path(os.environ.get("OV_DATA_DIR", ROOT / "data"))
 FRONTEND_DIST = Path(os.environ.get("OV_FRONTEND_DIST", ROOT.parent / "frontend" / "dist"))
 CONFIG_FILE = DATA_DIR / "config.json"
+_CONFIG_LOCK = threading.Lock()
 
 # 引擎包目录：用户下载的包放 DATA_DIR/runtimes（可增删、升级不覆盖），
 # 随安装包分发的内置包放 ROOT/runtimes；OV_RUNTIME_DIR 可再挂一个外部目录。
@@ -53,13 +56,21 @@ def _load_user_config() -> dict:
 
 def _save_user_config(patch: dict) -> dict:
     """合并写回（output_dir / engine 互不覆盖）。"""
-    cfg = _load_user_config()
-    cfg.update({k: v for k, v in patch.items() if v is not None})
-    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(
-        json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    return cfg
+    with _CONFIG_LOCK:
+        cfg = _load_user_config()
+        cfg.update({k: v for k, v in patch.items() if v is not None})
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CONFIG_FILE.parent,
+                                             prefix=".config-", suffix=".tmp", delete=False) as fh:
+                tmp = Path(fh.name)
+                json.dump(cfg, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, CONFIG_FILE)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+        return cfg
 
 
 def get_engine_setting() -> str:
@@ -70,6 +81,16 @@ def get_engine_setting() -> str:
 def set_engine_setting(name: str) -> str:
     cfg = _save_user_config({"engine": (name or "auto").strip() or "auto"})
     return str(cfg.get("engine") or "auto")
+
+
+def get_gpu_device() -> str:
+    """Stable DXGI adapter LUID, or auto for existing configurations."""
+    return str(_load_user_config().get("gpu_device") or "auto")
+
+
+def set_engine_selection(name: str, gpu_device: str) -> str:
+    cfg = _save_user_config({"engine": name, "gpu_device": gpu_device})
+    return str(cfg["engine"])
 
 
 def get_workers() -> int:

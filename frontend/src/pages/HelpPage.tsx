@@ -209,7 +209,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
 
             <P className="mt-2 font-medium">档号命名与输出结构</P>
             <P>
-              默认命名模板 <Code>{'{title}'}</Code>（可在「合并选项」或设置页改成
+              默认命名模板 <Code>{'{title}'}</Code>（可在「合并选项」改成
               <Code>{'{file_no}_{title}'}</Code> 等），渲染后做文件名安全化（<Code>\ / : * ? &quot; &lt; &gt; |</Code>{' '}
               替换为 <Code>_</Code>），再去掉空字段与多余下划线。
             </P>
@@ -310,7 +310,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
             <H2>数据、日志与排障位置</H2>
             <UL>
               <li>
-                <b>程序数据</b>：<Code>{desktopInfo?.dataDir ?? 'data'}</Code> —— <Code>config.json</Code>（输出目录/引擎设置）、
+                <b>程序数据</b>：<Code>{desktopInfo?.dataDir ?? 'data'}</Code> —— <Code>config.json</Code>（输出目录/引擎/GPU 设备）、
                 <Code>runtimes\</Code>（引擎包）、<Code>tmp\</Code>。
               </li>
               <li>

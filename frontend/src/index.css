@@ -289,7 +289,9 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px soli
 .wb-engine-status-row { display:grid; grid-template-columns:142px minmax(0,1fr); align-items:start; gap:16px; padding:10px 16px; border-bottom:1px solid var(--border); }
 .wb-engine-status-row > span:last-child { white-space:normal; overflow-wrap:anywhere; }
 .wb-engine-notice { margin:0; padding:10px 16px; font-size:12px; color:var(--primary); background:var(--accent); border-bottom:1px solid var(--border); }
-.wb-engine-footnote { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; padding:10px 16px; font-size:10px; color:var(--muted-foreground); }
+.wb-engine-select { width:360px; max-width:100%; min-width:0; height:30px; border:1px solid var(--input); border-radius:4px; background:var(--card); color:var(--foreground); padding:3px 8px; font-size:12px; }
+.wb-engine-select:focus-visible { outline:2px solid var(--ring); outline-offset:2px; }
+.wb-engine-select:disabled { opacity:.55; cursor:not-allowed; }
 @media(max-width:1100px) { .wb-setting-row { grid-template-columns:minmax(200px,1fr) minmax(200px,1fr); gap:16px; } .wb-engine-status-row { grid-template-columns:128px minmax(0,1fr); gap:12px; } }
 .wb-result-tree { width:260px; }
 .wb-result-tree .wb-toolbar-heading h1 { font-size:14px; }

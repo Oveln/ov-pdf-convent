@@ -42,10 +42,7 @@ import { errText, toRanges } from '@/components/archive/format'
 import {
   NAME_PATTERN_DEFAULT,
   PREF,
-  readBoolPref,
-  readNamePatternPref,
   readNumPref,
-  readPref,
 } from '@/components/dense/prefs'
 import { FileActions } from '@/components/shell/FileActions'
 import { FirstRunGuide } from '@/components/shell/FirstRunGuide'
@@ -93,7 +90,7 @@ const BASE_OPT: MergeOptions = {
   jpeg_quality: 80,
 }
 
-/** 设置页的默认参数真的会作用到本页：DPI / 质量 / 命名模板 / 布局 / 每卷合并 */
+/** 设置页的默认参数真的会作用到本页：DPI / 质量 */
 function defaultOpt(): MergeOptions {
   return {
     ...BASE_OPT,
@@ -106,9 +103,9 @@ function defaultExtra(): SplitExtra {
   return {
     columns: { ...TEMPLATE_COLUMNS },
     pageSep: '-',
-    layout: readPref(PREF.layout, 'by_volume') === 'flat' ? 'flat' : 'by_volume',
-    namePattern: readNamePatternPref(),
-    mergeVolume: readBoolPref(PREF.mergeVolume, false),
+    layout: 'by_volume',
+    namePattern: NAME_PATTERN_DEFAULT,
+    mergeVolume: false,
     exportCatalog: true,
   }
 }

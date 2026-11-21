@@ -41,6 +41,7 @@ PLAN = [
     ('test_flow_h_engine', 'h-engine', L.VIEWPORT, 'H 引擎管理'),
     ('test_flow_i_workbench', 'i-workbench', L.VIEWPORT, 'I 工作台'),
     ('test_flow_j_workspace', 'j-workspace', L.VIEWPORT, 'J 操作工作面'),
+    ('test_flow_k_devices', 'k-devices', L.VIEWPORT, 'K 引擎与设备'),
 ]
 
 

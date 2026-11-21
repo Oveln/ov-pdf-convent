@@ -27,9 +27,12 @@ class Gpu:
     vendor: str
     name: str
     mem_mb: int = 0
+    id: str = ""
+    index: int | None = None
 
     def as_dict(self) -> dict:
-        return {"vendor": self.vendor, "name": self.name, "mem_mb": self.mem_mb}
+        return {"vendor": self.vendor, "name": self.name, "mem_mb": self.mem_mb,
+                "id": self.id, "index": self.index}
 
 
 @dataclass
@@ -134,7 +137,13 @@ def _detect_gpus_windows() -> list[Gpu]:
 def host_facts() -> Facts:
     gpus: list[Gpu] = []
     if os_name() == "windows":
-        gpus = _detect_gpus_windows()
+        try:
+            from .dxgi import adapters
+
+            gpus = [Gpu(**row) for row in adapters()]
+        except (OSError, AttributeError):
+            # Registry facts remain useful, but have no reliable execution index.
+            gpus = _detect_gpus_windows()
     providers: list[str] = []
     try:
         import onnxruntime as ort  # 已在依赖里

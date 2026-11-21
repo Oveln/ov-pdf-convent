@@ -1,6 +1,8 @@
 /** 引擎包（可插拔模型运行时）相关类型 —— 对应后端 `GET /api/engines` 等接口 */
 
 export interface EngineGpuFact {
+  id: string
+  index: number | null
   vendor: string
   name: string
   mem_mb: number
@@ -18,6 +20,7 @@ export interface EnginePackRow {
   id: string
   name: string
   version: string
+  compatible_devices: string[]
   provider: string
   isolation: string
   rank: number
@@ -32,8 +35,9 @@ export interface EnginePackRow {
 export interface EngineDescribe {
   /** 设置值：auto / builtin-cpu / win-x64-amd-dml … */
   setting: string
+  gpu_device: string
   facts: EngineFacts
-  chosen: { id: string | null; reason: string }
+  chosen: { id: string | null; reason: string; device?: EngineGpuFact | null }
   /** 已经真正加载进进程的引擎（跑过任务才有） */
   engaged: { name: string; device: string }
   packs: EnginePackRow[]

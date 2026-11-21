@@ -1,8 +1,8 @@
 # OV 双层 PDF 转换器（档案数字化版）
 
-TIFF / PNG / JPG / 双层 PDF（可搜索 PDF）互转，**外加档案场景的分件合并**。本地 Web 工具，批量处理、流水线架构，面向非技术用户（应用内含使用帮助与《[用户操作手册](docs/手册/用户操作手册.md)》）。
+TIFF / PNG / JPG / 双层 PDF（可搜索 PDF）互转，**外加档案场景的分件合并**。本地 Electron 桌面工具，批量处理、流水线架构，面向非技术用户（应用内含使用帮助与《[用户操作手册](docs/手册/用户操作手册.md)》）。
 
-**当前版本：1.2.3（Windows 10/11 64 位）**。桌面交付物为 Electron 便携版（`pnpm electron:build` 产出，见
+**当前版本：1.2.3（Windows 10/11 64 位）**。桌面交付物为 Electron 便携版（`pnpm electron:dist` 产出，见
 [构建交付包](#构建交付包electron-便携版)）。旧 pywebview 安装包/绿色包为 1.2.3 及以前的历史交付，
 相应构建管线已于 2026-11-21 移除；交付状态与验收证据见 [`docs/交付/`](docs/交付/README.md)。
 
@@ -12,6 +12,8 @@ TIFF / PNG / JPG / 双层 PDF（可搜索 PDF）互转，**外加档案场景的
 
 - 源码启动：安装 Node.js、pnpm 和后端虚拟环境后，运行 `pnpm install`、`pnpm --dir frontend install`，再运行 `pnpm electron:dev`，或双击 `启动.bat`。
 - 界面**只跑 Electron 工作台**：浏览器版入口（`启动-浏览器版.bat` / `start-browser.sh`）与配套上传流已于 2026-11-21 移除；旧正式安装包仍为已有交付版本，源码修改不会自动替换它们。
+- 设置页以“引擎 + GPU 设备”选择 OCR 算力，点击“应用配置”一起保存；同名显卡按适配器编号区分。CPU 下无需选择 GPU。运行库安装与诊断默认折叠。
+- 常用设置只保留 DPI、压缩质量与主题；命名、目录布局、每卷合并在合并页调整，并行线程数放在高级设置。
 - 桌面运行、隔离验证和打包步骤见 [Electron 工作台说明](docs/手册/Electron工作台.md)。
 
 ## 1.2.3 更新（2026-11）
@@ -240,7 +242,7 @@ Electron 数据目录优先复用已有配置，界面偏好由桌面专用文�
 | GET | `/api/boxes/{id}` | 文本层框（预览页叠加，返回 `page_count`） |
 | GET | `/api/preview/{id}` | 输出页预览图 |
 | GET | `/api/engines` | 引擎包清单：可用性、不可用原因、`auto` 会选谁、主机 GPU 事实 |
-| POST | `/api/engines/active` | 切换引擎（写 `config.json:engine`，下一个任务生效） |
+| POST | `/api/engines/active` | 保存 `engine` 与可选 `gpu_device`（`auto` 或 DXGI LUID），校验后一起写入配置，下一个任务生效 |
 | POST | `/api/engines/install` | 后台安装引擎包运行库（国内镜像自动选源），返回 `job_id` |
 | GET | `/api/engines/install/{job_id}` | 安装进度（stage/pct/日志/结果/错误） |
 | GET | `/api/engines/mirrors` | 逐个 PyPI 镜像探活（排障：哪个源通、最新版本） |
@@ -306,7 +308,9 @@ cd backend
 
 `GET /api/engines` 列出每个包是否可用、不可用原因、`auto` 会选谁；
 `POST /api/engines/install {"pack_id":"win-x64-amd-dml"}` 后台安装 + `GET /api/engines/install/{job_id}` 查进度。
-**界面**：设置页底部「模型引擎」区块 = 列表 / 可用性 / 安装进度 / 一键切换 / 镜像探活
+**界面**：设置页顶部「算力引擎」选择引擎与 GPU 设备，点击「应用配置」保存。状态行显示最近加载信息；「管理运行库」折叠区提供安装进度、兼容性与镜像诊断。
+
+设备标识保存在 `config.json:gpu_device`，默认 `auto`；DirectML 自动模式选择显存最大的兼容设备。Windows 使用 DXGI 真实适配器编号传给 ONNX Runtime，不能用显卡名称去重。设备已失效时需重新选择；切回 CPU 会清除设备选择。
 （`frontend/src/components/engine/EnginePanel.tsx`）。
 **批处理实测结论**：本机 DML 上为负收益（DML 按算子派发，批不减少节点数），默认 `batch_pages: 1`；
 顺带会让个别行多出空格 + 置信度漂移，详见 [`docs/设计/可插拔引擎-设计.md`](docs/设计/可插拔引擎-设计.md) §8。

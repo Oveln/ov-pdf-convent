@@ -178,11 +178,11 @@ export const api = {
   engines: (): Promise<EngineDescribe> => fetch('/api/engines').then(j),
 
   /** 切换引擎（auto / builtin-cpu / 引擎包 id）；写 config.json，下一个任务生效 */
-  setEngineActive: (engine: string): Promise<{ setting: string; chosen: { id: string | null; reason: string }; note: string }> =>
+  setEngineActive: (engine: string, gpuDevice?: string): Promise<{ setting: string; gpu_device: string; chosen: EngineDescribe['chosen']; note: string }> =>
     fetch('/api/engines/active', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ engine }),
+      body: JSON.stringify({ engine, ...(gpuDevice === undefined ? {} : { gpu_device: gpuDevice }) }),
     }).then(j),
 
   /** 后台安装引擎包运行库（国内镜像自动选源） */

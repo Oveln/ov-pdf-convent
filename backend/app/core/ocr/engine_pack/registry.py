@@ -13,6 +13,7 @@ from pathlib import Path
 from .... import settings
 from .manifest import MANIFEST_NAME, ManifestError, PackManifest, load_manifest
 from .probe import Facts
+from .devices import compatible_devices
 
 BUILTIN_ID = "builtin-cpu"
 
@@ -65,6 +66,7 @@ def explain(packs: list[PackManifest], facts: Facts) -> list[dict]:
             "name": p.name,
             "version": p.version,
             "provider": p.provider,
+            "compatible_devices": [g.id for g in compatible_devices(p, facts)],
             "isolation": p.isolation,
             "rank": p.rank,
             "score": 0 if reason else p.score(facts),

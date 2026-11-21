@@ -57,14 +57,12 @@ def _resolve_models(ctx: dict) -> dict[str, Path]:
 
 
 def _gpu_label(ctx: dict) -> str:
-    gpus = [
-        g for g in ((ctx.get("facts") or {}).get("gpus") or [])
-        if g.get("vendor") in ("amd", "nvidia", "intel")
-    ]
-    if gpus:  # 多卡时挑显存最大的那张（集显通常 512MB）
-        best = max(gpus, key=lambda g: int(g.get("mem_mb") or 0))
-        return f"gpu:{best.get('vendor')}:{best.get('name', '?')}"
-    return "gpu:dml"
+    index = int((ctx.get("params") or {}).get("device_id", 0))
+    gpu = next((g for g in ((ctx.get("facts") or {}).get("gpus") or [])
+                if g.get("index") == index), None)
+    if gpu:
+        return f"gpu:{gpu.get('vendor')}:{gpu.get('name', '?')} · 适配器 {index}"
+    return f"gpu:dml:适配器 {index}"
 
 
 class _DmlEngine:

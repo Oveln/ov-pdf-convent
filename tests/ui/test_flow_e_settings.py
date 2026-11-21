@@ -43,10 +43,11 @@ def test_e1(app: L.App) -> None:
     page = app.page
     app.nav('settings')
     main = page.inner_text('main')
-    for label in ('默认 DPI', '默认 JPEG 质量', '默认命名模板', '默认布局', '默认每卷合并', '暗色主题'):
+    for label in ('默认 DPI', '默认 JPEG 质量', '暗色主题'):
         L.has_text(main, label, '设置行')
     L.eq(page.locator('main input[placeholder*="输出"]').count(), 0, '设置页的输出目录输入框数量')
-    L.eq(page.locator('main input[type=checkbox]').count(), 2, '设置页复选框数量（每卷合并 / 暗色主题）')
+    L.eq(page.locator('main input[type=checkbox]').count(), 1, '仅保留主题复选框')
+    L.eq(page.get_by_role('textbox', name='默认命名模板').count(), 0, '命名只在作业页设置')
     advanced = page.locator('details[data-testid=advanced-settings]')
     L.eq(advanced.count(), 1, '高级设置区数量')
     L.check(not advanced.evaluate('(el) => el.open'), '高级设置应默认收起')
@@ -78,18 +79,15 @@ def test_e2(app: L.App) -> None:
     q = _input(page, '默认 JPEG 质量')
     q.fill('70')
     q.press('Tab')
-    pat = _input(page, '默认命名模板')
-    pat.fill('{volume_no}-{file_no}')
     page.wait_for_timeout(200)
 
     page.reload(wait_until='networkidle')
     app.nav('settings')
     L.eq(_input(page, '默认 DPI').input_value(), '200', '刷新后 DPI')
     L.eq(_input(page, '默认 JPEG 质量').input_value(), '70', '刷新后质量')
-    L.eq(_input(page, '默认命名模板').input_value(), '{volume_no}-{file_no}', '刷新后命名模板')
     ls = page.evaluate('() => ({dpi: localStorage.getItem("ov.dpi"), q: localStorage.getItem("ov.jpeg_quality"),'
-                       ' p: localStorage.getItem("ov.name_pattern")})')
-    L.eq(ls, {'dpi': '200', 'q': '70', 'p': '{volume_no}-{file_no}'}, 'localStorage 键值')
+                       ' })')
+    L.eq(ls, {'dpi': '200', 'q': '70'}, 'localStorage 键值')
     app.shot('e2-persisted')
 
 
@@ -110,47 +108,28 @@ def test_e3(app: L.App) -> None:
     app.shot('e3-invalid-dpi')
 
 
-@L.case('E5', '设置页的命名模板 / 布局 / 每卷合并是否作用到分件合并页',
-       steps='设置页改命名模板={file_no}、布局=平铺、勾选每卷合并 → 到分件合并页读「命名」「布局」与「每卷合并」',
-       expect='分件合并页读到刚才设置的命名模板、布局（显示中文「平铺」而不是英文枚举 flat）与每卷合并勾选状态'
-              '（期望已按修复后行为更新：原先三条全不生效）')
+@L.case('E5', '作业组织选项只在合并页设置',
+        steps='写入旧全局默认后新建分件作业，修改命名与每卷合并并切页返回',
+        expect='旧默认不再影响新作业，作业自身选项仍可调整并保留')
 def test_e5(app: L.App) -> None:
     page = app.page
-    pat = _input(page, '默认命名模板')
-    pat.fill('{file_no}')
-    trig = page.locator('main [data-slot="select-trigger"]').first
-    L.pick_select(page, trig, '平铺到输出目录（out/文件.pdf）')
-    checker = _checker(page, '默认每卷合并')
-    if not checker.is_checked():
-        checker.check()
-    page.wait_for_timeout(250)
-
+    page.evaluate("localStorage.setItem('ov.name_pattern','obsolete');localStorage.setItem('ov.layout','flat');localStorage.setItem('ov.merge_volume','1');sessionStorage.clear()")
+    page.reload(wait_until='networkidle')
     app.nav('split')
     L.button(page, '分件合并').click()
-    page.wait_for_timeout(300)
-    # 命名 / 布局 / 每卷合并收在可折叠的「合并选项」里（默认收起），读值前先展开
     L.open_section(page, '合并选项')
-    name_val = page.locator('main input[title^="支持占位"]').first.input_value()
-    trigs = page.locator('main [data-slot="select-trigger"]')
-    layout = ''
-    for i in range(trigs.count()):
-        t = trigs.nth(i).inner_text().strip()
-        if t in ('by_volume', 'flat') or '案卷' in t or '平铺' in t:
-            layout = t
-            break
-    mv_checked = page.locator('main label', has_text='每卷合并').locator(
-        'input[type=checkbox]').first.is_checked()
-
-    problems = []
-    if name_val != '{file_no}':
-        problems.append(f'命名模板仍是 {name_val!r}（设置页已改为 {{file_no}}）')
-    if '平铺' not in layout:
-        problems.append(f'布局仍是 {layout!r}（设置页已改为平铺；应显示中文标签而不是英文枚举）')
-    if not mv_checked:
-        problems.append('「每卷合并」未按设置页勾选')
-    L.check(not problems, '设置页的默认值没有作用到分件合并页：' + '；'.join(problems))
-    L.note(f'期望已按修复后行为更新：命名={name_val!r}，布局={layout!r}，每卷合并={mv_checked}')
-    app.shot('e5-settings-applied')
+    name = page.locator('main input[title^="支持占位"]').first
+    expect(name).to_have_value('{title}')
+    merged = page.locator('main label', has_text='每卷合并').locator('input[type=checkbox]').first
+    expect(merged).not_to_be_checked()
+    name.fill('{file_no}')
+    merged.check()
+    app.nav('settings')
+    app.nav('split')
+    L.open_section(page, '合并选项')
+    expect(name).to_have_value('{file_no}')
+    expect(merged).to_be_checked()
+    app.shot('e5-job-options')
 
 
 @L.case('E4', '恢复默认值',
@@ -164,9 +143,6 @@ def test_e4(app: L.App) -> None:
     page.wait_for_timeout(300)
     L.eq(_input(page, '默认 DPI').input_value(), '300', 'DPI')
     L.eq(_input(page, '默认 JPEG 质量').input_value(), '80', '质量')
-    L.eq(_input(page, '默认命名模板').input_value(), '{title}', '命名模板')
-    L.has_text(page.locator('main [data-slot="select-trigger"]').first.inner_text(), '按案卷分目录', '布局')
-    L.check(not _checker(page, '默认每卷合并').is_checked(), '每卷合并应恢复为不勾选')
     app.shot('e4-defaults')
 
 

@@ -18,6 +18,10 @@ const PROVIDER_LABEL: Record<string, string> = {
   custom: '自定义',
 }
 
+function canonical(setting: string): string {
+  return ({ cpu: 'builtin-cpu', dml: 'win-x64-amd-dml', gpu: 'auto' } as Record<string, string>)[setting.toLowerCase()] ?? setting
+}
+
 function fmtMB(mb: number): string {
   return mb >= 1024 ? String((mb / 1024).toFixed(1)) + ' GB' : String(mb) + ' MB'
 }
@@ -33,17 +37,22 @@ export function EnginePanel({ tasksRunning = false }: { tasksRunning?: boolean }
   const [job, setJob] = useState<EngineInstallStatus | null>(null)
   const [mirrors, setMirrors] = useState<EngineMirrorRow[] | null>(null)
   const [busy, setBusy] = useState('')
+  const [draft, setDraft] = useState<{ engine: string; device: string } | null>(null)
+  const dirty = useRef(false)
+  const mutating = useRef(false)
   const [error, setError] = useState('')
   const timer = useRef<number | null>(null)
   const revision = useRef(0)
   const [refreshedAt, setRefreshedAt] = useState<Date | null>(null)
 
   const refresh = useCallback(async () => {
+    if (mutating.current) return null
     const current = ++revision.current
     try {
       const result = await api.engines()
       if (current !== revision.current) return null
       setData(result)
+      if (!dirty.current) setDraft({ engine: canonical(result.setting), device: result.gpu_device ?? 'auto' })
       setRefreshedAt(new Date())
       setError('')
       return result
@@ -110,19 +119,23 @@ export function EnginePanel({ tasksRunning = false }: { tasksRunning?: boolean }
     }
   }
 
-  const switchTo = async (engine: string) => {
-    if (tasksRunning || busy) return
-    setBusy(engine)
+  const apply = async () => {
+    if (tasksRunning || busy || !draft || mutating.current) return
+    mutating.current = true
+    revision.current += 1
+    setBusy('save')
     try {
-      const result = await api.setEngineActive(engine)
-      toast.success('已切换引擎', {
-        description: (result.chosen.id ?? engine) + ' · 下一个任务生效',
-      })
-      await refresh()
+      const result = await api.setEngineActive(draft.engine, draft.device)
+      setData(previous => previous ? { ...previous, ...result } : previous)
+      dirty.current = false
+      setDraft({ engine: canonical(result.setting), device: result.gpu_device })
+      toast.success('配置已应用，下一个任务生效')
     } catch (e) {
-      toast.error('切换失败', { description: e instanceof Error ? e.message : String(e) })
+      toast.error('保存失败', { description: e instanceof Error ? e.message : String(e) })
     } finally {
+      mutating.current = false
       setBusy('')
+      void refresh()
     }
   }
 
@@ -138,36 +151,34 @@ export function EnginePanel({ tasksRunning = false }: { tasksRunning?: boolean }
     }
   }
 
-  const gpus = (data?.facts.gpus ?? []).filter(
-    (gpu, index, all) => gpu.vendor !== 'unknown' && all.findIndex((item) => item.name === gpu.name) === index,
-  )
-  const setting = data?.setting ?? ''
-  const canonicalSetting = ({ cpu: 'builtin-cpu', dml: 'win-x64-amd-dml' } as Record<string, string>)[setting.toLowerCase()] ?? setting
+  const gpus = data?.facts.gpus ?? []
+  const canonicalSetting = canonical(data?.setting ?? '')
   const chosenId = data?.chosen.id ?? null
-  const automatic = ['auto', 'gpu'].includes(setting.toLowerCase())
-  const chosenPack = data?.packs.find((pack) => pack.id === chosenId)
-  const configuredPack = data?.packs.find((pack) => pack.id === canonicalSetting)
+  const automatic = canonicalSetting === 'auto'
+  const chosenPack = data?.packs.find(pack => pack.id === chosenId)
   const statePlaceholder = error ? '读取失败' : '正在读取…'
-  const configuredLabel = data
-    ? automatic ? '自动选择' : '手动指定 · ' + (configuredPack?.name ?? setting)
-    : statePlaceholder
   const chosenLabel = data ? chosenPack?.name ?? '无可用引擎' : statePlaceholder
-  const chosenProvider = chosenPack ? (PROVIDER_LABEL[chosenPack.provider] ?? chosenPack.provider) : ''
+  const selectedPack = data?.packs.find(pack => pack.id === draft?.engine)
+  const cpu = selectedPack?.provider === 'cpu'
+  const compatible = new Set(draft?.engine === 'auto'
+    ? data?.packs.filter(pack => pack.usable).flatMap(pack => pack.compatible_devices ?? [])
+    : selectedPack?.compatible_devices ?? [])
+  const devices = gpus.filter(gpu => gpu.id && gpu.index !== null && compatible.has(gpu.id))
+  const disabled = !data || Boolean(busy) || tasksRunning
+  const changed = Boolean(draft && (draft.engine !== canonicalSetting || draft.device !== (data?.gpu_device ?? 'auto')))
+  const update = (engine: string, device: string) => {
+    dirty.current = engine !== canonicalSetting || device !== (data?.gpu_device ?? 'auto')
+    setDraft({ engine, device })
+  }
   const loaded = Boolean(data?.engaged.name && data.engaged.name !== '-')
   const loadedSummary = data
     ? loaded ? data.engaged.name + ' · ' + data.engaged.device : '未加载；首次 OCR 任务开始时会载入运行库'
     : statePlaceholder
-  const deviceSummary = data
-    ? gpus.length
-      ? gpus.map((gpu) => gpu.name + (gpu.mem_mb ? ' · ' + fmtMB(gpu.mem_mb) : '')).join('、')
-      : '未探测到 GPU；可用 CPU 引擎提供回退'
-    : statePlaceholder
-
   return (
     <div className="wb-engine-panel flex flex-col">
       <div className="wb-engine-heading">
-        <h3 className="sec-title">模型引擎</h3>
-        <span className="text-muted-foreground truncate text-[11px]">自动匹配可用的 OCR 运行库</span>
+        <h2 className="sec-title">算力引擎</h2>
+        <span className="text-muted-foreground truncate text-[11px]">选择引擎与执行设备，应用后用于新任务</span>
       </div>
 
       {tasksRunning && <p data-testid="engine-busy-notice" role="status" className="wb-engine-notice">任务进行中，结束后可切换或安装运行库。</p>}
@@ -182,41 +193,52 @@ export function EnginePanel({ tasksRunning = false }: { tasksRunning?: boolean }
       )}
 
       <div data-testid="engine-selection" className="wb-engine-status-row">
-        <span className="text-muted-foreground text-[12px]">下次运行</span>
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[12px]">
-          <Badge variant="outline">{configuredLabel}</Badge>
-          <span className="text-muted-foreground">→</span>
-          <Badge variant={!data ? 'outline' : chosenId ? 'secondary' : 'destructive'}>{chosenLabel}</Badge>
-          {chosenProvider && <span className="text-muted-foreground">· {chosenProvider}</span>}
-          {data && chosenId === null && <span className="text-destructive text-[11px]">{data.chosen.reason}</span>}
-          {data && !automatic && (
-            <Button size="xs" variant="ghost" className="ml-auto h-6" disabled={Boolean(busy) || tasksRunning} onClick={() => void switchTo('auto')}>
-              恢复自动选择
-            </Button>
-          )}
+        <label htmlFor="engine-select" className="text-muted-foreground text-[12px]">引擎</label>
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-[12px]">
+          <select id="engine-select" aria-label="引擎" className="wb-engine-select" disabled={disabled} value={draft?.engine ?? ''}
+            onChange={event => update(event.target.value, 'auto')}>
+            {!draft && <option value="">{statePlaceholder}</option>}
+            <option value="auto">自动选择</option>
+            {draft && draft.engine !== 'auto' && !selectedPack && <option value={draft.engine}>已配置引擎（不可用）</option>}
+            {(data?.packs ?? []).map(pack => <option key={pack.id} value={pack.id} disabled={!pack.usable}>
+              {pack.provider === 'cpu' ? 'CPU（内置）' : PROVIDER_LABEL[pack.provider] ?? pack.name}{!pack.usable ? ' · 未就绪' : ''}
+            </option>)}
+          </select>
+          <span className="text-muted-foreground text-[11px]">{data ? (automatic ? '已保存：自动选择' : '已保存：手动指定') : statePlaceholder}</span>
         </div>
       </div>
-
-      <div data-testid="engine-loaded" className="wb-engine-status-row text-[12px]">
-        <span className="text-muted-foreground">最近实际加载</span>
-        <span className="truncate">{loadedSummary}</span>
+      <div data-testid="engine-device" className="wb-engine-status-row">
+        <label htmlFor="gpu-select" className="text-muted-foreground text-[12px]">GPU 设备</label>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <select id="gpu-select" aria-label="GPU 设备" className="wb-engine-select" value={draft?.device ?? 'auto'}
+            disabled={disabled || cpu || devices.length === 0} onChange={event => update(draft!.engine, event.target.value)}>
+            <option value="auto">{!data ? statePlaceholder : cpu ? 'CPU 无需 GPU' : devices.length ? '自动选择兼容设备' : '没有可选择的兼容设备'}</option>
+            {draft?.device && draft.device !== 'auto' && !devices.some(gpu => gpu.id === draft.device) &&
+              <option value={draft.device} disabled>已保存设备（不可用，请重新选择）</option>}
+            {devices.map(gpu => <option key={gpu.id} value={gpu.id}>
+              {gpu.name} · 适配器 {gpu.index}{gpu.mem_mb ? ' · ' + fmtMB(gpu.mem_mb) : ''}
+            </option>)}
+          </select>
+          <Button size="xs" disabled={disabled || !changed} onClick={() => void apply()}>{busy === 'save' ? '应用中…' : '应用配置'}</Button>
+        </div>
       </div>
-
-      <div data-testid="engine-device" className="wb-engine-status-row text-[12px]">
-        <span className="text-muted-foreground">本机显卡（硬件）</span>
-        <span className="truncate">{deviceSummary}</span>
+      <div data-testid="engine-loaded" className="wb-engine-status-row text-[12px]" role="status">
+        <span className="text-muted-foreground">运行状态</span>
+        <span className="min-w-0" title={data?.chosen.reason}>
+          {data && !data.chosen.id ? data.chosen.reason : loadedSummary}
+          {data && !loaded && data.chosen.id && <span className="text-muted-foreground"> · 下次使用 {chosenLabel}{data.chosen.device ? ' / ' + data.chosen.device.name + ' · 适配器 ' + data.chosen.device.index : ''}</span>}
+        </span>
       </div>
-
-      <div className="wb-engine-footnote"><span data-testid="engine-refreshed">{refreshedAt ? '查询于 ' + refreshedAt.toLocaleTimeString('zh-CN', { hour12: false }) : '状态待确认'}</span><span>每 5 秒更新 · 最近加载记录不代表正在 GPU 上执行</span></div>
       <details data-testid="engine-manager" className="group border-b">
         <summary className="bg-secondary/60 flex h-7 cursor-pointer items-center px-3 text-[12px] font-medium">
           <ChevronRight aria-hidden="true" data-testid="disclosure-chevron" className="text-muted-foreground mr-1 size-3.5 shrink-0 transition-transform group-open:rotate-90" />
-          管理运行库（{data ? data.packs.length + ' 个包' : '安装、切换与诊断'}）
+          管理运行库（{data ? data.packs.length + ' 个包' : '安装与诊断'}）
         </summary>
         <div className="flex items-center justify-end gap-1 border-b px-3 py-1">
           <Button size="xs" variant="ghost" className="h-6" disabled={busy === 'mirrors'} onClick={() => void probe()}>
             <Zap className="size-3" /> 镜像探活
           </Button>
+          <span data-testid="engine-refreshed" className="text-muted-foreground mr-auto text-[11px]">{refreshedAt ? '查询于 ' + refreshedAt.toLocaleTimeString('zh-CN', { hour12: false }) : '状态待确认'}</span>
           <Button size="xs" variant="ghost" className="h-6" onClick={() => void refresh()}>
             <RefreshCw className="size-3" /> 刷新
           </Button>
@@ -225,15 +247,13 @@ export function EnginePanel({ tasksRunning = false }: { tasksRunning?: boolean }
           <div className="text-muted-foreground text-[12px]">GPU 与运行时</div>
           <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px]">
             <Cpu className="text-muted-foreground size-3" />
-            {gpus.map((gpu) => <span key={gpu.name} className="bg-muted rounded-[3px] px-1 py-px font-mono">{gpu.name}{gpu.mem_mb ? ' · ' + fmtMB(gpu.mem_mb) : ''}</span>)}
+            {gpus.map((gpu) => <span key={gpu.id || gpu.name} className="bg-muted rounded-[3px] px-1 py-px font-mono">{gpu.name}{gpu.mem_mb ? ' · ' + fmtMB(gpu.mem_mb) : ''}</span>)}
             <span className="text-muted-foreground/70">{data?.facts.os}/{data?.facts.arch} · ONNX Runtime：{(data?.facts.ort_providers ?? []).join(', ') || '-'}</span>
           </div>
         </div>
 
         {(data?.packs ?? []).map((pack) => {
           const isCurrent = canonicalSetting === pack.id || (automatic && chosenId === pack.id)
-          // Automatic mode may resolve to CPU; allow explicitly fixing that same pack.
-          const canSwitch = pack.usable && canonicalSetting !== pack.id
           return (
             <div key={pack.id} data-engine-id={pack.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 border-b px-3 py-1.5">
               <div className="min-w-0">
@@ -254,9 +274,6 @@ export function EnginePanel({ tasksRunning = false }: { tasksRunning?: boolean }
                     <Download className="size-3" />{busy === pack.id ? '安装中' : '安装运行库'}
                   </Button>
                 )}
-                <Button size="xs" variant={isCurrent && !canSwitch ? 'ghost' : 'outline'} className="h-6" disabled={!canSwitch || Boolean(busy) || tasksRunning} onClick={() => void switchTo(pack.id)}>
-                  使用
-                </Button>
               </div>
             </div>
           )

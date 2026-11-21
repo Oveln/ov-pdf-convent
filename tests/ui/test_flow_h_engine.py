@@ -24,7 +24,7 @@ def _open_manager(page):
 def test_h1(app: L.App) -> None:
     page = app.page
     app.nav('settings')
-    expect(page.get_by_text('模型引擎', exact=True)).to_be_visible()
+    expect(page.get_by_text('算力引擎', exact=True)).to_be_visible()
     L.check(not page.get_by_role('button', name='镜像探活').is_visible(),
             '默认视图不应显示镜像诊断')
     manager = _manager(page)
@@ -49,59 +49,48 @@ def test_h2(app: L.App) -> None:
     setting = '自动选择' if data['setting'] in ('auto', 'gpu') else '手动指定'
     expect(selection).to_contain_text(setting)
     chosen_id = data['chosen']['id']
-    if chosen_id:
+    if chosen_id and data['engaged']['name'] in ('', '-'):
         chosen = next(p for p in data['packs'] if p['id'] == chosen_id)
-        expect(selection).to_contain_text(chosen['name'])
-    else:
-        expect(selection).to_contain_text('无可用引擎')
-        expect(selection).to_contain_text(data['chosen']['reason'])
+        expect(page.get_by_test_id('engine-loaded')).to_contain_text(chosen['name'])
+    elif not chosen_id:
+        expect(page.get_by_test_id('engine-loaded')).to_contain_text(data['chosen']['reason'])
     engaged = data['engaged']
     text = engaged['name'] if engaged['name'] not in ('', '-') else '未加载'
     expect(page.get_by_test_id('engine-loaded')).to_contain_text(text)
     app.shot('h2-engine-status')
 
 
-@L.case('H3', '将自动选择改为固定 CPU 并恢复原设置',
-       steps='记录原引擎设置 → 如有需要先切回自动 → 固定 builtin-cpu → 恢复原设置',
-       expect='界面能固定 CPU；无论测试前是哪种引擎设置，结束时都恢复原值')
+@L.case('H3', '通过引擎选择框固定 CPU 并恢复原设置',
+        steps='选择内置 CPU 并应用，再切回自动选择',
+        expect='保存后重新加载保持选择，测试结束恢复原引擎与设备')
 def test_h3(app: L.App) -> None:
     page = app.page
-    original = L.api_json('/api/engines')['setting']
-    manager = _open_manager(page)
-    row = manager.locator('[data-engine-id="builtin-cpu"]')
-    use = row.get_by_role('button', name='使用', exact=True)
-    restore = page.get_by_role('button', name='恢复自动选择')
-
+    original = L.api_json('/api/engines')
+    engine = page.get_by_role('combobox', name='引擎', exact=True)
+    apply = page.get_by_role('button', name='应用配置', exact=True)
     try:
-        if original not in ('auto', 'gpu'):
-            with page.expect_response(lambda r: r.url.endswith('/api/engines/active')
-                                      and r.request.method == 'POST') as to_auto:
-                restore.click()
-            L.check(to_auto.value.ok, '准备自动选择失败')
-            expect(page.get_by_test_id('engine-selection')).to_contain_text('自动选择')
-
-        with page.expect_response(lambda r: r.url.endswith('/api/engines/active')
-                                  and r.request.method == 'POST') as changed:
-            use.click()
-        L.check(changed.value.ok, '固定 CPU 请求未成功')
+        if original['setting'] in ('builtin-cpu', 'cpu'):
+            engine.select_option('auto')
+            apply.click()
+            expect(apply).to_be_disabled()
+        engine.select_option('builtin-cpu')
+        apply.click()
+        expect(apply).to_be_disabled()
         L.eq(L.api_json('/api/engines')['setting'], 'builtin-cpu', '配置值')
-        expect(page.get_by_test_id('engine-selection')).to_contain_text('手动指定')
+        expect(page.get_by_role('combobox', name='GPU 设备', exact=True)).to_be_disabled()
+        page.reload(wait_until='networkidle')
+        app.nav('settings')
+        expect(engine).to_have_value('builtin-cpu')
+        engine.select_option('auto')
+        apply.click()
+        expect(apply).to_be_disabled()
+        L.eq(L.api_json('/api/engines')['setting'], 'auto', '恢复自动')
         app.shot('h3-switched')
-
-        with page.expect_response(lambda r: r.url.endswith('/api/engines/active')
-                                  and r.request.method == 'POST') as reset_auto:
-            restore.click()
-        L.check(reset_auto.value.ok, '恢复自动选择请求未成功')
-        L.eq(L.api_json('/api/engines')['setting'], 'auto', '恢复自动后的配置')
-        expect(page.get_by_test_id('engine-selection')).to_contain_text('自动选择')
     finally:
-        current = L.api_json('/api/engines')['setting']
-        if current != original:
-            restored = L.api_json('/api/engines/active', method='POST', body={'engine': original})
-            L.eq(restored['setting'], original, '恢复测试前的配置')
-            page.reload(wait_until='networkidle')
-            app.nav('settings')
-    L.eq(L.api_json('/api/engines')['setting'], original, '恢复后的配置')
+        L.api_json('/api/engines/active', method='POST', body={
+            'engine': original['setting'], 'gpu_device': original.get('gpu_device', 'auto')})
+        page.reload(wait_until='networkidle')
+        app.nav('settings')
 
 
 @L.case('H4', '在管理区查看镜像诊断结果',
@@ -282,12 +271,10 @@ def test_h8(app: L.App) -> None:
     try:
         page.goto(L.BASE_URL + '/?nav=settings', wait_until='networkidle')
         L.eq(page.get_by_test_id('engine-busy-notice').count(), 1, '运行中解释为何不能切换')
-        expect(page.get_by_role('button', name='恢复自动选择')).to_be_disabled()
+        expect(page.get_by_role('combobox', name='引擎', exact=True)).to_be_disabled()
+        expect(page.get_by_role('combobox', name='GPU 设备', exact=True)).to_be_disabled()
+        expect(page.get_by_role('button', name='应用配置', exact=True)).to_be_disabled()
         manager = _open_manager(page)
-        buttons = manager.get_by_role('button', name='使用', exact=True)
-        L.check(buttons.count() > 0, '至少有一个可用运行库')
-        for button in buttons.all():
-            expect(button).to_be_disabled()
         expect(manager.get_by_role('button', name='刷新', exact=True)).to_be_enabled()
     finally:
         page.unroute('**/api/tasks')

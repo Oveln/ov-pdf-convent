@@ -123,8 +123,11 @@ def set_active_engine(payload: dict):
     engine_id = str((payload or {}).get("engine") or "").strip()
     if not engine_id:
         raise HTTPException(400, "engine 不能为空")
+    gpu_device = payload.get("gpu_device")
+    if "gpu_device" in payload and (not isinstance(gpu_device, str) or not gpu_device.strip()):
+        raise HTTPException(400, "gpu_device 必须为 auto 或有效 GPU 设备标识")
     try:
-        return _set(engine_id)
+        return _set(engine_id, gpu_device.strip() if gpu_device is not None else None)
     except (UnknownEngine, EngineUnavailable) as e:
         raise HTTPException(400, str(e)) from e
 

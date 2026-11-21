@@ -97,6 +97,13 @@ def context(pack: PackManifest, extra: dict | None = None) -> dict:
         "facts": host_facts().as_dict(),
         "host_api": "1",
     }
+    from .... import settings
+    from .devices import select_device
+
+    gpu = select_device(pack, host_facts(), settings.get_gpu_device())
+    if gpu is not None:
+        ctx["params"]["device_id"] = gpu.index
+        ctx["gpu_device"] = gpu.as_dict()
     if extra:
         ctx.update(extra)
     return ctx

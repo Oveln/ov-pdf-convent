@@ -21,8 +21,7 @@ _LOCK = threading.Lock()
 _CACHE: dict[str, "Engine"] = {}
 
 
-class EngineUnavailable(RuntimeError):
-    pass
+from .devices import DeviceUnavailable as EngineUnavailable, compatible_devices, select_device
 
 
 @dataclass
@@ -72,11 +71,17 @@ def _instantiate(pack) -> Engine:
 
     ctx = loader.context(pack)
     impl, iso = _build(pack, ctx)
+    device = str(getattr(impl, "device", "?"))
+    gpu = ctx.get("gpu_device")
+    if gpu and pack.provider in ("dml", "dml_gpu"):
+        # Installed adapters predate device selection and may report the largest card.
+        # DirectML receives this exact DXGI index through ctx.params.device_id.
+        device = f"gpu:{gpu['vendor']}:{gpu['name']} · 适配器 {gpu['index']}"
     # 显式环境变量（>0）优先于包内声明，便于运维/bench 覆盖
     batch_pages = int(settings.OCR_BATCH_PAGES or 0) or int(pack.params.get("batch_pages") or 1)
     return Engine(
         name=str(getattr(impl, "name", pack.id)),
-        device=str(getattr(impl, "device", "?")),
+        device=device,
         pack_id=pack.id,
         provider=pack.provider,
         isolation=iso,
@@ -92,7 +97,7 @@ def create_engine(name: str | None = None) -> Engine:
     策略：``auto`` 失败**静默回退** builtin-cpu（用户不该因为没装 GPU 包而用不了软件）；
     显式指定某个包/别名时失败**直接抛**，别让 benchmark 或排障被「其实跑的是 CPU」骗了。
     """
-    wanted = (name if name is not None else settings.ENGINE) or "auto"
+    wanted = (name if name is not None else settings.get_engine_setting()) or "auto"
     strict = wanted.strip().lower() not in ("", "auto", "gpu")
     facts = host_facts()
     packs, errors = discover()
@@ -126,7 +131,7 @@ def create_engine(name: str | None = None) -> Engine:
 
 def get_engine(name: str | None = None) -> Engine:
     """惰性单例（流水线用）。"""
-    key = f"{name or settings.get_engine_setting()}"
+    key = f"{name or settings.get_engine_setting()}:{settings.get_gpu_device()}"
     with _LOCK:
         eng = _CACHE.get(key)
         if eng is None:
@@ -148,13 +153,17 @@ def reset_cache() -> None:
         _CACHE.clear()
 
 
-def set_active(engine_id: str) -> dict:
+def set_active(engine_id: str, gpu_device: str | None = None) -> dict:
     """界面里切换引擎：先验证能用，再落盘 ``config.json``，最后清缓存让下一次任务生效。"""
     wanted = (engine_id or "auto").strip() or "auto"
     facts = host_facts()
     packs, _errors = discover()
     pack, reason = resolve(wanted, packs, facts)  # 不可用会抛，界面能显示原因
-    saved = settings.set_engine_setting(wanted)
+    device_setting = settings.get_gpu_device() if gpu_device is None else gpu_device
+    if pack.provider == "cpu":
+        device_setting = "auto"
+    gpu = select_device(pack, facts, device_setting)
+    saved = settings.set_engine_selection(wanted, device_setting)
     reset_cache()
     try:  # 流水线手里的引擎实例也要放开，否则要等重启
         from ....pipeline import pipeline as _pipeline
@@ -164,7 +173,8 @@ def set_active(engine_id: str) -> dict:
         pass
     return {
         "setting": saved,
-        "chosen": {"id": pack.id, "reason": reason},
+        "gpu_device": device_setting,
+        "chosen": {"id": pack.id, "reason": reason, "device": gpu.as_dict() if gpu else None},
         "note": "已切换；下一个任务使用新引擎（正在跑的任务不受影响）",
     }
 
@@ -187,11 +197,13 @@ def describe() -> dict:
     chosen = None
     try:
         pack, reason = resolve(setting, packs, facts)
-        chosen = {"id": pack.id, "reason": reason}
+        gpu = select_device(pack, facts, settings.get_gpu_device())
+        chosen = {"id": pack.id, "reason": reason, "device": gpu.as_dict() if gpu else None}
     except Exception as exc:  # noqa: BLE001
         chosen = {"id": None, "reason": str(exc)}
     return {
         "setting": setting,
+        "gpu_device": settings.get_gpu_device(),
         "facts": facts.as_dict(),
         "chosen": chosen,
         "engaged": {
