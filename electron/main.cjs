@@ -109,4 +109,8 @@ async function boot() {
   finally { starting = undefined; }
 }
 module.exports = { boot, requestQuit, secureSession };
-if (require.main === module) void boot();
+// 入口判定：直跑脚本（smoke）与打包版的 require.main === module 成立；
+// `electron <项目目录>`（electron:dev / 启动.bat）经 default_app 加载本文件时 require.main 是
+// default_app 内部模块（Electron 45 实测 require.main.filename === 'electron'），因此 dev 脚本
+// 用 OV_ELECTRON_APP_LAUNCH 显式标记；纯 node（tests 里 require 本文件）两者都不满足。
+if (require.main === module || process.env.OV_ELECTRON_APP_LAUNCH === '1') void boot();

@@ -6,7 +6,7 @@ const { resolveElectronExecutable } = require('../electron/runtime.cjs')
 try {
   if (!process.argv.includes('--skip-build')) await buildFrontend()
   const electron = resolveElectronExecutable()
-  const env = { ...process.env }
+  const env = { ...process.env, OV_ELECTRON_APP_LAUNCH: '1' }
   delete env.ELECTRON_RUN_AS_NODE
   const child = spawn(electron, [root], { cwd: root, stdio: 'inherit', env })
   for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => child.kill(signal))
