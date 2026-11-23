@@ -163,19 +163,22 @@ raster(Pillow) → ocr(rapidocr PP-OCRv6 · 可插拔引擎包，默认 CPU) →
 - **PDF→图像**：优先直抽内嵌原图（零重采样快路径），否则按 DPI 渲染
 - **多页 TIFF**：全黑白存 CCITT G4，否则 LZW；逐页出图（PDF→PNG/JPG、TIFF→PNG）默认一个源文件一个同名文件夹（`<原文件名>/p001.png`…），勾「压缩成 ZIP」才打 zip 包（`zip_output`，包内同样是 `<原文件名>/p001.png`…）
 
-## 构建交付包（Electron 便携版）
+## 构建交付包（Electron 安装版 / 便携版）
 
-一条命令出 Windows 便携版（前端构建 → PyInstaller 冻结后端 → electron-builder 打包）：
+一条命令出 Windows 安装包与便携版（前端构建 → PyInstaller 冻结后端 → electron-builder 打包）：
 
 ```powershell
 pnpm install && pnpm --dir frontend install   # 首次
-pnpm electron:build                           # 产物在 build/electron-dist/
+pnpm electron:dist                            # 产物在 build/electron-dist/
 ```
 
 产物（不入库）：
 
-- `build\electron-dist\win-unpacked\` —— **目录版（推荐分发形态）**：整个目录一起拷贝，双击 `OV-Workbench.exe`；
-- `build\electron-dist\OV-Workbench-<版本>-electron-x64.exe` —— 单文件便携版（自解压后运行，首次启动稍慢）。
+- `build\electron-dist\OV-Workbench-Setup-<版本>-x64.exe` —— **安装程序（推荐交付形态）**：双击安装，可选安装目录，免管理员权限，自动建桌面与开始菜单快捷方式；卸载保留用户数据；
+- `build\electron-dist\OV-Workbench-<版本>-portable-x64.exe` —— 单文件便携版（自解压后运行，首次启动稍慢，适合免安装场景）；
+- `build\electron-dist\win-unpacked\` —— 目录版（调试用）：整个目录一起拷贝，双击 `OV 文档工作台.exe`。
+
+> 安装版把用户数据放在 `%APPDATA%\OV 文档工作台\backend-data`，卸载不会删除；便携版优先复用 exe 旁的 `data\` 目录。
 
 依赖与约定：
 

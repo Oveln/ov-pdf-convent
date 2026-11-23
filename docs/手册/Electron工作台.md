@@ -57,7 +57,9 @@ pnpm electron:pack
 pnpm electron:dist
 ```
 
-`electron:sidecar` 生成独立 PyInstaller 后端；`electron:pack` 生成可运行的目录，`electron:dist` 生成 Electron 分发包。新产物写入 `build/electron-*`，不覆盖已有 `release` 正式交付物。
+`electron:sidecar` 生成独立 PyInstaller 后端；`electron:pack` 生成可运行的目录，`electron:dist` 生成 NSIS 安装包与单文件便携版。新产物写入 `build/electron-*`，不覆盖已有 `release` 正式交付物。
+
+安装包为 per-user 安装（`perMachine: false`，免管理员权限），可选安装目录，自动创建桌面与开始菜单快捷方式；`deleteAppDataOnUninstall: false` 保证卸载不删用户数据。安装版数据目录是 `%APPDATA%\OV 文档工作台\backend-data`，便携版优先复用 exe 旁的 `data\`。
 
 应用图标统一取 `desktop/icon.ico`：主程序 exe 由 electron-builder 写入，侧车 exe 由 PyInstaller 写入，窗口图标随 `extraResources` 一起分发。打包配置只关闭代码签名（`signExecutable: false`），**不要**改回 `signAndEditExecutable: false` —— 那会跳过整个 exe 资源编辑，产物会退回 Electron 默认图标。`tests/electron/packaging.test.cjs` 守住这条约束。
 

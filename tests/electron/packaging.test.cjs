@@ -22,6 +22,19 @@ test('window icon resolves from the packaged resources root', () => {
   assert.match(main, /new BrowserWindow\(\{[^}]*icon: path\.join\(root, 'desktop', 'icon\.ico'\)/);
 });
 
+test('packaging ships an NSIS installer alongside the portable build', () => {
+  const targets = config.win.target.map((item) => item.target);
+  assert.ok(targets.includes('nsis'), 'installer target missing');
+  assert.ok(targets.includes('portable'), 'portable target missing');
+  assert.equal(config.nsis.oneClick, false, 'installer must let the user pick a directory');
+  assert.equal(config.nsis.perMachine, false, 'per-user install needs no admin rights');
+  assert.equal(config.nsis.deleteAppDataOnUninstall, false, 'uninstall must keep user data');
+  assert.equal(config.nsis.createDesktopShortcut, true);
+  assert.equal(config.nsis.createStartMenuShortcut, true);
+  assert.match(config.nsis.artifactName, /Setup/);
+  assert.match(config.portable.artifactName, /portable/);
+});
+
 test('sidecar build embeds the same icon', () => {
   const spec = fs.readFileSync(path.join(root, 'desktop/backend-server.spec'), 'utf8');
   assert.match(spec, /icon=os\.path\.join\(ROOT, "desktop", "icon\.ico"\)/);
