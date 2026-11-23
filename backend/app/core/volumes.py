@@ -12,9 +12,10 @@
 
 1. ``build_volume_streams``：把扫描条目按一级子目录分组，得到逐卷页流；
 2. ``bind_volumes``：把分件表的卷（按表内顺序）绑定到目录（先按目录名精确匹配，
-   匹配不到再按顺序兜底并 warn），逐卷对账「目录实际页数 vs 表引用最大页」；
-3. ``span_map``：把各卷在扁平页流中的起始页算出来（按目录自然顺序），供
-   ``sheet.resolve_rows`` 生成全局页号 ``g_start/g_end``。
+   匹配不到再按顺序兜底并 warn），逐卷对账「目录实际页数 vs 表引用最大页」。
+
+全局页号 ``g_start/g_end`` 由 ``sheet._normalize_volume_spans`` 按各卷页数累加得出，
+本模块只负责给出逐卷页数。
 
 纯逻辑模块：只数页（``archive.page_count`` 只读元数据），不解码像素。
 """
@@ -95,16 +96,6 @@ def build_volume_streams(
     for stream in streams.values():
         stream.pages = sum(archive.page_count(p) for _n, p in stream.entries)
     return list(streams.values())
-
-
-def span_map(streams: Sequence[VolumeStream]) -> dict[str, tuple[int, int]]:
-    """各卷在扁平页流中的 ``(起始页 1 基, 页数)``，按目录自然顺序累加。"""
-    out: dict[str, tuple[int, int]] = {}
-    cursor = 1
-    for stream in streams:
-        out[stream.name] = (cursor, stream.pages)
-        cursor += stream.pages
-    return out
 
 
 def _norm(name: str) -> str:

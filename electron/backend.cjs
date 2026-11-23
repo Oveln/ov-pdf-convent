@@ -74,7 +74,7 @@ async function startBackend({ root, dataDir, frontendDist, pythonPath, sidecarPa
   const token = randomBytes(32).toString('hex');
   const executable = sidecarPath || pythonPath || path.join(root, 'backend', '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
   const args = sidecarPath ? [] : ['-u', path.join(root, 'desktop/backend_server.py')];
-  const child = spawn(executable, args, { cwd: root, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1', OV_DESKTOP_TOKEN: token, OV_DATA_DIR: dataDir, ...(outputDir ? { OV_OUTPUT_DIR: outputDir } : {}), OV_FRONTEND_DIST: frontendDist || path.join(root, 'frontend/dist'), OV_HOST: '127.0.0.1', OV_PORT: '0' } });
+  const child = spawn(executable, args, { cwd: root, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1', OV_DESKTOP_TOKEN: token, OV_DATA_DIR: dataDir, ...(outputDir ? { OV_OUTPUT_DIR: outputDir } : {}), OV_FRONTEND_DIST: frontendDist || path.join(root, 'frontend/dist') } });
   const closed = once(child, 'close').catch(() => {});
   child.stdin.on('error', () => {});
   sidecar = { child, closed, token, log, logPath, failure, origin: '', stopped: false };
