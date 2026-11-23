@@ -381,7 +381,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
 
           <footer className="text-muted-foreground mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 border-t pt-2 text-[11px]">
             <span>
-              {versionText} · {frozen ? '安装/绿色版（打包态）' : '源码运行'}
+              {versionText} · {frozen ? '便携版（打包态）' : '源码运行'}
             </span>
             <span className="text-border">|</span>
             <span>离线运行，更新 = 运行新版安装包覆盖安装（绿色版解压覆盖），不联网检查更新。</span>
