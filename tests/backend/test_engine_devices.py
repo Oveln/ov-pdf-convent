@@ -1,8 +1,6 @@
 """GPU selection must affect the provider's device_id, not just its label."""
 from dataclasses import replace
 import importlib.util
-import json
-from pathlib import Path
 from types import SimpleNamespace
 import sys
 
@@ -11,7 +9,7 @@ from fastapi import HTTPException
 
 from app import settings
 from app.api import routes
-from app.core.ocr.engine_pack import host, loader, probe, registry, manifest
+from app.core.ocr.engine_pack import host, loader, probe, manifest
 
 
 @pytest.fixture

@@ -49,8 +49,6 @@ MIN_BOXES = 6
 VERTICAL_BOX_RATIO = 0.6
 #: 单个文本框的「竖排」判据：高 / 宽 超过它
 BOX_TALL = 1.5
-#: 左缘一致性差多少像素（缩略图坐标系）才算可信；小于它就改用识别分兜底
-ALIGN_MIN_DIFF = 8.0
 
 
 def exif_transposed(img: Image.Image) -> tuple[Image.Image, int]:

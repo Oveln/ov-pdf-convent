@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from app.core.ocr.engine_pack import download, packbuild
-from app.core.ocr.engine_pack.manifest import load_manifest, sha256_file
+from app.core.ocr.engine_pack.manifest import load_manifest
 
 INDEX_HTML = """
 <!DOCTYPE html><html><body>

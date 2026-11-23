@@ -374,6 +374,7 @@ def main() -> int:
         pass
 
     print(f"python: {sys.version.split()[0]}  backend: {BACKEND}")
+    test_parse_page_spec()
     res = test_template(TEMPLATE)
     test_global_mode()
     test_volume_allocation()

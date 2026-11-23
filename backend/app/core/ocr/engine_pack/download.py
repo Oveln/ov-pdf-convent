@@ -37,7 +37,6 @@ MIRRORS: dict[str, str] = {
 DEFAULT_ORDER = ("tuna", "ustc", "aliyun", "tencent", "huawei", "pypi")
 
 _UA = "ov-pdf-convert/engine-pack-installer"
-_LINK_RE = re.compile(r'href="([^"]+)"[^>]*>([^<]+)</a>', re.IGNORECASE)
 
 Progress = Callable[[str, float, str], None]
 

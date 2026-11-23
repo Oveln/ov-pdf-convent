@@ -42,7 +42,6 @@ import pymupdf
 
 HERE = Path(__file__).resolve()
 BACKEND = HERE.parents[1]
-PROJECT = BACKEND.parent
 DEFAULT_DATA = BACKEND / "data" / "exam120"
 DEFAULT_EXAM = Path(r"D:\projects\ov-archive\测试数据\集成考卷_衢宁120")
 DEFAULT_MANIFEST = Path(

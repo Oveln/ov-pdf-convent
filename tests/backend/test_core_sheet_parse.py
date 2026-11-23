@@ -14,7 +14,6 @@ from app.core.sheet import (
     ISSUE_PAGE_SPEC_UNPARSED,
     ISSUE_START_GT_TOTAL,
     ISSUE_START_LT_1,
-    MODE_AUTO,
     MODE_GLOBAL,
     MODE_VOLUME,
     SheetRow,

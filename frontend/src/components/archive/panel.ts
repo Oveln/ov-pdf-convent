@@ -72,12 +72,6 @@ export function segments(rel: string): string[] {
     .filter(Boolean)
 }
 
-/** 多层级目录名 → 前缀链（连接符可配） */
-export function relChain(rel: string, connect: string): string {
-  const segs = segments(rel)
-  return segs.length ? segs.join(connect || '_') : rel
-}
-
 export function lastSeg(rel: string): string {
   const segs = segments(rel)
   return segs.length ? segs[segs.length - 1] : rel

@@ -23,8 +23,6 @@ from typing import Any
 
 import numpy as np
 
-PROTOCOL_VERSION = "1"
-
 
 # ---------------------------------------------------------------- 数据转换
 

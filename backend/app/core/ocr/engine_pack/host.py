@@ -21,7 +21,7 @@ _LOCK = threading.Lock()
 _CACHE: dict[str, "Engine"] = {}
 
 
-from .devices import DeviceUnavailable as EngineUnavailable, compatible_devices, select_device
+from .devices import DeviceUnavailable as EngineUnavailable, select_device
 
 
 @dataclass

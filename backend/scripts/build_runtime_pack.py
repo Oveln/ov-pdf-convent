@@ -32,8 +32,6 @@ sys.path.insert(0, str(BACKEND))
 from app.core.ocr.engine_pack.manifest import load_manifest, make_manifest_files  # noqa: E402
 
 RUNTIMES = BACKEND / "runtimes"
-# 包里不需要搬的东西（体积/安全性）
-_SKIP_NAMES = {".pyc", ".pdb", ".lib", ".exp", ".ixx", "lib", "Lib", "unittest"}
 
 
 def copy_ort_from_site_packages(sp: Path, dest: Path) -> list[str]:

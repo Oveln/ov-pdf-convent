@@ -37,9 +37,6 @@ OCR_REC_BATCH = int(os.environ.get("OV_OCR_REC_BATCH", "16"))
 # 注意：批量会改变 rec 的 padding 组成，个别行可能多出空格（见 docs/设计/可插拔引擎-设计.md §8）。
 OCR_BATCH_PAGES = int(os.environ.get("OV_OCR_BATCH_PAGES", "0"))
 
-HOST = os.environ.get("OV_HOST", "127.0.0.1")
-PORT = int(os.environ.get("OV_PORT", "8000"))
-
 
 def ensure_dirs() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)

@@ -1,12 +1,11 @@
 """目录扫描 / 页流清单 / 分件表端点（真发 HTTP 到 8010）。"""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
 
-from _helpers import read_xlsx_grid, sheet_row, write_grid_xlsx
+from _helpers import read_xlsx_grid, sheet_row
 from app.core import sheet as sheetmod
 
 pytestmark = pytest.mark.usefixtures("live")

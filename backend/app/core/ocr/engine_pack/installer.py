@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 
 from .... import settings
-from . import download, registry
+from . import download
 from .manifest import load_manifest
 
 _LOCK = threading.Lock()
@@ -128,8 +128,3 @@ def status(job_id: str) -> dict:
     if job is None:
         raise KeyError(job_id)
     return dict(job)
-
-
-def list_jobs() -> list[dict]:
-    with _LOCK:
-        return [dict(j) for j in _JOBS.values()]

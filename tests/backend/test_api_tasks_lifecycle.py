@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from _helpers import poll, read_xlsx_grid
-from app import pipeline as pl
 
 pytestmark = pytest.mark.usefixtures("live")
 

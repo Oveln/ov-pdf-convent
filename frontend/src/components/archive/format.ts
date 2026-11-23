@@ -14,10 +14,6 @@ export function fmtBytes(n: number): string {
   return `${i === 0 || v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[i]}`
 }
 
-export function fmtInt(n: number): string {
-  return new Intl.NumberFormat('zh-CN').format(Number.isFinite(n) ? n : 0)
-}
-
 /** 问题码 → 中文；`overlap:3-5` 这类带参数的取前缀 */
 export function issueLabel(code: string): string {
   const key = code.split(':')[0]

@@ -338,7 +338,7 @@ cd backend
 | `OV_JPEG_QUALITY` | 80 | 灰彩页 JPEG 质量 |
 | `OV_DATA_DIR` | backend/data | 输入暂存与输出目录 |
 
-服务端口：`OV_PORT`（默认 8000，手动 uvicorn 起服务时用；Electron 每次启动随机选回环端口）。
+服务端口：Electron 每次启动随机选回环端口；手动起服务时用 uvicorn 的 `--port` 参数（如 `--port 8016`），没有 `OV_PORT` 环境变量。
 旧 `--server-only` / `--diagnose` / `OV_WINDOW_MODE` 属已移除的 pywebview 启动器，不再可用。
 
 ## 已知边界

@@ -20,7 +20,6 @@ from .ocr.base import Line
 from .render import page_to_pil
 from .searchable import build_searchable_pdf
 
-IMAGE_EXT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 PDF_EXT = {".pdf"}
 
 

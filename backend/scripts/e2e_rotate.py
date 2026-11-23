@@ -30,7 +30,6 @@ import time
 from collections import Counter
 from pathlib import Path
 
-import numpy as np
 import pymupdf as fitz
 import requests
 from PIL import Image

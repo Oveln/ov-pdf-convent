@@ -113,15 +113,3 @@ export function saveTab(
     /* 配额满：镜像写不进去就算了，内存缓存仍然有效 */
   }
 }
-
-/** 主动忘掉某页签的缓存（清空面板时用） */
-export function clearTab(tab: TabKey): void {
-  mem.delete(tab)
-  const ss = session()
-  if (!ss) return
-  try {
-    ss.removeItem(MIRROR_PREFIX + tab)
-  } catch {
-    /* 同上，忽略 */
-  }
-}
