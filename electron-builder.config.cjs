@@ -10,9 +10,9 @@ module.exports = {
   npmRebuild: false,
   directories: { output: 'build/electron-dist' },
   files: ['package.json', 'electron/**/*.cjs'],
-  extraResources: [{ from: 'build/electron-sidecar/ov-backend', to: 'backend', filter: ['**/*'] }],
+  extraResources: [{ from: 'build/electron-sidecar/ov-backend', to: 'backend', filter: ['**/*'] }, { from: 'desktop/icon.ico', to: 'desktop/icon.ico' }],
   artifactName: 'OV-Workbench-' + '$' + '{version}-electron-' + '$' + '{arch}.' + '$' + '{ext}',
-  win: { target: [{ target: 'portable', arch: ['x64'] }], signAndEditExecutable: false },
+  win: { target: [{ target: 'portable', arch: ['x64'] }], icon: 'desktop/icon.ico', signExecutable: false },
   portable: { requestExecutionLevel: 'user' },
   beforePack: async () => {
     const exe = path.join(root, 'build/electron-sidecar/ov-backend', process.platform === 'win32' ? 'ov-backend.exe' : 'ov-backend');

@@ -59,4 +59,8 @@ pnpm electron:dist
 
 `electron:sidecar` 生成独立 PyInstaller 后端；`electron:pack` 生成可运行的目录，`electron:dist` 生成 Electron 分发包。新产物写入 `build/electron-*`，不覆盖已有 `release` 正式交付物。
 
+应用图标统一取 `desktop/icon.ico`：主程序 exe 由 electron-builder 写入，侧车 exe 由 PyInstaller 写入，窗口图标随 `extraResources` 一起分发。打包配置只关闭代码签名（`signExecutable: false`），**不要**改回 `signAndEditExecutable: false` —— 那会跳过整个 exe 资源编辑，产物会退回 Electron 默认图标。`tests/electron/packaging.test.cjs` 守住这条约束。
+
+发布前至少跑 `pnpm test`、后端 `pytest tests/backend`、`tests/ui/run_all.py`，并实际启动一次 `build/electron-dist/win-unpacked/` 确认窗口出现、后端就绪。本机从 D: 项目目录直接启动打包产物会以 0x80000003 退出（与源码模式同一环境限制），把整个目录复制到普通权限目录再启动即可验证。
+
 验证状态与本机边界见 [本次验证记录](../测试报告/Electron工作台重写验证-20261121.md)。

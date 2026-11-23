@@ -20,5 +20,5 @@ hiddenimports = collect_submodules("app") + collect_submodules("rapidocr") + [
 ]
 a = Analysis([os.path.join(SPECPATH, "backend_server.py")], pathex=[BACKEND], binaries=[], datas=datas, hiddenimports=hiddenimports, excludes=["pymupdf.layout", "torch", "tkinter", "matplotlib", "pytest", "pip", "setuptools", "IPython", "jupyter", "webview", "pystray"], noarchive=False)
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="ov-backend", debug=False, bootloader_ignore_signals=False, strip=False, upx=False, console=True)
+exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="ov-backend", debug=False, bootloader_ignore_signals=False, strip=False, upx=False, console=True, icon=os.path.join(ROOT, "desktop", "icon.ico"))
 coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="ov-backend")

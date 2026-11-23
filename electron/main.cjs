@@ -73,7 +73,7 @@ async function initialize() {
     void requestQuit({ force: true });
   });
   const ownedSession = session.fromPartition('ov-desktop-' + randomUUID(), { cache: false });
-  mainWindow = new BrowserWindow({ title: 'OV 文档工作台', width: 1440, height: 900, minWidth: 1024, minHeight: 720, show: false, autoHideMenuBar: true, backgroundColor: '#f3f4f6', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, allowRunningInsecureContent: false, webviewTag: false, navigateOnDragDrop: false, spellcheck: false, session: ownedSession } });
+  mainWindow = new BrowserWindow({ title: 'OV 文档工作台', icon: path.join(root, 'desktop', 'icon.ico'), width: 1440, height: 900, minWidth: 1024, minHeight: 720, show: false, autoHideMenuBar: true, backgroundColor: '#f3f4f6', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, allowRunningInsecureContent: false, webviewTag: false, navigateOnDragDrop: false, spellcheck: false, session: ownedSession } });
   const contents = mainWindow.webContents;
   secureSession(ownedSession, contents, backend.origin, backend.token);
   const handlers = createBridgeHandlers({ contents, origin: backend.origin, getWindow: () => mainWindow, dialog, info: { mode: 'electron', version: app.getVersion(), platform: process.platform, packaged: app.isPackaged, dataDir, logDir: path.join(dataDir, 'logs'), mainLogDir: path.join(app.getPath('userData'), 'logs') } });
