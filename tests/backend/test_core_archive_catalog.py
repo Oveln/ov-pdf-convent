@@ -1,6 +1,9 @@
 """``app.core.archive`` / ``app.core.catalog``：页流、合并、命名与分组。"""
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 import pymupdf as fitz
 import pytest
 from PIL import Image
@@ -230,9 +233,45 @@ def test_safe_filename_zero_max_len_disables_truncation():
 # ---------------------------------------------------------------- catalog.render_name
 
 
-def test_render_name_default_pattern():
+def test_render_name_explicit_composite_pattern():
+    """显式复合模板不是缺省值：原有渲染契约保持不变。"""
     row = sheet_row(volume_no="V1", file_no="V1-001", page_spec="1-3", title="关于××的通知")
     assert catalog.render_name("{file_no}_{title}", row) == "V1-001_关于××的通知"
+
+
+def test_default_name_pattern_constant_is_file_no():
+    assert catalog.DEFAULT_NAME_PATTERN == "{file_no}"
+
+
+def test_default_name_pattern_renders_file_no_not_title():
+    """缺省模板只取件号：题名与件号不同名时输出件号。"""
+    row = sheet_row(volume_no="V1", file_no="F1", page_spec="1-3", title="关于××的通知")
+    assert catalog.render_name(catalog.DEFAULT_NAME_PATTERN, row) == "F1"
+
+
+def test_frontend_name_pattern_default_matches_backend():
+    """跨端契约：两端默认常量各自等于明确字面值，不能靠互相引用掩盖写错的值。"""
+    repo_root = Path(__file__).resolve().parents[2]
+    prefs = (repo_root / "frontend" / "src" / "components" / "dense" / "prefs.tsx").read_text(
+        encoding="utf-8"
+    )
+    m = re.search(r"NAME_PATTERN_DEFAULT\s*=\s*'([^']*)'", prefs)
+    assert m is not None, "前端 prefs.tsx 里找不到 NAME_PATTERN_DEFAULT 声明"
+    assert m.group(1) == "{file_no}", f"前端默认模板变成了 {m.group(1)!r}"
+    assert catalog.DEFAULT_NAME_PATTERN == m.group(1) == "{file_no}"
+
+
+@pytest.mark.parametrize("file_no", ["", "   ", "/:*", ". _"])
+def test_default_name_pattern_empty_file_no_falls_back(file_no):
+    """空 / 空白 / 全非法件号：渲染为空 → safe_filename 兜底「未命名」。"""
+    row = sheet_row(volume_no="V1", file_no=file_no, title="题名仍在")
+    assert catalog.render_name(catalog.DEFAULT_NAME_PATTERN, row) == "未命名"
+
+
+def test_default_name_pattern_missing_file_no_falls_back():
+    row = sheet_row(title="只填了题名")
+    row.pop("file_no")
+    assert catalog.render_name(catalog.DEFAULT_NAME_PATTERN, row) == "未命名"
 
 
 @pytest.mark.parametrize("pattern,expected", [

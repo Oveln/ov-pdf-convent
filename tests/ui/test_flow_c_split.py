@@ -53,6 +53,17 @@ def test_c1(app: L.App) -> None:
     # 列号等设置收在可折叠的「合并选项」里（默认收起），读值前先展开
     L.open_section(page, '合并选项')
     L.has_text(L.section_text(page, '合并清单'), '导入分件表或点「按页流自动分件」', '分件合并空态')
+    # 缺省命名模板 = 件号：输入框与收起摘要都显示 {file_no}
+    name_box = page.locator('main input[title^="支持占位"]').first
+    L.eq(name_box.input_value(), '{file_no}', '命名模板默认值')
+    L.has_text(L.section_text(page, '合并选项'), '命名 {file_no}', '合并选项摘要里的默认命名')
+    # 输入留空 / 只有空白：摘要仍显示默认命名（提交与预览共用同一兜底）
+    for blank in ('', '   '):
+        name_box.fill(blank)
+        page.wait_for_timeout(250)
+        L.has_text(L.section_text(page, '合并选项'), '命名 {file_no}', f'输入 {blank!r} 时摘要的默认命名')
+    name_box.fill('{file_no}')
+    page.wait_for_timeout(250)
     # 任务书里写的是「三子模式」，实现只有两个模式按钮；「批量合并」是页面标题而不是模式
     L.eq(page.get_by_role('main').get_by_role('group', name='合并模式', exact=True).get_by_role('button').count(), 2,
          '模式按钮数量（实现只有 直接合并 / 分件合并 两个）')
@@ -135,7 +146,7 @@ def test_c4(app: L.App) -> None:
     L.has_text(L.section(page, '合并清单').inner_text(), '分组 3 个', '合并清单分组数')
     first = L.section_rows(page, '合并清单').first.inner_text()
     L.has_text(first, '001-002-0001-001', '合并清单档号')
-    L.has_text(first, '→ 示例：关于××的通知.pdf', '默认仅以题名生成输出名')
+    L.has_text(first, '→ 001-002-0001-001.pdf', '缺省模板按文件级档号生成输出名')
     L.has_text(first, '1-3', '合并清单页区间')
 
     # 表头与单元格必须按同一顺序（修复 P1 错位）：表头以 tbody 顺序为准
@@ -156,9 +167,9 @@ def test_c4(app: L.App) -> None:
 
 
 @L.case('C5', '行内编辑页号与题名，合并清单即时重算',
-       steps='第 2 行页号 4-10 → 4-6，题名 → 测试报告，Tab 提交',
-       expect='第 2 行输入框值变 4-6 / 测试报告、页数列变 3；合并清单第 2 行输出名变「001-002-0001-002_测试报告.pdf」、'
-              '页区间 4-6；末行自动吃满卷内余页（覆盖仍为 40 页）')
+       steps='第 2 行页号 4-10 → 4-6，题名 → 测试报告，Tab 提交；再把命名模板临时改成 {title} 观察差异后恢复默认',
+       expect='第 2 行输入框值变 4-6 / 测试报告、页数列变 3；缺省模板下输出名仍是 001-002-0001-002.pdf'
+              '（改题名不改变文件名）；显式 {title} 时才变 测试报告.pdf；末行自动吃满卷内余页（覆盖仍为 40 页）')
 def test_c5(app: L.App) -> None:
     page = app.page
     _fill_cell(page, 1, 2, '4-6')
@@ -170,10 +181,22 @@ def test_c5(app: L.App) -> None:
     row2 = _sheet(app).locator('table.dt tbody tr').nth(1)
     L.eq(row2.locator('td').nth(7).inner_text().strip(), '3', '第 2 行页数列')
 
+    # 缺省模板只取件号：改题名不影响文件名
     group2 = L.section_rows(page, '合并清单').nth(1).inner_text()
-    L.has_text(group2, '→ 测试报告.pdf', '合并清单第 2 行按题名输出')
+    L.has_text(group2, '→ 001-002-0001-002.pdf', '缺省模板输出名不随题名变化')
     L.has_text(group2, '4-6', '合并清单第 2 行页区间')
     L.has_text(_sheet_summary(page), '已覆盖 40 页', '编辑后覆盖页数')
+
+    # 显式 {title} 对照：题名才进文件名；随后恢复默认，避免影响后续用例
+    name_box = page.locator('main input[title^="支持占位"]').first
+    name_box.fill('{title}')
+    page.wait_for_timeout(500)
+    L.has_text(L.section_rows(page, '合并清单').nth(1).inner_text(), '→ 测试报告.pdf',
+               '显式 {title} 时按题名输出')
+    name_box.fill('{file_no}')
+    page.wait_for_timeout(400)
+    L.has_text(L.section_rows(page, '合并清单').nth(1).inner_text(), '→ 001-002-0001-002.pdf',
+               '恢复缺省模板后输出名回到件号')
     app.shot('c5-inline-edit')
 
 
@@ -241,7 +264,7 @@ def test_c8(app: L.App) -> None:
 @L.case('C9', '执行分件合并 → 底部状态栏终态 → 三个导出 → 任务完成与产出',
        steps='点「开始」→ toast → 底部状态栏等任务终态 → 导出日志/分件表/清单 → 任务页等已完成 → 核对产物',
        expect='toast「已开始分件合并」；底部状态栏显示任务 id 并转「已完成」（合并清单逐行回填状态）；'
-              '日志含任务创建/结束、两个 xlsx 合法；任务页终态已完成；输出目录出现 2 个 PDF')
+              '日志含任务创建/结束、两个 xlsx 合法；任务页终态已完成；输出目录出现 2 个按件号命名的 PDF')
 def test_c9(app: L.App) -> None:
     page = app.page
     out = L.ART / 'c-split'
@@ -299,7 +322,8 @@ def test_c9(app: L.App) -> None:
             if len(pdfs) >= 2:
                 break
         time.sleep(0.3)
-    L.check(len(pdfs) >= 2, f'分件合并产物少于 2 个：{pdfs}')
+    # 缺省模板 = 件号：不只是数 PDF 个数，还要核对文件名就是件号
+    L.eq(pdfs, ['001-002-0001-001.pdf', '001-002-0001-002.pdf'], '分件合并产物按件号命名')
     L.note(f'产物 {pdfs}')
     app.shot('c9-task-done')
 
@@ -330,3 +354,67 @@ def test_c10(app: L.App) -> None:
     L.eq(_cell(page, 0, 3).input_value(), title_before, '切页签后第 1 行题名')
     L.note(f'切页签前后 {before} 行一致；第 1 行档号={first_before!r}，题名={title_before!r}')
     app.shot('c10-sheet-kept')
+
+
+@L.case('C11', '分件页缓存里的历史默认命名模板一次性升级',
+       steps='写入旧版 sessionStorage 镜像（extra.namePattern={title}，没有迁移版本）→ 刷新 → 读命名输入框与镜像',
+       expect='命名输入框变 {file_no}；镜像里 extra.namePattern 升级为 {file_no} 且 namePatternMigrationRev=1；'
+              '布局等其它缓存字段保留')
+def test_c11(app: L.App) -> None:
+    page = app.page
+    # 镜像 rev 必须等于当前 ov.prefs_rev，否则测到的是「缓存作废」而不是历史模板迁移
+    page.evaluate("""() => {
+        sessionStorage.clear();
+        const rev = Number(localStorage.getItem('ov.prefs_rev') || '0');
+        sessionStorage.setItem('ov.tab.split', JSON.stringify({
+            rev,
+            data: {
+                mode: 'split',
+                srcFolder: '',
+                rows: [],
+                extra: {columns: {volume_no: 1, file_no: 2, page_spec: 3, title: 4, extra: 5},
+                        pageSep: '-', layout: 'flat', namePattern: '{title}',
+                        mergeVolume: false, exportCatalog: true},
+                opt: {},
+                sheetOpen: false,
+            },
+        }));
+    }""")
+    page.reload(wait_until='networkidle')
+    app.nav('split')
+    L.open_section(page, '合并选项')
+    name = page.locator('main input[title^="支持占位"]').first
+    L.eq(name.input_value(), '{file_no}', '缓存里的旧默认一次性升级')
+    page.wait_for_timeout(400)
+    mirror = page.evaluate("() => JSON.parse(sessionStorage.getItem('ov.tab.split'))")
+    L.eq(mirror['data']['extra']['namePattern'], '{file_no}', '镜像里的命名模板')
+    L.eq(mirror['data']['namePatternMigrationRev'], 1, '镜像里的迁移版本')
+    L.eq(mirror['data']['extra']['layout'], 'flat', '其它缓存字段保留')
+    L.note(f"镜像模板={mirror['data']['extra']['namePattern']!r}，"
+           f"版本={mirror['data']['namePatternMigrationRev']}")
+    app.shot('c11-cache-migration')
+
+
+@L.case('C12', '迁移版本生效后用户显式再选 {title} 不被反复改写',
+       steps='把命名模板改成 {title} → 切到任务页再切回 → 刷新后再读输入框与镜像版本',
+       expect='切页返回与刷新后都保持 {title}；镜像迁移版本仍是 1（不再执行历史模板替换）')
+def test_c12(app: L.App) -> None:
+    page = app.page
+    app.nav('split')
+    L.open_section(page, '合并选项')
+    name = page.locator('main input[title^="支持占位"]').first
+    name.fill('{title}')
+    page.wait_for_timeout(500)
+    app.nav('tasks')
+    page.wait_for_timeout(300)
+    app.nav('split')
+    L.open_section(page, '合并选项')
+    L.eq(name.input_value(), '{title}', '切页返回后仍是显式选择的 {title}')
+    page.reload(wait_until='networkidle')
+    app.nav('split')
+    L.open_section(page, '合并选项')
+    L.eq(page.locator('main input[title^="支持占位"]').first.input_value(), '{title}',
+         '刷新后仍是显式选择的 {title}')
+    mirror = page.evaluate("() => JSON.parse(sessionStorage.getItem('ov.tab.split'))")
+    L.eq(mirror['data']['namePatternMigrationRev'], 1, '迁移版本不因用户重新选择而回退')
+    app.shot('c12-explicit-kept')

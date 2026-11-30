@@ -40,7 +40,10 @@ import type { PanelRow, RowOpts } from '@/components/archive/panel'
 import { directRows, overlayPreview, sheetRows } from '@/components/archive/panel'
 import { errText, toRanges } from '@/components/archive/format'
 import {
+  migrateLegacyNamePatternPref,
+  migrateNamePattern,
   NAME_PATTERN_DEFAULT,
+  NAME_PATTERN_MIGRATION_REV,
   PREF,
   readNumPref,
 } from '@/components/dense/prefs'
@@ -142,9 +145,10 @@ export function SplitPage({
     ...((cached?.opt as Partial<MergeOptions> | undefined) ?? {}),
   }))
   const [extra, setExtra] = useState<SplitExtra>(() => {
+    const cachedExtra = (cached?.extra as Partial<SplitExtra> | undefined) ?? {}
     const e: SplitExtra = {
       ...defaultExtra(),
-      ...((cached?.extra as Partial<SplitExtra> | undefined) ?? {}),
+      ...cachedExtra,
     }
     // 旧版默认列位是全 0（= 自动识别）。缓存里恰好还是全 0 视为「从没动过」，
     // 一次性升级成模板列位；用户显式改过的任何非 0 组合不受影响。
@@ -152,10 +156,17 @@ export function SplitPage({
     if (!c.volume_no && !c.file_no && !c.page_spec && !c.title && !c.extra) {
       e.columns = { ...TEMPLATE_COLUMNS }
     }
-    // 旧版默认命名模板 {file_no}_{title}：缓存里恰好还是它视为「从没动过」，
-    // 一次性升级成新默认；用户显式改过的任何其它模板不受影响。
-    if (e.namePattern === '{file_no}_{title}') {
-      e.namePattern = NAME_PATTERN_DEFAULT
+    // 模板类型守卫：缓存里的模板不是字符串（对象/数组等损坏值）时按无值回退，保留其它字段
+    if (typeof e.namePattern !== 'string') e.namePattern = NAME_PATTERN_DEFAULT
+    // 旧版默认命名模板 {file_no}_{title} / {title}：只看「原始缓存值 + 缓存迁移版本」，
+    // 一次性升级成新默认；其它模板原样保留。不对合并后的默认值再判断（否则升级后
+    // 用户重新选择题名模板又会被改回去）。无缓存/无模板字段时直接使用新默认。
+    const cachedRev = cached?.namePatternMigrationRev
+    const alreadyMigrated =
+      typeof cachedRev === 'number' && cachedRev >= NAME_PATTERN_MIGRATION_REV
+    const cachedPattern = (cachedExtra as Record<string, unknown>).namePattern
+    if (!alreadyMigrated && typeof cachedPattern === 'string') {
+      e.namePattern = migrateNamePattern(cachedPattern)
     }
     return e
   })
@@ -206,13 +217,40 @@ export function SplitPage({
   }, [rows, selected])
 
   // 切页签会把本页卸载：状态写回 tabState（File 之类的只留在内存里）
+  // namePatternMigrationRev 记录模板迁移版本，使历史默认只升级一次（不因切页签/刷新反复改写）
   useEffect(() => {
     saveTab(
       'split',
-      { mode, srcFolder, scan, rows, extra, opt, taskId, optOpen, sheetOpen },
-      ['mode', 'srcFolder', 'rows', 'extra', 'opt', 'optOpen', 'sheetOpen'],
+      {
+        mode,
+        srcFolder,
+        scan,
+        rows,
+        extra,
+        opt,
+        taskId,
+        optOpen,
+        sheetOpen,
+        namePatternMigrationRev: NAME_PATTERN_MIGRATION_REV,
+      },
+      [
+        'mode',
+        'srcFolder',
+        'rows',
+        'extra',
+        'opt',
+        'optOpen',
+        'sheetOpen',
+        'namePatternMigrationRev',
+      ],
     )
   }, [mode, srcFolder, scan, rows, extra, opt, taskId, optOpen, sheetOpen])
+
+  // 旧全局键 ov.name_pattern 的存量值一次性升级。B 方案下该键仍不参与新作业默认值，
+  // 这里只做迁移（不 bump 偏好版本，避免用户的行表 / 自定义模板缓存整页失效）。
+  useEffect(() => {
+    migrateLegacyNamePatternPref()
+  }, [])
 
   // ?folder=<绝对路径> 深链：把文件夹拖到 exe/快捷方式上打开，或命令行带参数启动时直接扫目录
   useEffect(() => {

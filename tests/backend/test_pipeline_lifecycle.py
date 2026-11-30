@@ -308,22 +308,41 @@ def test_run_task_image2pdf_merge(pipe, sample_png, sample_png2, tmp_path):
     assert metrics.queue_depth == before_depth   # 正常任务必须归还队列计数（相对断言）
 
 
-def test_run_task_split_merge_without_ocr(pipe, sample_png, sample_png2, tmp_path):
+@pytest.mark.parametrize("out_fmt,ext", [("pdf", ".pdf"), ("tif", ".tif")])
+def test_run_task_split_merge_without_ocr(pipe, sample_png, sample_png2, tmp_path, out_fmt, ext):
+    """缺省命名模板 = 件号：预览路径与真实落盘名逐件相等（不只核对 t.files[].name）。"""
     rows = [
         {"volume_no": "V1", "file_no": "F1", "page_spec": "1", "title": "第一件"},
         {"volume_no": "V1", "file_no": "F2", "page_spec": "2", "title": "第二件"},
     ]
     out = tmp_path / "out"
-    t = pipe.create_task("split_merge",
-                         {"rows": rows, "output_format": "pdf", "auto_rotate": False,
-                          "output_dir": str(out)},
-                         [("a.png", sample_png), ("b.png", sample_png2)])
+    entries = [("a.png", sample_png), ("b.png", sample_png2)]
+    options = {"rows": rows, "output_format": out_fmt, "auto_rotate": False,
+               "output_dir": str(out)}
+    planned = pipe.preview("split_merge", options, entries)
+    preview_paths = sorted(Path(g["out_path"]).name for g in planned["groups"])
+    assert preview_paths == [f"F1{ext}", f"F2{ext}"]
+
+    t = pipe.create_task("split_merge", options, entries)
     _wait(t)
     assert t.status == "done", (t.status, t.error, t.logs[-3:])
     assert [f.name for f in t.files] == ["F1", "F2"]
     assert all(f.status == "done" for f in t.files)
-    assert (out / "V1" / "第一件.pdf").is_file()
-    assert (out / "V1" / "第二件.pdf").is_file()
+    # 实际落盘名 == 预览路径（规划与真跑两条独立 fallback 都取同一个默认常量）
+    produced = sorted(p.name for p in (out / "V1").glob(f"*{ext}"))
+    assert produced == preview_paths
+    for name in produced:
+        path = out / "V1" / name
+        assert path.is_file() and path.stat().st_size > 0, name
+        if ext == ".pdf":
+            doc = fitz.open(str(path))
+            try:
+                assert doc.page_count == 1
+            finally:
+                doc.close()
+        else:
+            with Image.open(path) as im:
+                assert getattr(im, "n_frames", 1) == 1
     assert (out / "_卷内目录.xlsx").is_file() and (out / "_分件清单.xlsx").is_file()
     assert t.archive == {"volumes": 1, "items": 2, "pages": 2, "skipped": 0, "rotated": 0}
 

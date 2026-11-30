@@ -199,24 +199,65 @@ def test_plan_split_groups_by_volume(tmp_path):
             sheet_row(volume_no="V1", file_no="F2", page_spec="2", title="题二"),
             sheet_row(volume_no="V2", file_no="F3", page_spec="3", title="题三")]
     groups = plan_split_groups([], {"rows": rows}, tmp_path, 3)
-    # 默认命名模板已由 {file_no}_{title} 改为 {title}（catalog.DEFAULT_NAME_PATTERN）
-    assert [g["name"] for g in groups] == ["题一", "题二", "题三"]
-    assert groups[0]["out_path"] == tmp_path / "V1" / "题一.pdf"
-    assert groups[2]["out_path"] == tmp_path / "V2" / "题三.pdf"
+    # 缺省命名模板是 {file_no}（catalog.DEFAULT_NAME_PATTERN）；件号与题名刻意不同名
+    assert [g["name"] for g in groups] == ["F1", "F2", "F3"]
+    assert groups[0]["out_path"] == tmp_path / "V1" / "F1.pdf"
+    assert groups[2]["out_path"] == tmp_path / "V2" / "F3.pdf"
     assert [g["pages"] for g in groups] == [1, 1, 1]
+
+
+def test_plan_split_groups_default_equals_empty_and_null_pattern(tmp_path):
+    """未传 / 空串 / null 的 name_pattern 都走同一个后端默认（沿用原有 or 语义）。"""
+    rows = [sheet_row(volume_no="V1", file_no="F1", page_spec="1", title="题一")]
+    variants = [
+        {"rows": rows},
+        {"rows": rows, "name_pattern": ""},
+        {"rows": rows, "name_pattern": None},
+    ]
+    outs = [plan_split_groups([], opts, tmp_path, 1)[0]["out_path"] for opts in variants]
+    assert outs == [tmp_path / "V1" / "F1.pdf"] * 3
+
+
+def test_plan_split_groups_explicit_patterns_stay_explicit(tmp_path):
+    """显式模板（含历史默认）不随缺省值迁移：按模板原样渲染。"""
+    rows = [sheet_row(volume_no="V1", file_no="F1", page_spec="1", title="题一")]
+    cases = {
+        "{title}": "题一.pdf",
+        "{file_no}_{title}": "F1_题一.pdf",
+        "{volume_no}-{file_no}": "V1-F1.pdf",
+    }
+    for pattern, expected in cases.items():
+        groups = plan_split_groups([], {"rows": rows, "name_pattern": pattern}, tmp_path, 1)
+        assert groups[0]["out_path"].name == expected, pattern
+
+
+def test_plan_split_groups_whitespace_pattern_keeps_existing_semantics(tmp_path):
+    """空白串不是空串：沿用原有 `or` 语义，仍按显式模板渲染为「未命名」。"""
+    rows = [sheet_row(volume_no="V1", file_no="F1", page_spec="1", title="题一")]
+    groups = plan_split_groups([], {"rows": rows, "name_pattern": " "}, tmp_path, 1)
+    assert groups[0]["out_path"].name == "未命名.pdf"
+
+
+def test_plan_split_groups_empty_file_no_falls_back_to_unnamed(tmp_path):
+    rows = [sheet_row(volume_no="V1", file_no="", page_spec="1", title="题一"),
+            sheet_row(volume_no="V1", file_no="  ", page_spec="2", title="题二")]
+    groups = plan_split_groups([], {"rows": rows}, tmp_path, 2)
+    assert [g["name"] for g in groups] == ["未命名", "未命名"]
+    # 基准路径相同（预览协议不预分配后缀）；真跑去重由 _dedup_target 负责
+    assert groups[0]["out_path"] == groups[1]["out_path"] == tmp_path / "V1" / "未命名.pdf"
 
 
 def test_plan_split_groups_flat_layout(tmp_path):
     rows = [sheet_row(volume_no="V1", file_no="F1", page_spec="1", title="题一")]
     groups = plan_split_groups([], {"rows": rows, "keep_structure": False}, tmp_path, 1)
-    assert groups[0]["out_path"] == tmp_path / "题一.pdf"
+    assert groups[0]["out_path"] == tmp_path / "F1.pdf"
 
 
 def test_plan_split_groups_prefix_folders(tmp_path):
     rows = [sheet_row(volume_no="V1", file_no="F1", page_spec="1", title="题一")]
     groups = plan_split_groups([], {"rows": rows, "prefix_folders": True,
                                    "connect_char": "-"}, tmp_path, 1)
-    assert groups[0]["name"] == "V1-题一"
+    assert groups[0]["name"] == "V1-F1"
 
 
 def test_plan_split_groups_name_pattern_and_format(tmp_path):
@@ -356,9 +397,39 @@ def test_preview_split_merge_groups(tree, tmp_path):
     res = Pipeline().preview("split_merge", {"output_dir": str(out), "rows": rows},
                              entries_of(tree), source_folder=str(tree))
     assert res["total_groups"] == 2
-    assert res["groups"][0]["name"] == "题一"
+    assert res["groups"][0]["name"] == "F1"
     assert res["groups"][1]["pages"] == 2
+    assert res["groups"][0]["out_path"].endswith(str(Path("V1") / "F1.pdf"))
+
+
+def test_preview_split_merge_explicit_title_pattern(tmp_path, sample_png):
+    """显式 {title} 仍按题名预览：缺省值变化不迁移显式模板。"""
+    out = tmp_path / "out"
+    rows = [sheet_row(volume_no="V1", file_no="F1", page_spec="1", title="题一")]
+    res = Pipeline().preview(
+        "split_merge",
+        {"output_dir": str(out), "rows": rows, "name_pattern": "{title}"},
+        [("a.png", sample_png)], source_folder=str(sample_png.parent),
+    )
+    assert res["groups"][0]["name"] == "题一"
     assert res["groups"][0]["out_path"].endswith(str(Path("V1") / "题一.pdf"))
+
+
+def test_preview_split_merge_warns_on_duplicate_unnamed(tmp_path, sample_png, sample_png2):
+    """缺省模板下两件件号为空 → 基准名都是「未命名」，预览只告警、不预分配后缀也不写盘。"""
+    out = tmp_path / "out"
+    out.mkdir()
+    rows = [sheet_row(volume_no="V1", file_no="", page_spec="1", title="题一"),
+            sheet_row(volume_no="V1", file_no="", page_spec="2", title="题二")]
+    res = Pipeline().preview(
+        "split_merge", {"output_dir": str(out), "rows": rows},
+        [("a.png", sample_png), ("b.png", sample_png2)], source_folder=str(tmp_path),
+    )
+    names = [g["name"] for g in res["groups"]]
+    assert names == ["未命名", "未命名"]
+    assert len({g["out_path"] for g in res["groups"]}) == 1
+    assert any("输出重名" in w for w in res["warnings"]), res["warnings"]
+    assert list(out.iterdir()) == []          # dry-run 不写盘
 
 
 def test_preview_split_merge_empty_rows_raises(tree, tmp_path):
