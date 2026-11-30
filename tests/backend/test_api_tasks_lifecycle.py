@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pymupdf as fitz
 import pytest
 
 from _helpers import poll, read_xlsx_grid
@@ -133,11 +134,12 @@ def test_preview_split_merge_groups(api, live, tmp_path, sample_png):
     assert r.status_code == 200
     data = r.json()
     names = [g["name"] for g in data["groups"]]
-    # 默认命名模板是 {title}（与前端 NAME_PATTERN_DEFAULT 一致）
-    assert "第一件" in names and "第二件" in names
+    # 缺省命名模板 = 件号（与前端 NAME_PATTERN_DEFAULT 一致），题名不再进文件名
+    assert names == ["F1", "F2"]
+    assert data["groups"][0]["out_path"].endswith(str(Path("V1") / "F1.pdf"))
     assert data["total_pages"] >= 4
 
-    # 显式模板：占位符按分件表列回填
+    # 显式模板：占位符按分件表列回填，不跟随缺省值迁移
     r2 = api.post(f"{live}/api/tasks/preview",
                   json={"target": "split_merge",
                         "options": {"rows": rows, "name_pattern": "{file_no}_{title}",
@@ -145,7 +147,53 @@ def test_preview_split_merge_groups(api, live, tmp_path, sample_png):
                         "source_folder": str(sample_png.parent)}, timeout=60)
     assert r2.status_code == 200, r2.text[:300]
     names2 = [g["name"] for g in r2.json()["groups"]]
-    assert "F1_第一件" in names2 and "F2_第二件" in names2
+    assert names2 == ["F1_第一件", "F2_第二件"]
+
+    # 显式 {title} 对照：历史默认值作为显式选择时仍按题名命名
+    r3 = api.post(f"{live}/api/tasks/preview",
+                  json={"target": "split_merge",
+                        "options": {"rows": rows, "name_pattern": "{title}",
+                                    "output_dir": str(tmp_path / "o3")},
+                        "source_folder": str(sample_png.parent)}, timeout=60)
+    assert r3.status_code == 200, r3.text[:300]
+    assert [g["name"] for g in r3.json()["groups"]] == ["第一件", "第二件"]
+
+
+def test_preview_then_real_run_names_match(api, live, track, make_src, tmp_path,
+                                            sample_png, sample_png2):
+    """同一隔离源 + 同一 options：先预览后真跑，实际落盘名 == 预览路径。
+
+    不核对 ``t.files[].name``（它本来就取件号，不能证明文件名模板生效），
+    而是核对真实磁盘产物名与 PDF 页数。
+    """
+    src = make_src(("a.png", sample_png), ("b.png", sample_png2))
+    out = tmp_path / "out"
+    rows = [
+        {"volume_no": "V1", "file_no": "F1", "page_spec": "1", "title": "第一件"},
+        {"volume_no": "V1", "file_no": "F2", "page_spec": "2", "title": "第二件"},
+    ]
+    options = {"rows": rows, "output_format": "pdf", "auto_rotate": False,
+               "output_dir": str(out)}
+    r = api.post(f"{live}/api/tasks/preview",
+                 json={"target": "split_merge", "options": options,
+                       "source_folder": str(src)}, timeout=60)
+    assert r.status_code == 200, r.text[:300]
+    preview_paths = [g["out_path"] for g in r.json()["groups"]]
+    assert [Path(p).name for p in preview_paths] == ["F1.pdf", "F2.pdf"]
+
+    tid = _create(api, live, track, "split_merge", options, src)
+    detail = poll(api, live, tid)
+    assert detail["status"] == "done", detail.get("error")
+    outputs = sorted(name for f in detail["files"] for name in f["outputs"])
+    assert outputs == ["F1.pdf", "F2.pdf"]
+    for p in preview_paths:
+        path = Path(p)
+        assert path.is_file(), f"预览路径 {p} 没有真实产物"
+        doc = fitz.open(str(path))
+        try:
+            assert doc.page_count == 1
+        finally:
+            doc.close()
 
 
 # ---------------------------------------------------------------- 列表 / 详情 / 日志

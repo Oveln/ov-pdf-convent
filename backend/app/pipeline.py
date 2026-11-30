@@ -413,7 +413,7 @@ def plan_split(
     )
     rows = [sheet.SheetRow.from_dict(r) for r in resolved["rows"]]
 
-    pattern = str(options.get("name_pattern") or "{title}")
+    pattern = str(options.get("name_pattern") or catalog.DEFAULT_NAME_PATTERN)
     layout = str(options.get("layout") or "by_volume")
     if not bool(options.get("keep_structure", True)):
         layout = "flat"
@@ -1265,7 +1265,7 @@ class Pipeline:
         if not bool(opts.get("keep_structure", True)):
             layout = "flat"  # 不保持结构 = 平铺
         merge_volume = bool(opts.get("merge_volume", False))
-        pattern = str(opts.get("name_pattern") or "{title}")
+        pattern = str(opts.get("name_pattern") or catalog.DEFAULT_NAME_PATTERN)
         export_catalog = bool(opts.get("export_catalog", True))
         export_meta = bool(opts.get("export_meta", False))
         prefix_folders = bool(opts.get("prefix_folders", False))

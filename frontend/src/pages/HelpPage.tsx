@@ -209,13 +209,14 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
 
             <P className="mt-2 font-medium">档号命名与输出结构</P>
             <P>
-              默认命名模板 <Code>{'{title}'}</Code>（可在「合并选项」改成
-              <Code>{'{file_no}_{title}'}</Code> 等），渲染后做文件名安全化（<Code>\ / : * ? &quot; &lt; &gt; |</Code>{' '}
-              替换为 <Code>_</Code>），再去掉空字段与多余下划线。
+              默认命名模板 <Code>{'{file_no}'}</Code>（可在「合并选项」改成
+              <Code>{'{title}'}</Code>、<Code>{'{file_no}_{title}'}</Code> 等），渲染后做文件名安全化（{' '}
+              <Code>\ / : * ? &quot; &lt; &gt; |</Code> 替换为 <Code>_</Code>），再去掉空字段与多余下划线。
+              件号为空时实际文件名为 <Code>未命名</Code>（同目录重名按需加 <Code>_2</Code> 后缀）。
             </P>
             <pre className="bg-muted/60 text-foreground/90 mb-2 overflow-auto rounded-[3px] border px-2 py-1.5 font-mono text-[11px] leading-[1.6]">
 {`out/
-  <volume_no>/<title>.pdf               每件一份双层 PDF（默认命名 {title}）
+  <volume_no>/<file_no>.pdf              每件一份双层 PDF（默认命名 {file_no}）
   <volume_no>/<volume_no>_案卷.pdf      勾选「每卷合并」时产出（带每件书签）
   _卷内目录.xlsx                        勾选「导出目录」时产出
   _分件清单.xlsx                        输出清单（始终产出）

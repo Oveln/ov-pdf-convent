@@ -45,4 +45,45 @@ export function readNumPref(key: string, fallback: number): number {
 }
 
 /** 分件合并产物命名模板默认值（与后端 catalog.DEFAULT_NAME_PATTERN 一致） */
-export const NAME_PATTERN_DEFAULT = '{title}'
+export const NAME_PATTERN_DEFAULT = '{file_no}'
+
+/** 已退役的全局命名模板键：只用于存量值一次性迁移，B 方案下不参与新作业默认值 */
+const LEGACY_NAME_PATTERN_KEY = 'name_pattern'
+/** 旧全局键的迁移版本键（与作业偏好版本 `ov.prefs_rev` 无关，迁移不 bump 后者） */
+const NAME_PATTERN_MIGRATION_KEY = 'name_pattern_migration_rev'
+/** 本轮迁移版本；>= 该值表示存量值已升级过，不再重复判断 */
+export const NAME_PATTERN_MIGRATION_REV = 1
+
+/** 历史缺省模板：旧版前后端都用过这两个值，只有精确命中才升级 */
+const LEGACY_NAME_PATTERNS: readonly string[] = ['{file_no}_{title}', '{title}']
+
+/**
+ * 历史命名模板迁移：精确命中旧默认才换成新默认，其它字符串原样返回。
+ * 纯函数 —— 不 trim、不解析占位符、不写存储、不 bump 默认版本。
+ */
+export function migrateNamePattern(value: string): string {
+  return LEGACY_NAME_PATTERNS.includes(value) ? NAME_PATTERN_DEFAULT : value
+}
+
+/**
+ * 旧全局键 `ov.name_pattern` 的一次性存量迁移（B 方案：迁移后旧键仍不参与新作业默认值）。
+ *
+ * 只改值本身与其迁移版本，不调用会 bump 的用户设置写入路径 —— 否则用户的行表 / 自定义模板
+ * 缓存会整页失效。无标记/旧版本才做历史值判断；先成功写值，再写完成标记。
+ * 返回当前有效值（键缺失时为新默认），供需要读取全局默认的调用方使用。
+ */
+export function migrateLegacyNamePatternPref(): string {
+  let current = NAME_PATTERN_DEFAULT
+  try {
+    const ls = window.localStorage
+    const raw = ls.getItem(PREFIX + LEGACY_NAME_PATTERN_KEY)
+    current = raw === null ? NAME_PATTERN_DEFAULT : migrateNamePattern(raw)
+    const rev = Number(ls.getItem(PREFIX + NAME_PATTERN_MIGRATION_KEY) ?? '0')
+    if (Number.isFinite(rev) && rev >= NAME_PATTERN_MIGRATION_REV) return current
+    if (raw !== null && current !== raw) ls.setItem(PREFIX + LEGACY_NAME_PATTERN_KEY, current)
+    ls.setItem(PREFIX + NAME_PATTERN_MIGRATION_KEY, String(NAME_PATTERN_MIGRATION_REV))
+  } catch {
+    /* 隐私模式 / 配额满：写不进去就下次再试，当前会话仍返回可用值 */
+  }
+  return current
+}

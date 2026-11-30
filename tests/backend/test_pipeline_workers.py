@@ -239,7 +239,8 @@ def test_split_merge_parallel_all_items(pipe, isolated_config, tmp_path):
     _wait(t)
     assert t.status == "done", (t.status, t.error, t.logs[-3:])
     assert all(f.status == "done" for f in t.files)
-    for vol, names in (("V1", ("通知一", "通知二")), ("V2", ("要一", "要二"))):
+    # 缺省命名模板 = 件号（catalog.DEFAULT_NAME_PATTERN）
+    for vol, names in (("V1", ("F1", "F2")), ("V2", ("F3", "F4"))):
         for name in names:
             assert (out / vol / f"{name}.pdf").is_file(), f"缺少件产物 {name}"
         assert (out / vol / f"{vol}_案卷.pdf").is_file(), f"缺少案卷合并 {vol}"
@@ -251,7 +252,7 @@ def test_split_merge_parallel_all_items(pipe, isolated_config, tmp_path):
 
 
 def test_split_merge_duplicate_titles_get_unique_paths(pipe, isolated_config, tmp_path):
-    """同卷同题名 → 输出路径在内存预解析阶段就去重，不会写到同一份。"""
+    """同卷同题名 + 显式 {title} → 输出路径在内存预解析阶段就去重，不会写到同一份。"""
     settings.set_workers(3)
     src = tmp_path / "src"
     for i in range(1, 3):
@@ -264,6 +265,7 @@ def test_split_merge_duplicate_titles_get_unique_paths(pipe, isolated_config, tm
     t = pipe.create_task(
         "split_merge",
         {"rows": rows, "output_format": "pdf", "auto_rotate": False,
+         "name_pattern": "{title}",
          "skip_existing": False, "output_dir": str(out)},
         [(f"{i:02d}.png", src / f"{i:02d}.png") for i in range(1, 3)],
         source_folder=str(src),
@@ -369,7 +371,7 @@ def test_split_merge_uses_multiple_worker_threads(pipe, isolated_config, tmp_pat
 
 
 def test_split_merge_overwrite_keeps_both_duplicates(pipe, isolated_config, tmp_path):
-    """覆盖模式 + 同批同名两件：绝不能并发写同一路径。
+    """覆盖模式 + 同批同名两件（显式 {title}）：绝不能并发写同一路径。
 
     历史缺陷：`overwrite` 分支只登记不换名，两个 job 拿到同一 target —— PDF 会共用
     同一个 `.part`，TIF 更是直接 `open(...,"wb")` 交错写同一文件。
@@ -388,6 +390,7 @@ def test_split_merge_overwrite_keeps_both_duplicates(pipe, isolated_config, tmp_
     t = pipe.create_task(
         "split_merge",
         {"rows": rows, "output_format": "pdf", "auto_rotate": False,
+         "name_pattern": "{title}",
          "overwrite": True, "skip_existing": False, "output_dir": str(out)},
         [(f"{i:02d}.png", src / f"{i:02d}.png") for i in (1, 2)],
         source_folder=str(src),
@@ -398,6 +401,126 @@ def test_split_merge_overwrite_keeps_both_duplicates(pipe, isolated_config, tmp_
     assert produced == ["同名件.pdf", "同名件_2.pdf"], f"两件必须各自成文件：{produced}"
     for name in produced:
         assert (out / "V1" / name).stat().st_size > 100, f"{name} 疑似是旧残骸/未写完"
+
+
+def test_split_merge_default_pattern_duplicate_file_no_unique_paths(
+    pipe, isolated_config, tmp_path,
+):
+    """缺省模板下同卷重复件号：串行预解析分配 _2，两件都不覆盖。"""
+    settings.set_workers(2)
+    src = tmp_path / "src"
+    for i in (1, 2):
+        _white_png(src / f"{i:02d}.png")
+    rows = [sheet_row("V1", "F1", "1", "题一"), sheet_row("V1", "F1", "2", "题二")]
+    out = tmp_path / "out"
+    t = pipe.create_task(
+        "split_merge",
+        {"rows": rows, "output_format": "pdf", "auto_rotate": False,
+         "skip_existing": False, "output_dir": str(out)},
+        [(f"{i:02d}.png", src / f"{i:02d}.png") for i in (1, 2)],
+        source_folder=str(src),
+    )
+    _wait(t)
+    assert t.status == "done", (t.status, t.error, t.logs[-3:])
+    assert all(f.status == "done" for f in t.files)
+    produced = sorted(p.name for p in (out / "V1").glob("*.pdf"))
+    assert produced == ["F1.pdf", "F1_2.pdf"]
+    assert all((out / "V1" / n).stat().st_size > 100 for n in produced)
+    assert t.archive is not None and t.archive["items"] == 2 and t.archive["pages"] == 2
+
+
+def test_split_merge_default_pattern_empty_file_no_named_unnamed(
+    pipe, isolated_config, tmp_path,
+):
+    """缺省模板 + 空件号：沿用服务端既有兜底「未命名」，两件靠 _2 去重，页数不丢。"""
+    settings.set_workers(2)
+    src = tmp_path / "src"
+    for i in (1, 2):
+        _white_png(src / f"{i:02d}.png")
+    rows = [sheet_row("V1", "", "1", "题一"), sheet_row("V1", " ", "2", "题二")]
+    out = tmp_path / "out"
+    t = pipe.create_task(
+        "split_merge",
+        {"rows": rows, "output_format": "pdf", "auto_rotate": False,
+         "skip_existing": False, "output_dir": str(out)},
+        [(f"{i:02d}.png", src / f"{i:02d}.png") for i in (1, 2)],
+        source_folder=str(src),
+    )
+    _wait(t)
+    assert t.status == "done", (t.status, t.error, t.logs[-3:])
+    assert all(f.status == "done" for f in t.files)
+    produced = sorted(p.name for p in (out / "V1").glob("*.pdf"))
+    assert produced == ["未命名.pdf", "未命名_2.pdf"]
+    assert t.archive is not None and t.archive["items"] == 2 and t.archive["pages"] == 2
+
+
+def test_split_merge_default_pattern_sanitized_collision(pipe, isolated_config, tmp_path):
+    """不同件号安全化后同名（A/B 与 A:B 都变成 A_B）：同目录仍分配不同路径。"""
+    settings.set_workers(2)
+    src = tmp_path / "src"
+    for i in (1, 2):
+        _white_png(src / f"{i:02d}.png")
+    rows = [sheet_row("V1", "A/B", "1", "题一"), sheet_row("V1", "A:B", "2", "题二")]
+    out = tmp_path / "out"
+    t = pipe.create_task(
+        "split_merge",
+        {"rows": rows, "output_format": "pdf", "auto_rotate": False,
+         "skip_existing": False, "output_dir": str(out)},
+        [(f"{i:02d}.png", src / f"{i:02d}.png") for i in (1, 2)],
+        source_folder=str(src),
+    )
+    _wait(t)
+    assert t.status == "done", (t.status, t.error, t.logs[-3:])
+    produced = sorted(p.name for p in (out / "V1").glob("*.pdf"))
+    assert produced == ["A_B.pdf", "A_B_2.pdf"]
+
+
+def test_split_merge_default_pattern_case_only_collision(pipe, isolated_config, tmp_path):
+    """件号只差大小写（ABC / abc）：Windows 同一路径 → 第二件按既有规则加 _2。"""
+    settings.set_workers(2)
+    src = tmp_path / "src"
+    for i in (1, 2):
+        _white_png(src / f"{i:02d}.png")
+    rows = [sheet_row("V1", "ABC", "1", "题一"), sheet_row("V1", "abc", "2", "题二")]
+    out = tmp_path / "out"
+    t = pipe.create_task(
+        "split_merge",
+        {"rows": rows, "output_format": "pdf", "auto_rotate": False,
+         "skip_existing": False, "output_dir": str(out)},
+        [(f"{i:02d}.png", src / f"{i:02d}.png") for i in (1, 2)],
+        source_folder=str(src),
+    )
+    _wait(t)
+    assert t.status == "done", (t.status, t.error, t.logs[-3:])
+    produced = sorted(p.name.lower() for p in (out / "V1").glob("*.pdf"))
+    assert produced == ["abc.pdf", "abc_2.pdf"]
+    assert t.archive is not None and t.archive["items"] == 2
+
+
+def test_split_merge_default_pattern_skip_existing_not_overwritten(
+    pipe, isolated_config, tmp_path,
+):
+    """缺省模板下盘上已有 F1.pdf：skip_existing 命中跳过，旧文件内容不被覆盖。"""
+    settings.set_workers(2)
+    src = tmp_path / "src"
+    for i in (1, 2):
+        _white_png(src / f"{i:02d}.png")
+    rows = [sheet_row("V1", "F1", "1", "题一"), sheet_row("V1", "F2", "2", "题二")]
+    out = tmp_path / "out"
+    (out / "V1").mkdir(parents=True, exist_ok=True)
+    (out / "V1" / "F1.pdf").write_bytes(b"old")
+    t = pipe.create_task(
+        "split_merge",
+        {"rows": rows, "output_format": "pdf", "auto_rotate": False,
+         "output_dir": str(out)},
+        [(f"{i:02d}.png", src / f"{i:02d}.png") for i in (1, 2)],
+        source_folder=str(src),
+    )
+    _wait(t)
+    assert t.status == "done", (t.status, t.error, t.logs[-3:])
+    assert [f.status for f in t.files] == ["skipped", "done"]
+    assert (out / "V1" / "F1.pdf").read_bytes() == b"old"
+    assert (out / "V1" / "F2.pdf").is_file()
 
 
 def test_direct_merge_parallel_groups(pipe, isolated_config, tmp_path):

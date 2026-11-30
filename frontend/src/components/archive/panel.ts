@@ -2,6 +2,7 @@
  * 批量合并面板的行模型（docs/对标与对齐/操作流对齐-云鼎兰台.md §4）。
  * 面板表格列：序号 | 档号 | 页号 | 状态 | 图像文件路径。
  */
+import { NAME_PATTERN_DEFAULT } from '@/components/dense/prefs'
 import type { PreviewGroup, ScanFile, ScanFolder } from '@/lib/types'
 import { MERGE_STATUS_LABELS } from '@/lib/types'
 
@@ -158,8 +159,8 @@ export function directRows(folders: ScanFolder[], o: RowOpts): PanelRow[] {
 
 /** 分件合并：分件表一行 = 一份产物（output_format=tif 时为 .tif） */
 export function sheetRows(rows: EditableRow[], files: ScanFile[], o: RowOpts): PanelRow[] {
-  // 与后端缺省一致（默认 {title}）
-  const pattern = o.namePattern?.trim() || '{title}'
+  // 与后端缺省一致（catalog.DEFAULT_NAME_PATTERN = 仅件号）
+  const pattern = o.namePattern?.trim() || NAME_PATTERN_DEFAULT
   return rows.map((r, i) => {
     // 页流定位优先用全局页号 g_start/g_end（服务端回填或本地按卷 offset 换算）：
     // 卷内 start/end 是「本卷第几张」，拿它当扁平页流下标会把后面的卷全部错位。

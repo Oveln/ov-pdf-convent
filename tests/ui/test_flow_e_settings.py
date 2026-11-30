@@ -69,8 +69,8 @@ def test_e1(app: L.App) -> None:
 
 
 @L.case('E2', '默认参数写入 localStorage 并在刷新后保留',
-       steps='改 DPI=200、质量=70、命名模板={volume_no}-{file_no} → F5 刷新 → 回设置页读值',
-       expect='刷新后三项仍是新值；localStorage 里 ov.dpi=200 / ov.jpeg_quality=70 / ov.name_pattern 已更新')
+       steps='改 DPI=200、质量=70 → F5 刷新 → 回设置页读值',
+       expect='刷新后两项仍是新值；localStorage 里 ov.dpi=200 / ov.jpeg_quality=70；设置页仍无命名模板项')
 def test_e2(app: L.App) -> None:
     page = app.page
     dpi = _input(page, '默认 DPI')
@@ -108,33 +108,66 @@ def test_e3(app: L.App) -> None:
     app.shot('e3-invalid-dpi')
 
 
-@L.case('E5', '作业组织选项只在合并页设置',
-        steps='写入旧全局默认后新建分件作业，修改命名与每卷合并并切页返回',
-        expect='旧默认不再影响新作业，作业自身选项仍可调整并保留')
+@L.case('E5', '作业组织选项只在合并页设置（旧全局模板只做一次性迁移）',
+        steps='写入旧全局默认 {file_no}_{title} 与旧布局/每卷合并键 → 刷新 → 分件页读默认与 localStorage；'
+              '再改成 {volume_no}-{file_no} 切页返回；最后写非默认全局值刷新',
+        expect='新作业默认 {file_no}；ov.name_pattern 一次性升级为 {file_no} 且写入迁移版本；'
+               '旧布局/每卷合并键原样保留且不影响作业；自定义值切页返回仍保留；其它全局值原样保留')
 def test_e5(app: L.App) -> None:
     page = app.page
-    page.evaluate("localStorage.setItem('ov.name_pattern','obsolete');localStorage.setItem('ov.layout','flat');localStorage.setItem('ov.merge_volume','1');sessionStorage.clear()")
+    page.evaluate("""() => {
+        localStorage.setItem('ov.name_pattern', '{file_no}_{title}');
+        localStorage.setItem('ov.layout', 'flat');
+        localStorage.setItem('ov.merge_volume', '1');
+        localStorage.removeItem('ov.name_pattern_migration_rev');
+        sessionStorage.clear();
+    }""")
     page.reload(wait_until='networkidle')
     app.nav('split')
     L.button(page, '分件合并').click()
     L.open_section(page, '合并选项')
     name = page.locator('main input[title^="支持占位"]').first
-    expect(name).to_have_value('{title}')
+    expect(name).to_have_value('{file_no}')
     merged = page.locator('main label', has_text='每卷合并').locator('input[type=checkbox]').first
     expect(merged).not_to_be_checked()
-    name.fill('{file_no}')
+    page.wait_for_timeout(400)
+    ls = page.evaluate("""() => ({
+        pattern: localStorage.getItem('ov.name_pattern'),
+        rev: localStorage.getItem('ov.name_pattern_migration_rev'),
+        layout: localStorage.getItem('ov.layout'),
+        merge: localStorage.getItem('ov.merge_volume'),
+    })""")
+    L.eq(ls['pattern'], '{file_no}', '旧全局默认一次性升级')
+    L.eq(ls['rev'], '1', '全局迁移版本')
+    L.eq(ls['layout'], 'flat', '已退役的旧布局键原样保留')
+    L.eq(ls['merge'], '1', '已退役的旧每卷合并键原样保留')
+
+    # 自定义模板（不同于新默认）仍可调整并保留
+    name.fill('{volume_no}-{file_no}')
     merged.check()
     app.nav('settings')
     app.nav('split')
     L.open_section(page, '合并选项')
-    expect(name).to_have_value('{file_no}')
+    expect(name).to_have_value('{volume_no}-{file_no}')
     expect(merged).to_be_checked()
+
+    # 迁移版本已存在：刷新后把全局值换成非历史默认的字符串应原样保留、不 trim、不改写
+    page.evaluate("""() => {
+        localStorage.setItem('ov.name_pattern', ' 前缀_{title} ');
+        localStorage.removeItem('ov.name_pattern_migration_rev');
+    }""")
+    page.reload(wait_until='networkidle')
+    page.wait_for_timeout(400)
+    L.eq(page.evaluate("() => localStorage.getItem('ov.name_pattern')"),
+         ' 前缀_{title} ', '其它全局值原样保留（不 trim）')
+    L.eq(page.evaluate("() => localStorage.getItem('ov.name_pattern_migration_rev')"),
+         '1', '迁移完成标记')
     app.shot('e5-job-options')
 
 
 @L.case('E4', '恢复默认值',
        steps='点「恢复默认」→ 读 toast 与各控件值',
-       expect='toast「默认值已恢复」；DPI=300、质量=80、命名模板={title}、布局=按案卷、每卷合并不勾选')
+       expect='toast「默认值已恢复」；DPI=300、质量=80（命名模板已不在此页设置）')
 def test_e4(app: L.App) -> None:
     page = app.page
     app.nav('settings')
