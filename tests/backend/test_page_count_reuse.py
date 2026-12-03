@@ -353,8 +353,10 @@ def _terminal_seen(events: list[dict], timeout: float = 15.0) -> bool:
 
 
 def test_scan_endpoint_defer_batches_scan_progress(src_dir, page_calls, monkeypatch):
-    """/api/scan defer_pages：响应零开文件；scan_progress 分批（每批 ≤64）推送，
-    最后一批 ``files: []`` 为终态（F1）。"""
+    """/api/scan defer_pages：响应零开文件；scan_progress 按批（``_PAGE_FILL_BATCH``）
+    推送，最后一批 ``files: []`` 为终态（F1）。审核 Minor④ 回归：旧断言
+    ``len≤64`` 只有 2 个待数页文件时恒真——这里把批常量注入成 1、给足 3 个
+    PDF/TIFF，断言「确实分了 3 批、每批恰 1 个文件」。"""
     events: list[dict] = []
     monkeypatch.setattr(routes.bus, "publish",
                         lambda type_, data: events.append(data))
@@ -363,22 +365,28 @@ def test_scan_endpoint_defer_batches_scan_progress(src_dir, page_calls, monkeypa
     real_count = fs._count_pages
     monkeypatch.setattr(fs, "_count_pages",
                         lambda paths: (gate.wait(10), real_count(paths))[1])
+    _make_pdf(src_dir / "extra.pdf", 1)              # 第 3 个待数页文件
+    monkeypatch.setattr(routes, "_PAGE_FILL_BATCH", 1)   # 每文件一批
     resp = routes.scan_folder_endpoint(
         {"folder": str(src_dir), "recursive": True, "defer_pages": True})
-    assert resp["pages_pending"] is True and resp["pending_count"] == 2
+    assert resp["pages_pending"] is True and resp["pending_count"] == 3
     by_name = {f["name"]: f for f in resp["files"]}
-    assert by_name[_PDF]["pages"] is None and by_name[_TIFF]["pages"] is None
+    assert (by_name[_PDF]["pages"], by_name[_TIFF]["pages"],
+            by_name["extra.pdf"]["pages"]) == (None, None, None)
     assert by_name["img.png"]["pages"] == 1          # 纯图像立即可用
     assert page_calls == []                          # 线程被卡住：响应时还没数页
     gate.set()
 
     assert _terminal_seen(events), f"终态事件没到：{events}"
     batches = [e for e in events if e["files"]]
-    assert batches, "没有任何批次事件"
-    assert all(len(b["files"]) <= 64 for b in batches)
+    assert len(batches) == 3, f"批常量=1 时应正好 3 批：{events}"
+    assert all(len(b["files"]) == 1 for b in batches)
+    assert {b["files"][0]["path"] for b in batches} == {
+        str(src_dir / _PDF), str(src_dir / _TIFF), str(src_dir / "extra.pdf")}
     assert all(b["folder"] == str(src_dir.resolve()) for b in batches)
     # 页数确实被补上了（每个 PDF/TIFF 恰好数一次）
-    assert sorted(page_calls) == [str(src_dir / _PDF), str(src_dir / _TIFF)]
+    assert sorted(page_calls) == [str(src_dir / _PDF), str(src_dir / "extra.pdf"),
+                                  str(src_dir / _TIFF)]
 
 
 def test_spawn_page_fill_merges_new_files_into_running_thread(src_dir, page_calls,
@@ -416,6 +424,59 @@ def test_spawn_page_fill_merges_new_files_into_running_thread(src_dir, page_call
     by_name = {f["name"]: f for f in scan2["files"]}
     assert by_name["new.pdf"]["pages"] == 1
     assert by_name[_PDF]["pages"] == 3               # scan2 的文件 dict 也在队列里被回填
+
+
+def test_spawn_page_fill_no_merge_into_dying_thread(src_dir, page_calls, monkeypatch):
+    """审核 Minor① 回归（609fa97 复现路径）：终态判定/弹出标记与并入必须同锁。
+
+    旧实现的窗口：线程取完队列 → break → 终态发布（bus.publish 内阻塞）
+    → finally 弹标记，全程无锁；此时第二次扫描把新文件并进濒死队列后直接
+    return，新文件永远 pages=None（终态一到前端按非 null 求和 → 总页数偏
+    小）。这里在**终态事件**的发布里阻塞（此时旧实现还握着「还活着」标记
+    却已不再取队列），窗口内并发并入新 PDF，断言它仍被数到页。
+    """
+    events: list[dict] = []
+    real_publish = routes.bus.publish
+    entered = threading.Event()
+    gate = threading.Event()
+
+    def gated_publish(type_, data):
+        if type_ == "scan_progress" and data.get("files") == [] and not entered.is_set():
+            # 终态事件：队列已空、线程即将退出 —— 旧实现从 break 到 finally
+            # 弹标记之间无锁，并发扫描会并进濒死队列
+            entered.set()
+            gate.wait(10)
+        events.append({"type": type_, **data})
+        return real_publish(type_, data)
+
+    monkeypatch.setattr(routes.bus, "publish", gated_publish)
+    scan1 = fs.scan_folder(src_dir, defer_pages=True)
+    routes._spawn_page_fill(scan1, fs)
+    assert entered.wait(5), "补页线程没发终态（没卡到终态发布的窗口）"
+
+    # 线程阻塞在终态发布里：目录新增 PDF，第二次扫描并入
+    _make_pdf(src_dir / "new.pdf", 1)
+    scan2 = fs.scan_folder(src_dir, defer_pages=True)
+    routes._spawn_page_fill(scan2, fs)
+    gate.set()
+
+    assert _terminal_seen(events), f"终态事件没到：{events}"
+    # 新文件在窗口内并入，仍被数到页（旧实现：永远数不到）
+    assert page_calls.count(str(src_dir / "new.pdf")) == 1
+    by_name = {f["name"]: f for f in scan2["files"]}
+    assert by_name["new.pdf"]["pages"] == 1
+    # 终态语义：新文件的 done 事件之后必须还有一次终态（并入它的线程负责收尾；
+    # 旧实现根本没有这个 done 事件）
+    new_done_idx = next(i for i, e in enumerate(events)
+                        if any(f["path"].endswith("new.pdf") for f in e.get("files", [])))
+    assert any(e.get("files") == [] for e in events[new_done_idx + 1:]), \
+        f"新文件页数到达后没有终态收尾：{events}"
+    # 线程退出后不留「还活着」标记（泄漏会让后续请求永远并入死队列）
+    folder_key = str(src_dir.resolve())
+    deadline = time.time() + 5
+    while time.time() < deadline and folder_key in routes._page_fill_active:
+        time.sleep(0.02)
+    assert folder_key not in routes._page_fill_active
 
 
 def test_create_task_endpoint_with_snapshot_route(src_dir, page_calls, monkeypatch,
