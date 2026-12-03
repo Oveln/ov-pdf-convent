@@ -211,8 +211,8 @@ def test_text_score_ignores_empty_text():
 def test_align_score_left_aligned_boxes_score_positive():
     """实测极性：左缘整齐（std=0）、右缘参差 → ``std(右) − std(左) > 0``。
 
-    注意：``orient.align_score`` 的 docstring 写的是「正立 → 该值为负」，与实现和
-    实测相反；``pipeline._orient_frame`` 又按 docstring 取了 ``min`` —— 见
+    ``orient.align_score`` 的 docstring 与实现、实测一致（正立 → 值为正）；
+    ``pipeline._orient_frame`` 取**更大**的那个候选 —— 见
     ``test_core_pipeline_pure.py::test_orient_frame_picks_upright_candidate``（P1）。
     """
     left_aligned = [

@@ -110,16 +110,33 @@ def make_image(size: tuple[int, int] = (60, 40), color: Any = "white",
 
 
 def text_page_image(lines: int = 8, size: tuple[int, int] = (600, 800)) -> Image.Image:
-    """画若干「横排文字行」（黑条），用于方向判定的确定性输入。"""
+    """画若干「横排文字行」，用于方向判定的确定性输入。
+
+    每行画**成串、宽度参差的短条**（模拟词），而不是整行通条：整行通条在 x 方向
+    只有一条实心带，两个方向的条带厚度变异系数都是 0，判向预筛
+    （``orient.band_thickness_cv``）分不出正立与侧躺 —— 唯一的区分来自「行厚一致、
+    字宽参差」的不对称，所以 x 方向必须有参差的条带。
+    """
     from PIL import ImageDraw
 
     img = Image.new("RGB", size, "white")
     d = ImageDraw.Draw(img)
     top = size[1] // 10
     gap = size[1] // (lines + 3)
+    bar_h = max(6, gap // 4)
+    # 确定性「词宽」序列（相对页宽的比例），行内循环取用 → x 方向条带厚度参差
+    fracs = (0.09, 0.035, 0.13, 0.055, 0.16, 0.025, 0.11, 0.06)
+    sep = max(2, size[0] // 50)
+    left, right = size[0] // 10, size[0] * 9 // 10
     for i in range(lines):
         y = top + i * gap
-        d.rectangle([size[0] // 10, y, size[0] * 9 // 10, y + max(6, gap // 4)], fill="black")
+        x = left
+        k = 0
+        while x < right:
+            w = min(max(3, int(size[0] * fracs[k % len(fracs)])), right - x)
+            d.rectangle([x, y, x + w - 1, y + bar_h - 1], fill="black")
+            x += w + sep
+            k += 1
     return img
 
 

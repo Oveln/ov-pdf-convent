@@ -9,10 +9,13 @@
 文件一致，文字层再由 :func:`unrotate_point` 映射回原位、并写成旋转文本（见
 ``core/searchable.py``）。
 
-2. **低成本层**（纯 numpy，5~20 ms）：:func:`looks_sideways` —— 用「空白行列比」判
-   文字是横排还是竖排。文档页横排时，行方向有大量整行空白（行间距 + 上下页边距），
-   列方向只有左右页边距；侧躺页正好相反。**极端长宽比的长卷不参与判定**，避免把
-   总平面图这类超宽幅页转错。
+2. **低成本层**（纯 numpy，几~几十 ms）：:func:`looks_sideways` —— 预筛「文字是否
+   侧躺」。判据是 :func:`band_thickness_cv`：把墨迹按行/列投影，高于阈值的连续段
+   算一条「条带」，取各条带厚度的变异系数（std/mean）。中文档案版式里行间空白 ≈
+   字间空白，墨迹在两个方向都是近似均匀的网格，空白比/投影对比度都分不出正立与
+   侧躺；唯一实测有效的几何不对称是「正立页文本行厚度一致（CV_y 小）、字宽参差
+   （CV_x 大），侧躺页正好相反」（真字体渲染 4 字体 × 3 版式 × 2 角度实测分离
+   3~20 倍）。**极端长宽比的长卷不参与判定**，避免把总平面图这类超宽幅页转错。
 
 3. **判据层**（一次小图 OCR）：投影只是预筛，窄栏排版的正常页也会「列空白多」。
    真判据是 OCR 框的形态：横排文字框扁而宽（h/w ≈ 0.1、竖排占比 0），侧躺文字框
@@ -37,11 +40,19 @@ DETECT_SIDE = 1000
 MAX_ASPECT = 8.0
 #: 墨迹阈值（灰度 < 该值算墨迹）
 INK_THRESHOLD = 180
-#: 一行/一列里墨迹像素占比低于此值算「空白」
+#: 一行/一列里墨迹像素占比低于此值算「空白」（进日志/证据，不参与判定）
 BLANK_RATIO = 0.02
-#: 空白比要领先对手多少倍才进入「疑似侧躺」（只是预筛，宁滥勿缺：
-#: 真判据是下一步 OCR 框的竖排占比，误报只会多花一次小图 OCR）
-SIDEWAYS_MARGIN = 1.25
+#: 条带厚度的变异系数比值线：``cv_x < cv_y * 该值`` 才算「疑似侧躺」
+CV_SIDEWAYS_RATIO = 0.85
+#: 投影轮廓高于该墨迹占比才算「有条带」（那一行/列有字）
+BAND_PROFILE_THRESHOLD = 0.012
+#: 投影里厚度小于该像素数的连续段不算条带（毛边/噪点）
+BAND_MIN_THICKNESS = 3
+#: 两个方向的条带数**都**少于该值 → 整页没有可判的行/列结构，不判
+#: （只要求单方向会误伤「字距均匀、列向条带少」的真实侧躺页）
+MIN_BANDS = 6
+#: 算 CV 用的缩略图长边（比 DETECT_SIDE 略大，条带结构更完整）
+CV_DETECT_SIDE = 1200
 #: 判定所需最少墨迹覆盖率（整页几乎没有字的页不判）
 MIN_INK = 0.005
 #: OCR 层面的最少行数 / 竖排框占比
@@ -88,10 +99,48 @@ def _ink_mask(img: Image.Image) -> np.ndarray:
     return (gray < INK_THRESHOLD).astype(np.float32)
 
 
-def looks_sideways(img: Image.Image) -> tuple[bool, dict]:
-    """纯投影判定「文字是否竖排」。返回 ``(是否侧躺, 证据)``。
+def _band_runs(on: np.ndarray) -> np.ndarray:
+    """布尔投影轮廓 → 连续 True 段的长度数组（向量化，比逐元素循环快一个量级）。"""
+    padded = np.concatenate(([False], on.astype(bool), [False]))
+    edges = np.flatnonzero(np.diff(padded.astype(np.int8)))
+    return (edges[1::2] - edges[0::2]).astype(np.float32)
 
-    证据里带 ``row_blank`` / ``col_blank`` / ``aspect``，写进日志便于复现。
+
+def _bands(ink: np.ndarray, axis: int) -> np.ndarray:
+    """沿 ``axis`` 方向投影，取「墨迹条带」的厚度数组（过滤掉噪点段）。"""
+    prof = ink.mean(axis=axis)
+    runs = _band_runs(prof > BAND_PROFILE_THRESHOLD)
+    return runs[runs >= BAND_MIN_THICKNESS]
+
+
+def _band_cv(w: np.ndarray) -> float:
+    """条带厚度的变异系数（std/mean）；没有有效条带时给一个大哨兵值。"""
+    if w.size == 0 or float(w.mean()) == 0.0:
+        return 9.0
+    return float(w.std() / w.mean())
+
+
+def band_thickness_cv(img: Image.Image) -> tuple[float, float]:
+    """返回 ``(cv_y, cv_x)``：行 / 列方向「墨迹条带」厚度的变异系数。
+
+    中文档案版式里行间空白 ≈ 字间空白（墨迹在两方向都是近似均匀的网格），
+    空白比/投影对比度都分不出正立与侧躺；唯一实测有效的几何判据是**条带
+    厚度的参差度**：正立页文本行厚度一致（cv_y 小）、字宽参差（cv_x 大），
+    侧躺页正好相反。真字体渲染 4 字体 × 3 版式 × 2 角度实测分离 3~20 倍。
+    """
+    small = downscale(img, CV_DETECT_SIDE)
+    ink = _ink_mask(small)
+    hw = _bands(ink, 1)   # 沿 y 切：文本行的厚度
+    vw = _bands(ink, 0)   # 沿 x 切：字/词块的厚度
+    return _band_cv(hw), _band_cv(vw)
+
+
+def looks_sideways(img: Image.Image) -> tuple[bool, dict]:
+    """纯投影预筛「页面是否侧躺」。返回 ``(是否侧躺, 证据)``。
+
+    判据是 :func:`band_thickness_cv` 的条带厚度不对称（正立页行厚一致、
+    字宽参差，侧躺页相反）；两个方向的条带数都太少的页证据不足，不判。
+    证据里带 ``row_blank`` / ``col_blank`` / ``cv_y`` / ``cv_x``，写进日志便于复现。
     """
     w, h = img.size
     if w < 32 or h < 32:
@@ -99,7 +148,7 @@ def looks_sideways(img: Image.Image) -> tuple[bool, dict]:
     aspect = max(w, h) / float(min(w, h) or 1)
     if aspect > MAX_ASPECT:
         return False, {"skip": f"aspect={aspect:.1f}"}
-    small = downscale(img)
+    small = downscale(img, CV_DETECT_SIDE)
     ink = _ink_mask(small)
     if float(ink.mean()) < MIN_INK:
         return False, {"skip": "blank-page"}
@@ -107,9 +156,21 @@ def looks_sideways(img: Image.Image) -> tuple[bool, dict]:
     cols = ink.mean(axis=0)   # 每列墨迹占比
     row_blank = float((rows < BLANK_RATIO).mean())
     col_blank = float((cols < BLANK_RATIO).mean())
+    hw = _bands(ink, 1)
+    vw = _bands(ink, 0)
+    cv_y, cv_x = _band_cv(hw), _band_cv(vw)
+    # 只在「两个方向条带都太少」时不判：整页连 6 条行/列结构都没有的页，
+    # OCR 层的 MIN_BOXES 也过不了，提前放弃。不能要求**两个方向都** ≥MIN_BANDS：
+    # 字距均匀的真实侧躺页列向条带会很少（实测 msyh 32px 正文列条带只有 4 条），
+    # 一刀切会把真侧躺页漏掉（漏判 = 静默不转正，比误报贵得多）。
+    thin = hw.size < MIN_BANDS and vw.size < MIN_BANDS
+    sideways = (not thin and cv_x < cv_y * CV_SIDEWAYS_RATIO)
     ev = {"row_blank": round(row_blank, 3), "col_blank": round(col_blank, 3),
+          "cv_y": round(cv_y, 3), "cv_x": round(cv_x, 3),
+          "bands_y": int(hw.size), "bands_x": int(vw.size),
           "aspect": round(aspect, 1), "px": small.size}
-    sideways = col_blank > row_blank * SIDEWAYS_MARGIN and col_blank >= 0.10
+    if thin:
+        ev["skip"] = "too-few-bands"
     ev["sideways"] = sideways
     return sideways, ev
 
