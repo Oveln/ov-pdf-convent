@@ -120,6 +120,17 @@ def _band_cv(w: np.ndarray) -> float:
     return float(w.std() / w.mean())
 
 
+def _cv_pair(ink: np.ndarray) -> tuple[float, float]:
+    """返回 ``(cv_y, cv_x)``：行 / 列方向「墨迹条带」厚度的变异系数。
+
+    :func:`band_thickness_cv` 与 :func:`looks_sideways` 共用，避免两处内联同一套
+    投影→条带→CV 计算（改判据时只改这里）。
+    """
+    hw = _bands(ink, 1)   # 沿 y 切：文本行的厚度
+    vw = _bands(ink, 0)   # 沿 x 切：字/词块的厚度
+    return _band_cv(hw), _band_cv(vw)
+
+
 def band_thickness_cv(img: Image.Image) -> tuple[float, float]:
     """返回 ``(cv_y, cv_x)``：行 / 列方向「墨迹条带」厚度的变异系数。
 
@@ -130,9 +141,7 @@ def band_thickness_cv(img: Image.Image) -> tuple[float, float]:
     """
     small = downscale(img, CV_DETECT_SIDE)
     ink = _ink_mask(small)
-    hw = _bands(ink, 1)   # 沿 y 切：文本行的厚度
-    vw = _bands(ink, 0)   # 沿 x 切：字/词块的厚度
-    return _band_cv(hw), _band_cv(vw)
+    return _cv_pair(ink)
 
 
 def looks_sideways(img: Image.Image) -> tuple[bool, dict]:
@@ -158,10 +167,10 @@ def looks_sideways(img: Image.Image) -> tuple[bool, dict]:
     col_blank = float((cols < BLANK_RATIO).mean())
     hw = _bands(ink, 1)
     vw = _bands(ink, 0)
-    cv_y, cv_x = _band_cv(hw), _band_cv(vw)
+    cv_y, cv_x = _cv_pair(ink)
     # 只在「两个方向条带都太少」时不判：整页连 6 条行/列结构都没有的页，
     # OCR 层的 MIN_BOXES 也过不了，提前放弃。不能要求**两个方向都** ≥MIN_BANDS：
-    # 字距均匀的真实侧躺页列向条带会很少（实测 msyh 32px 正文列条带只有 4 条），
+    # 字距均匀的真实侧躺页列向条带会很少（实测 msyh 32px 正文列条带只有 4~6 条），
     # 一刀切会把真侧躺页漏掉（漏判 = 静默不转正，比误报贵得多）。
     thin = hw.size < MIN_BANDS and vw.size < MIN_BANDS
     sideways = (not thin and cv_x < cv_y * CV_SIDEWAYS_RATIO)

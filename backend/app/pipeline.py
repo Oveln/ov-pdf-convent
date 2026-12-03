@@ -2040,8 +2040,9 @@ class Pipeline:
         流式组装器（:func:`app.core.searchable.build_searchable_pdf_iter`）去把
         文字层转正后映射回原图真实位置。
 
-        两级判定（见 :mod:`app.core.orient`）：先看空白行/列比（纯 numpy，几毫秒），
-        可疑时再拿缩略图试转 90/270 各跑一次 OCR，取识别质量高的角度 —— 90 与 270
+        两级判定（见 :mod:`app.core.orient`）：先看**条带厚度变异系数**
+        （:func:`app.core.orient.looks_sideways`，纯 numpy，几毫秒），可疑时再拿
+        缩略图试转 90/270 各跑一次 OCR，取识别质量高的角度 —— 90 与 270
         只靠投影分不出来，必须让 OCR 投票。``options["auto_rotate"]`` 默认开。
         """
         deg_manual = 0
@@ -2085,6 +2086,7 @@ class Pipeline:
             _log(t, "info",
                  f"侧躺转正 {best_deg}°（竖排框 {orient.vertical_ratio(base_lines):.2f}，"
                  f"空白列比 {ev['col_blank']} / 行比 {ev['row_blank']}，"
+                 f"cv_y {ev['cv_y']} / cv_x {ev['cv_x']}，"
                  f"识别分 {[round(c[1], 3) for c in cands]}，行数 {[c[3] for c in cands]}）")
         return frame, best_deg
 

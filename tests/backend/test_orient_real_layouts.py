@@ -62,8 +62,9 @@ def test_band_thickness_cv_prefilter_budget():
 def test_looks_sideways_skips_structureless_page():
     """两个方向条带都太少（MIN_BANDS）→ 无结构不判（证据带 skip 原因）。
 
-    用「两横两竖」的矩形框：行/列方向各只有 2 条条带，任何角度都
-    凑不齐判据所需的行结构，必须不判（这类页 OCR 层也过不了 MIN_BOXES）。
+    用空心矩形框：竖边把行投影连成一片、横边把列投影连成一片，
+    行/列方向各只有 1 条条带，任何角度都凑不齐判据所需的行结构，
+    必须不判（这类页 OCR 层也过不了 MIN_BOXES）。
     """
     from PIL import Image, ImageDraw
 
