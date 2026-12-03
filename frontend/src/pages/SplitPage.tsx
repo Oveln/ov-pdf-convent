@@ -12,6 +12,7 @@ import {
   Plus,
   RefreshCw,
   Scissors,
+  SlidersHorizontal,
   Trash,
   Upload,
 } from 'lucide-react'
@@ -19,11 +20,16 @@ import { toast } from 'sonner'
 
 import { FolderBar } from '@/components/archive/FolderBar'
 import { GroupTable } from '@/components/archive/GroupTable'
-import { MergeOptionsBar } from '@/components/archive/MergeOptions'
+import { MergeParamsDialog } from '@/components/archive/MergeParamsDialog'
+import type { SplitExtra } from '@/components/archive/MergeParamsDialog'
 import { SheetSummary } from '@/components/archive/SheetSummary'
 import { SheetTable } from '@/components/archive/SheetTable'
-import { SplitSheetOptions } from '@/components/archive/SplitSheetOptions'
-import type { SplitExtra } from '@/components/archive/SplitSheetOptions'
+import {
+  orientationFrom,
+  orientationLabel,
+  sameNameFrom,
+  sameNameLabel,
+} from '@/lib/orientation'
 import { TEMPLATE_COLUMNS } from '@/lib/types'
 import type { EditableRow, FocusCell, SheetField, VolumePages } from '@/components/archive/model'
 import {
@@ -80,7 +86,9 @@ type Mode = 'direct' | 'split'
 
 /** 与设置页无关的固定默认值 */
 const BASE_OPT: MergeOptions = {
-  auto_rotate: true,
+  // 页面方向默认「不转」（设计 §12/§12.1）：auto_rotate=false + rotate_deg=0。
+  // 图纸类扫描件开自动转正可能误判，需要时在「参数」对话框里手动选。
+  auto_rotate: false,
   rotate_deg: 0,
   keep_structure: true,
   prefix_folders: false,
@@ -192,8 +200,8 @@ export function SplitPage({
   const [submitting, setSubmitting] = useState(false)
   const [preview, setPreview] = useState<PreviewResult | null>(null)
   const [previewing, setPreviewing] = useState(false)
-  /** 合并选项默认收起：把版面让给合并清单，需要改参数时再展开 */
-  const [optOpen, setOptOpen] = useState<boolean>(() => cached?.optOpen === true)
+  /** 合并参数对话框：所有合并选项收进对话框，页面常驻区只留摘要与「参数」入口 */
+  const [paramsOpen, setParamsOpen] = useState(false)
   const [confirmStop, setConfirmStop] = useState(false)
 
   /* ---------------- refs ---------------- */
@@ -229,7 +237,6 @@ export function SplitPage({
         extra,
         opt,
         taskId,
-        optOpen,
         sheetOpen,
         namePatternMigrationRev: NAME_PATTERN_MIGRATION_REV,
       },
@@ -239,12 +246,11 @@ export function SplitPage({
         'rows',
         'extra',
         'opt',
-        'optOpen',
         'sheetOpen',
         'namePatternMigrationRev',
       ],
     )
-  }, [mode, srcFolder, scan, rows, extra, opt, taskId, optOpen, sheetOpen])
+  }, [mode, srcFolder, scan, rows, extra, opt, taskId, sheetOpen])
 
   // 旧全局键 ov.name_pattern 的存量值一次性升级。B 方案下该键仍不参与新作业默认值，
   // 这里只做迁移（不 bump 偏好版本，避免用户的行表 / 自定义模板缓存整页失效）。
@@ -900,20 +906,21 @@ export function SplitPage({
     [validation, localStats],
   )
 
-  /** 选项区收起时，段头摘要要让用户不用展开就知道当前参数 */
+  /** 参数摘要：不用打开对话框就知道当前参数（输出 / 方向 / 同名 / 命名等关键项） */
   const optSummary = useMemo(() => {
-    const parts: string[] = [OUTPUT_FORMAT_LABELS[opt.output_format]]
-    if (mode === 'split') {
-      parts.push(extra.layout === 'by_volume' ? '按案卷分目录' : '平铺')
-      parts.push(`命名 ${extra.namePattern.trim() || NAME_PATTERN_DEFAULT}`)
-    } else {
+    const parts: string[] = [
+      OUTPUT_FORMAT_LABELS[opt.output_format],
+      `${opt.dpi || 300} DPI · 质量 ${opt.jpeg_quality || 80}`,
+      orientationLabel(orientationFrom(opt.auto_rotate, opt.rotate_deg)),
+      sameNameLabel(sameNameFrom(opt.skip_existing, opt.overwrite), false),
+    ]
+    if (mode === 'direct') {
       if (opt.keep_structure) parts.push('保持结构')
       if (opt.prefix_folders) parts.push('加文件夹名前缀')
+    } else {
+      parts.push(extra.layout === 'by_volume' ? '按案卷分目录' : '平铺')
+      parts.push(`命名 ${extra.namePattern.trim() || NAME_PATTERN_DEFAULT}`)
     }
-    if (opt.auto_rotate !== false) parts.push('自动转正')
-    if (opt.rotate_deg) parts.push(`转 ${opt.rotate_deg}°`)
-    if (opt.skip_existing) parts.push('跳过已存在')
-    if (opt.overwrite) parts.push('覆盖')
     if (opt.export_meta) parts.push('元数据')
     return parts.join(' · ')
   }, [mode, opt, extra])
@@ -1074,33 +1081,20 @@ export function SplitPage({
         onPickOutput={() => void pickOutput()}
       />
 
-      {/* 合并选项可收起：默认收起把版面让给合并清单；段头摘要显示当前关键参数 */}
-      <Section
-        title="合并选项"
-        summary={optSummary}
-        collapsible
-        open={optOpen}
-        onOpenChange={setOptOpen}
-        className="shrink-0 border-b"
-      >
-        <MergeOptionsBar
-          mode={mode}
-          value={opt}
-          onChange={(patch) => {
-            setOpt((s) => ({ ...s, ...patch }))
-            setPreview(null)
-          }}
-        />
-        {mode === 'split' && (
-          <SplitSheetOptions
-            value={extra}
-            onChange={(patch) => {
-              setExtra((s) => ({ ...s, ...patch }))
-              setPreview(null)
-            }}
-          />
-        )}
-      </Section>
+      {/* 参数摘要行：所有合并选项收进「参数」对话框（设计 §3.6），常驻区只留摘要与入口 */}
+      <div className="flex shrink-0 items-center gap-2 border-b bg-card px-2 py-1 text-[12px]">
+        <span className="sec-title shrink-0">参数</span>
+        <span className="text-muted-foreground min-w-0 flex-1 truncate">{optSummary}</span>
+        <Button
+          size="xs"
+          variant="ghost"
+          onClick={() => setParamsOpen(true)}
+          title="输出格式、命名、页面方向、同名处理、附加产物等全部合并参数"
+        >
+          <SlidersHorizontal className="size-4" />
+          参数
+        </Button>
+      </div>
 
       <Section
         title="合并清单"
@@ -1208,6 +1202,21 @@ export function SplitPage({
             onReorder={reorderRows}
           />
         </Section>
+      )}
+
+      {paramsOpen && (
+        <MergeParamsDialog
+          mode={mode}
+          opt={opt}
+          extra={extra}
+          onApply={(o, e) => {
+            setOpt(o)
+            setExtra(e)
+            setPreview(null)
+            setParamsOpen(false)
+          }}
+          onClose={() => setParamsOpen(false)}
+        />
       )}
 
       <div
