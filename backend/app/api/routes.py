@@ -15,8 +15,9 @@ from pathlib import Path
 from urllib.parse import quote
 
 import pymupdf as fitz
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response
+from starlette.formparsers import MultiPartException
 from PIL import Image
 
 from .. import settings
@@ -520,21 +521,72 @@ def _scan_entries(
     return entries, str(scan["folder"]), meta
 
 
+#: multipart 单个字段的字节上限。FastAPI 声明的 ``Form`` 参数走
+#: ``request.form()``，Starlette ``MultiPartParser.max_part_size`` 默认 1 MiB——
+#: 前端把整份扫描快照（约 133 B/文件）塞进 ``snapshot`` 字段回传，8000 个文件的
+#: 目录 ≈ 1.04 MB 直接爆 ``Part exceeded maximum size of 1024KB``（1.3.2 阻断）。
+#: 这里显式解析并放宽到 64 MiB（约 50 万文件条目），超出按 400 拒绝。
+_MAX_FORM_PART_SIZE = 64 * 1024 * 1024
+
+#: 与 FastAPI/Starlette 一致的 bool 字面量集合（大小写不敏感）。
+_FORM_TRUE = {"true", "1", "on", "yes"}
+_FORM_FALSE = {"false", "0", "off", "no"}
+
+
+def _form_bool(value: str | None, default: bool = True) -> bool:
+    if value is None:
+        return default
+    s = value.strip().lower()
+    if s in _FORM_TRUE:
+        return True
+    if s in _FORM_FALSE:
+        return False
+    # 与 main.py 的 RequestValidationError 中文化同构（bool_parsing → 应为 true/false）
+    raise HTTPException(
+        422, "请求参数不正确：recursive（应为 true/false）。请检查后重试。")
+
+
 @router.post("/tasks")
-async def create_task(
-    source_folder: str | None = Form(None),
-    recursive: bool = Form(True),
-    target: str = Form(...),
-    options: str = Form("{}"),
-    snapshot: str | None = Form(None),
-):
+async def create_task(request: Request):
     """建任务：``source_folder`` 指向本机目录，直接读盘、不复制。
+
+    请求体是 multipart form：``source_folder / recursive / target / options /
+    snapshot``（不再用 ``Form()`` 声明参数——那条路走 ``request.form()`` 不带上
+    限，大快照直接被 Starlette 的 1 MiB 单字段上限打回，见
+    :data:`_MAX_FORM_PART_SIZE`）。
 
     ``snapshot``（可选，JSON 数组 ``[{path,size,mtime,pages}]``）：前端扫描结果
     快照。服务端按 size+mtime 复核（见 :func:`_scan_entries`），一致的文件复用
     页数不再打开文件——「选目录已数过页 → 提交不再重扫」；不带快照的旧调用
-    行为不变。
+    行为不变。缺 target / recursive 非法 / 文本字段被传成文件 → 422（文案与
+    ``main.py`` 的 ``RequestValidationError`` 处理器同构）；未知 target → 400。
     """
+    try:
+        form = await request.form(max_part_size=_MAX_FORM_PART_SIZE)
+    except MultiPartException:
+        raise HTTPException(
+            400,
+            "提交的文件清单过大：请减少单次提交的文件数量"
+            f"（单个表单字段上限 {_MAX_FORM_PART_SIZE // (1024 * 1024)} MiB）",
+        ) from None
+
+    def _field(name: str, default: str | None = None) -> str | None:
+        value = form.get(name)
+        if value is None:
+            return default
+        if hasattr(value, "read"):  # UploadFile：文本字段被当文件上传
+            raise HTTPException(
+                422, f"请求参数不正确：{name}（应为文本）。请检查后重试。")
+        return str(value)
+
+    source_folder = _field("source_folder")
+    recursive = _form_bool(_field("recursive"), True)
+    target = _field("target")
+    options = _field("options", "{}") or "{}"
+    snapshot = _field("snapshot")
+    if target is None:
+        raise HTTPException(
+            422, "请求参数不正确：target（缺少必填项）。请检查后重试。")
     if target not in TARGETS:
         raise HTTPException(400, f"未知 target: {target}")
     try:

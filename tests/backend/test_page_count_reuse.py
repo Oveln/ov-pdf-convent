@@ -481,10 +481,16 @@ def test_spawn_page_fill_no_merge_into_dying_thread(src_dir, page_calls, monkeyp
 
 def test_create_task_endpoint_with_snapshot_route(src_dir, page_calls, monkeypatch,
                                                   tmp_path):
-    """POST /api/tasks 带 snapshot：全匹配 → 复核零读盘；mtime 变了 → 只重数该文件。"""
+    """POST /api/tasks 带 snapshot：全匹配 → 复核零读盘；mtime 变了 → 只重数该文件。
+
+    （taskflow #10 之后路由收 ``Request``、显式解析 multipart——经
+    ``test_routes_snapshot_size.post_create_task`` 构造真 multipart 请求体直调。）
+    """
+    from test_routes_snapshot_size import post_create_task
+
     _stub_submit(monkeypatch)
 
-    def _snapshot(pages_off: str | None = None) -> str:
+    def _fields(pages_off: str | None = None, out: str = "out") -> dict[str, str]:
         scan = fs.scan_folder(src_dir)               # 非 defer：pages 已填好
         page_calls.clear()                           # 快照构建本身要数页，清掉再复核
         items = []
@@ -495,15 +501,17 @@ def test_create_task_endpoint_with_snapshot_route(src_dir, page_calls, monkeypat
                     mtime += 1.0                     # 模拟文件被改动
                 items.append({"path": f["path"], "size": f["size"],
                               "mtime": mtime, "pages": int(f["pages"])})
-        return json.dumps(items)
-
-    opts = json.dumps({"output_format": "pdf", "auto_rotate": False,
-                       "output_dir": str(tmp_path / "out")})
+        return {
+            "source_folder": str(src_dir),
+            "recursive": "true",
+            "target": "direct_merge",
+            "options": json.dumps({"output_format": "pdf", "auto_rotate": False,
+                                   "output_dir": str(tmp_path / out)}),
+            "snapshot": json.dumps(items),
+        }
 
     # 全部一致：服务端复核零读盘
-    r = asyncio.run(routes.create_task(source_folder=str(src_dir), recursive=True,
-                                       target="direct_merge", options=opts,
-                                       snapshot=_snapshot()))
+    r = post_create_task(_fields())
     assert page_calls == []
     task_id = r["task_id"]
     t = pipeline.pipeline.tasks[task_id]
@@ -512,9 +520,7 @@ def test_create_task_endpoint_with_snapshot_route(src_dir, page_calls, monkeypat
     # 一个文件 mtime 变了：只对它重数
     pipeline.pipeline.tasks.pop(task_id, None)
     pipeline.pipeline._order.remove(task_id)
-    r2 = asyncio.run(routes.create_task(source_folder=str(src_dir), recursive=True,
-                                        target="direct_merge", options=opts,
-                                        snapshot=_snapshot(pages_off=_PDF)))
+    r2 = post_create_task(_fields(pages_off=_PDF, out="out2"))
     assert page_calls == [str(src_dir / _PDF)]       # 只重数失配的那一个
     t2 = pipeline.pipeline.tasks[r2["task_id"]]
     assert {f.name: f.pages for f in t2.files} == {_PDF: 3, _TIFF: 2, "img.png": 1}
