@@ -4,9 +4,9 @@
 断言按新信息架构更新（设计 docs/设计/子界面重设计.md §4）：
 - 按钮 ≤ 4：选择目录 / 更改输出 / 更多 / 开始转换；DPI 等参数收进「转换参数」对话框。
 - 六方向是固定单选组（2 行 × 3 列），不再是下拉；改方向不重扫磁盘。
-- 主区默认给批次摘要（文件数 / 页数 / 类型分布 / 异常数），逐文件明细截到前 500 行，
-  完整明细在「更多 → 查看文件」对话框。
-- 「预览」改名「核对输出」，在宽对话框里看计划，不再用 toast 断言。
+- 主区默认给批次摘要（文件数 / 页数 / 类型分布 / 异常数），不逐行渲染文件（r2 审核 F3）；
+  完整明细（含计划输出）在「更多 → 查看文件」对话框。
+- 「核对输出」收进「更多」菜单（r2 审核 F2），在宽对话框里看计划，不再用 toast 断言。
 - 逐页出图默认 <名>\p001.png（与后端 pipeline.py:543 一致）；勾「压缩成 ZIP」才出 <名>.png.zip。
 """
 from __future__ import annotations
@@ -74,30 +74,23 @@ def _watch_status(page, tid: str, timeout: int = 90_000) -> list[str]:
     L.check(False, f'任务 {tid} 90s 内未到「已完成」，观察到 {seq}')
 
 
-@L.case('B1', '选样张目录自动扫描，核对批次摘要与明细表',
-       steps='转换页 → 「选择」样张目录（Electron 桥）→ 等扫描完成 → 读工具条摘要 / 明细表 / 底部执行区',
-       expect='工具条摘要「3 个文件 · 5 页 · PNG×2 / TIFF×1」（转换页扫描静默完成，无 toast）；'
-              '明细表 3 行（文件名 / 类型 / 页数 / 状态 / 计划输出，多页 TIFF=3）；'
+@L.case('B1', '选样张目录自动扫描，核对批次摘要',
+       steps='转换页 → 「选择」样张目录（Electron 桥）→ 等扫描完成 → 读批次摘要卡片 / 底部执行区',
+       expect='批次摘要卡片「文件 3 · 页 5 · 类型分布 png×2 / tiff×1」（转换页扫描静默完成，无 toast）；'
+              '主区默认不再逐行渲染文件（r2 审核 F3：完整明细收进「更多 → 查看文件」）；'
               '底部执行区含同一摘要与输出目录；「开始转换」可用')
 def test_b1(app: L.App) -> None:
     page = _open_convert(app)
     L.pick_src(app, B_SRC, wait=None)
     page.wait_for_timeout(400)
 
-    # 默认批次摘要（设计 §4）：文件数 / 页数 / 类型分布 / 异常数，外显在工具条与底部执行区
+    # 默认批次摘要（设计 §4 + r2 审核 F3：只给计数，不逐行渲染）
     L.has_text(page.inner_text('main'), '3 个文件 · 5 页', '批次摘要（文件数/页数）')
     L.has_text(page.inner_text('main'), 'png×2', '批次摘要（类型分布）')
-
-    table = page.locator('main table').first.inner_text()
+    main_txt = page.inner_text('main')
     for name in ('sample1.png', 'sample2.png', 'sample_multi.tiff'):
-        L.has_text(table, name, '明细表文件名')
-    L.has_text(table, 'png', '类型列')
-    L.has_text(table, 'tiff', '类型列（多页）')
-    L.has_text(table, '待转换', '状态列')
-    L.has_text(table, 'sample1.pdf', '计划输出列（图像→PDF）')
-    rows = page.locator('main table tbody tr')
-    L.eq(rows.count(), 3, '明细表行数')
-    L.has_text(rows.nth(2).inner_text(), '3', '多页 TIFF 页数列')
+        L.not_has_text(main_txt, name,
+                       f'主区不应逐行显示 {name}（明细已收进「查看文件」对话框）')
 
     footer = page.locator('main [data-slot="page-footer"]')
     L.has_text(footer.inner_text(), '3 个文件 · 5 页', '底部执行区摘要')
@@ -112,7 +105,7 @@ def test_b1(app: L.App) -> None:
        steps='确认默认「图像 → PDF」→ 打开「转换参数」读默认项 → 切「PDF → PNG」→ '
              '再看参数对话框与计划输出 → 选回「图像 → PDF」',
        expect='默认图像→PDF（自动推荐）：参数对话框有 输出格式/质量/合并为一个 PDF，无「压缩成 ZIP」，'
-              '自动转正默认勾选、手动旋转默认「不转」（设计 §12：默认不转）；'
+              '页面方向五选一默认「不转」（设计 §12 拍板；r2 审核 F4 删除自动转正+手动旋转并存的双控件）；'
               '切 PDF→PNG 后计划输出变 <名>\\p001.png、参数对话框出现「压缩成 ZIP」且无「输出格式」；'
               '扫描请求不重发（改方向不重扫磁盘）；选回图像→PDF 恢复')
 def test_b2(app: L.App) -> None:
@@ -127,10 +120,13 @@ def test_b2(app: L.App) -> None:
     L.has_text(dlg.inner_text(), '输出格式', '图像→PDF 参数：输出格式')
     L.has_text(dlg.inner_text(), '合并为一个 PDF', '图像→PDF 参数：合并为一个 PDF')
     L.not_has_text(dlg.inner_text(), '压缩成 ZIP', '图像→PDF 参数：不应有压缩成 ZIP')
-    L.check(dlg.locator('label').filter(has_text='自动转正').locator('input').is_checked(),
-            '自动转正默认勾选')
-    L.eq(dlg.get_by_role('combobox', name='手动旋转方向').inner_text().strip(), '不转',
-         '手动旋转默认「不转」')
+    # 「自动转正」只作为五选一的一个选项出现，不再是独立开关（r2 审核 F4）
+    L.not_has_text(dlg.inner_text(), '手动旋转', '参数对话框不应再有「手动旋转」下拉（并入五选一）')
+    orient = dlg.get_by_role('radiogroup', name='页面方向')
+    L.eq(orient.count(), 1, '参数对话框内应有页面方向单选组')
+    L.eq(orient.get_by_role('radio').count(), 5, '页面方向应有五个选项')
+    L.check(orient.locator('label').filter(has_text='不转').locator('input').is_checked(),
+            '页面方向默认「不转」')
     dpi = dlg.locator('input[type=number]').first
     L.eq(dpi.input_value(), '300', 'DPI 默认 300')
     dpi.fill('150')
@@ -143,8 +139,14 @@ def test_b2(app: L.App) -> None:
     _pick_target(page, 'PDF → PNG')
     scans_after = len([r for r in app.collector.requests if '/api/scan' in r.text])
     L.eq(scans_after, scans_before, '切方向不应重发扫描请求')
-    L.has_text(page.inner_text('main'), 'sample_multi\\p001.png',
+    # 计划输出在「查看文件」对话框里核对（r2 审核 F3：主区不再逐行渲染）
+    _open_more(page)
+    _menu_item(page, '查看文件').click()
+    files_dlg = _dialog(page)
+    L.has_text(files_dlg.inner_text(), 'sample_multi\\p001.png',
                '逐页出图默认计划输出 <名>\\p001.png（与后端一致）')
+    page.keyboard.press('Escape')
+    page.wait_for_timeout(250)
     _open_more(page)
     _menu_item(page, '转换参数…').click()
     dlg = _dialog(page)
@@ -157,7 +159,11 @@ def test_b2(app: L.App) -> None:
     app.shot('b2-direction-pdf2png')
 
     _pick_target(page, '图像 → PDF')
-    L.has_text(page.inner_text('main'), 'sample1.pdf', '选回图像→PDF 计划输出恢复')
+    _open_more(page)
+    _menu_item(page, '查看文件').click()
+    L.has_text(_dialog(page).inner_text(), 'sample1.pdf', '选回图像→PDF 计划输出恢复')
+    page.keyboard.press('Escape')
+    page.wait_for_timeout(250)
     app.shot('b2-direction-back')
 
 
@@ -168,7 +174,9 @@ def test_b2(app: L.App) -> None:
 def test_b3(app: L.App) -> None:
     page = _open_convert(app)
     before = len([r for r in app.collector.requests if r.text.endswith('/api/tasks')])
-    L.button(page, '核对输出').click()
+    # r2 审核 F2：核对输出收进「更多」菜单（工具条不再放核对按钮）
+    _open_more(page)
+    _menu_item(page, '核对输出').click()
     head = page.locator('[data-testid="review-head"]')
     head.wait_for(state='visible')
     L.has_text(head.inner_text(), '预计 3 件 / 5 页', '核对统计')
@@ -184,10 +192,10 @@ def test_b3(app: L.App) -> None:
     app.shot('b3-review-dryrun')
 
 
-@L.case('B4', '开始转换 → 明细逐行状态 → 任务状态流转 → 产出落盘',
+@L.case('B4', '开始转换 → 任务状态流转 → 产出落盘',
        steps='点「开始转换」→ 读 toast → 底部执行区取任务 id 并等终态 → 任务页连续采样状态徽标 → 核对磁盘产物',
        expect='toast「已开始转换：<id>」；底部执行区出现任务 id 并转「已完成」+「打开本批输出」；'
-              '明细表逐行回填状态；任务终态已完成、进度 5/5 页；'
+              '任务终态已完成、进度 5/5 页；'
               '输出目录出现 sample1.pdf / sample2.pdf / sample_multi.pdf')
 def test_b4(app: L.App) -> None:
     page = _open_convert(app)
@@ -201,8 +209,6 @@ def test_b4(app: L.App) -> None:
     L.has_text(footer.inner_text(), '查看任务', '运行态出现「查看任务」')
     L.wait_text(footer, '已完成', '底部执行区任务终态', timeout=90_000)
     L.has_text(footer.inner_text(), '打开本批输出', '完成态主按钮变「打开本批输出」')
-    L.has_text(page.locator('main table tbody tr').first.inner_text(), '完成',
-               '明细表第 1 行状态回填')
     app.shot('b4-footer-done')
 
     app.nav('tasks')
@@ -287,22 +293,19 @@ def test_b5(app: L.App) -> None:
 
 
 @L.case('B6', '从结果页返回转换页：扫描结果与方向仍在（切页签不丢状态）',
-       steps='点侧栏「转换」回转换页，读明细表、方向单选与底部执行区',
-       expect='返回后转换页可用，已扫描的 3 个文件仍在明细表里（tabState 缓存 scan/target）；'
+       steps='点侧栏「转换」回转换页，读批次摘要、方向单选与底部执行区',
+       expect='返回后转换页可用，批次摘要仍是 3 个文件 · 5 页（tabState 缓存 scan/target）；'
               '「本次结果」面板保持移除（清单即状态视图，任务 id 在底部执行区）')
 def test_b6(app: L.App) -> None:
     page = app.page
     app.nav('convert')
     L.has_text(page.inner_text('main'), '通用转换', '返回后的转换页')
-    rows = page.locator('main table tbody tr')
-    L.eq(rows.count(), 3, '切页签后明细表行数')
-    for name in ('sample1.png', 'sample2.png', 'sample_multi.tiff'):
-        L.has_text(page.locator('main table').first.inner_text(), name, '切页签后仍在的文件')
+    L.has_text(page.inner_text('main'), '3 个文件 · 5 页', '切页签后批次摘要仍在')
     L.has_text(page.locator('main [data-slot="page-footer"]').inner_text(),
                '已完成，输出在输出目录', '底部执行区保留任务终态')
     L.eq(page.locator('main').get_by_text('本次结果').count(), 0,
          '「本次结果」面板已移除（不再渲染）')
-    L.note('期望已按新结构更新：切页签后转换页明细仍在（3 个文件）；任务状态在底部执行区')
+    L.note('期望已按新结构更新：切页签后转换页批次摘要仍在；任务状态在底部执行区')
     app.shot('b6-back-to-convert-kept')
 
 

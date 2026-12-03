@@ -25,7 +25,8 @@ interface Props {
   onTogglePage: (uids: number[]) => void
   /** 全选过滤后全表 */
   onSelectAllFiltered: () => void
-  /** 拖拽排序；未提供时行号不显示拖拽手柄（筛选/切卷视图下不改全表顺序） */
+  /** 拖拽排序；参数为「过滤后全量行」的全局下标（含分页偏移，第 2 页起拖动不串行）；
+   *  未提供时行号不显示拖拽手柄（筛选/切卷视图下不改全表顺序） */
   onReorder?: (from: number, to: number) => void
   onOpenDetail: (uid: number) => void
   /** 页号语义（服务端校验结果）：volume=卷内页码 / global=全局页码；标题跟随真实结果，不混称页号 */
@@ -242,7 +243,10 @@ export function FileTable({
                     }}
                     onDrop={(e) => {
                       e.preventDefault()
-                      if (onReorder && dragIdx !== null && dragIdx !== i) onReorder(dragIdx, i)
+                      // 传全局下标：本页起点 = safePage * FILE_PAGE_SIZE（第 2 页起拖动不串行）
+                      if (onReorder && dragIdx !== null && dragIdx !== i) {
+                        onReorder(safePage * FILE_PAGE_SIZE + dragIdx, safePage * FILE_PAGE_SIZE + i)
+                      }
                       setDragIdx(null)
                       setOverIdx(null)
                     }}

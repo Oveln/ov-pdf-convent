@@ -67,7 +67,8 @@ def test_d0(app: L.App) -> None:
     page = app.page
     app.nav('convert')
     L.pick_src(app, L.sample_dir('d-tasks', ['sample1.png']), wait=None)
-    page.locator('main table tbody tr').filter(has_text='sample1.png').first.wait_for(
+    # r2 审核 F3：主区是批次摘要卡片（不再有逐行清单），等摘要出现即扫描完成
+    page.locator('main').get_by_text('1 个文件', exact=False).first.wait_for(
         state='visible', timeout=15_000)
     L.button(page, '开始转换').click()
     L.toast(page, '已开始转换', kind='success', timeout=20_000)

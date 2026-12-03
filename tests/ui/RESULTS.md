@@ -1,16 +1,16 @@
 # OV 双层 PDF 转换器 · 工作台 UI 验收报告（Electron 桥 mock）
 
-- 运行时间：2026-12-04 04:32:47（用时 12.1s）
+- 运行时间：2026-12-04 05:21:15（用时 9.3s）
 - 目标：http://127.0.0.1:8010（源码版托管 frontend/dist）
 - 浏览器：Playwright 1.64.1 + 系统 Edge（channel=msedge, headless）
 - 视口：1440x900（主）/ 1024x768（G7 小窗）
-- 输出目录夹具：`D:\projects\ov-pdf-convent\.taskflow\worktrees\task-8-implement\tests\.artifacts\out`；运行结束后已恢复原输出目录 `D:\projects\ov-pdf-convent\.taskflow\worktrees\task-8-implement\.tmp\ui8\out`
+- 输出目录夹具：`D:\projects\ov-pdf-convent\.taskflow\worktrees\task-8-implement\tests\.artifacts\out`；运行结束后已恢复原输出目录 `C:\Users\Oveln\Documents\OV-PDF输出`
 - 复现命令：`python tests/ui/run_all.py`（本报告由该命令自动重写；截图目录 `tests/.artifacts/ui/`）
 
 ## 结果总览
 
-- 用例总数 **5**，通过 **5**，失败 **0**，通过率 **100.0%**
-- A 冒烟（`a-smoke`）：5/5 通过，用时 12.0s
+- 用例总数 **4**，通过 **4**，失败 **0**，通过率 **100.0%**
+- J 操作工作面（`j-workspace`）：4/4 通过，用时 9.2s
 
 ## 用例判定与已知环境噪音
 
@@ -28,11 +28,10 @@
 
 | 编号 | 用例 | 步骤 | 期望 | 实际 | 结果 | 截图 |
 | --- | --- | --- | --- | --- | --- | --- |
-| A1 | 首屏加载与全局骨架 | 打开 http://127.0.0.1:8010/ → 读取顶栏 / 侧栏 / 状态栏 / 首屏默认页 | 顶栏产品名「OV 双层 PDF」+「档案数字化」；六个页签齐全且默认停在「分件」；顶栏有连接指示「已连接」、引擎与队列；底部状态栏有 吞吐/CPU/累计/输出；分件页出现路径行与合并清单骨架 | 与期望一致 | ✅ | [图1](../.artifacts/ui/a-smoke/01-a1-first-screen.png) |
-| A2 | 六页签逐个点击：标题 / 高亮 / 关键文案 | 依次点击 分件→转换→任务→结果→设置→帮助，每次断言顶栏标题、激活竖条、页面标志文案 | 每次点击后顶栏标题切换正确、激活竖条只在该页签出现、页面出现该页标志文案 | 与期望一致 | ✅ | [图1](../.artifacts/ui/a-smoke/02-a2-tab-split.png) [图2](../.artifacts/ui/a-smoke/03-a2-tab-convert.png) [图3](../.artifacts/ui/a-smoke/04-a2-tab-tasks.png) [图4](../.artifacts/ui/a-smoke/05-a2-tab-results.png) [图5](../.artifacts/ui/a-smoke/06-a2-tab-settings.png) [图6](../.artifacts/ui/a-smoke/07-a2-tab-help.png) |
-| A3 | 冒烟全程无 console error / pageerror / 4xx-5xx | 再次遍历六页签并停留，收集 console、pageerror 与所有网络响应状态 | 零 pageerror、零 4xx/5xx 资源响应；浏览器对失效输出的 404 会额外记一条 console.error，那类 404 由 G11 单独覆盖（结果页对「输出文件已丢失」的提示） | console 事件 0 条；失效输出 404 0 条（结果页历史批次，由 G11 覆盖） | ✅ | — |
-| A4 | 1440x900 关键页布局与截图 | 在 1440x900 下逐页截图，检查主区域无横向溢出、工具栏与状态栏在视口内 | 六个页面各 1 张截图；document.documentElement 无横向滚动；工具条与状态栏完整可见 | 与期望一致 | ✅ | [图1](../.artifacts/ui/a-smoke/08-a4-1440-split.png) [图2](../.artifacts/ui/a-smoke/09-a4-1440-convert.png) [图3](../.artifacts/ui/a-smoke/10-a4-1440-tasks.png) [图4](../.artifacts/ui/a-smoke/11-a4-1440-results.png) [图5](../.artifacts/ui/a-smoke/12-a4-1440-settings.png) [图6](../.artifacts/ui/a-smoke/13-a4-1440-help.png) |
-| A5 | 文档元数据：窗口标题与 html lang | 读取 document.title、documentElement.lang 与 description / theme-color 元数据 | 窗口标题为「OV 双层 PDF 转换器」（含产品名「OV」）；html lang=zh-CN；存在 meta[name=description] 与 meta[name=theme-color]（期望已按修复后行为更新） | document.title='OV 双层 PDF 转换器'，lang='zh-CN'，theme-color=['#f8fafc', '#0b1120'] | ✅ | — |
+| J1 | 用键盘打开「更多」菜单并导出清单 | 核对旧「文件操作/预览/停止」结构已删除；在合并和转换页用键盘展开「更多」，扫描样张后核对导出项的禁用态并用键盘下载清单 | 预览/停止不再是工具条按钮，导出默认收在「更多」里；扫描前清单导出禁用、任务类导出（本批日志/任务清单）在无任务时禁用；扫描后可用键盘下载有效 XLSX | 与期望一致 | ✅ | [图1](../.artifacts/ui/j-workspace/01-j1-split-more-menu.png) [图2](../.artifacts/ui/j-workspace/02-j1-convert-more-menu.png) |
+| J2 | 窄窗口内源路径和输出路径同行控件完整 | 对比 1440 与 1024 宽度，检查两行路径框和操作按钮，再用键盘进入选源按钮 | 两个路径框独立成行，各自随窗口缩小，标签可访问且两个选择按钮完整可用 | 与期望一致 | ✅ | [图1](../.artifacts/ui/j-workspace/03-j2-split-1024-paths.png) [图2](../.artifacts/ui/j-workspace/04-j2-convert-1024-paths.png) |
+| J3 | 合并模式可切换并记住选择（默认分件合并） | 读取默认模式 → 用键盘切到直接合并，刷新，再切回分件合并 | 默认模式是分件合并（aria-pressed），分件表编辑入口随模式显示，刷新后保留选择 | 与期望一致 | ✅ | — |
+| J4 | 转换方向（六方向单选组）与转换参数对话框联动 | 核对转换方向是 radiogroup；从图像转 PDF 切到 PDF 转 PNG 后在参数对话框里核对选项，再切回并选择普通 PDF | 方向是固定六方向的单选组；切到逐页出图后参数对话框里没有「输出格式」而有「压缩成 ZIP」，切回图像转 PDF 恢复；选择普通 PDF 并应用后刷新仍保留 | 与期望一致 | ✅ | — |
 
 ## 缺陷清单
 

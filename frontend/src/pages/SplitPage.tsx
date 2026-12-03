@@ -449,6 +449,23 @@ export function SplitPage({
     setRows((prev) => (prev.length ? recalcRows(prev, totalPages, volumePages) : prev))
   }, [totalPages, volumePages])
 
+  // 扫描结果变化（换目录 / 页数统计完成）→ 旧校验结论作废：立即重新校验当前表。
+  // 覆盖 pages_pending=false 的直接返回路径：没有 wasPending 效应，也必须重新校验
+  const scanKey = scan ? `${scan.folder}|${totalPages}` : ''
+  const validatedForKey = useRef('')
+  useEffect(() => {
+    if (!scanKey) {
+      validatedForKey.current = ''
+      return
+    }
+    if (validatedForKey.current === scanKey) return
+    validatedForKey.current = scanKey
+    if (rowsRef.current.length && !pagesPending) {
+      setValidation(null)
+      runValidate(rowsRef.current)
+    }
+  }, [scanKey, pagesPending, runValidate])
+
   const applyRows = useCallback(
     (next: EditableRow[]) => {
       const recalculated = recalcRows(next, totalPages, volumePages)
@@ -764,6 +781,8 @@ export function SplitPage({
   // 分件模式下服务端校验 ok=false（卷页数不足 / 越界 / 重叠等）直接拦截：
   // 后端对「案卷目录页数不足」是 fail-closed（任务失败且不写产物），提前在这里挡住
   const splitInvalid = mode === 'split' && validation?.ok === false
+  // 校验必须「已完成且通过」才能开始（设计 §3.5）：校验中 / 首次校验前 / 校验请求失败都不能开始
+  const splitValidated = mode === 'split' && validation !== null && validation.ok === true && !validating
   // 任务在排队/运行中不允许再点「开始」：再点会原样重跑整批（重复 OCR、重复产物），
   // 而且页面转跟新任务后，本页「停止」就取消不到旧任务了；
   // 路径改了没重扫同样不能开始：提交的目录与清单校验的数据不是同一份，会静默产出错页序的档案；
@@ -773,6 +792,7 @@ export function SplitPage({
     !!scan &&
     scan.files.length > 0 &&
     (mode === 'direct' || rows.length > 0) &&
+    (mode === 'direct' || splitValidated) &&
     !splitInvalid &&
     !running &&
     !sourceStale &&
@@ -784,7 +804,7 @@ export function SplitPage({
     : !hasSource
       ? '先选择原图像存储文件夹'
       : sourceStale
-        ? '路径已修改但还没重新扫描：先点「扫描」或按回车刷新清单，再开始'
+        ? '路径已修改但还没重新扫描：按回车或「更多 → 重新扫描来源」刷新清单，再开始'
         : !scan || scan.files.length === 0
           ? '先扫描原图像存储文件夹（没有扫描结果不能开始）'
           : pagesPending
@@ -793,7 +813,11 @@ export function SplitPage({
               ? '分件表校验未通过：修正问题行后才能开始'
               : mode === 'split' && rows.length === 0
                 ? '先导入分件表'
-                : undefined
+                : mode === 'split' && validating
+                  ? '正在核对分件表…'
+                  : mode === 'split' && validation === null
+                    ? '分件表还没核对完成：校验通过后才能开始（导入/编辑后自动进行）'
+                    : undefined
 
   const submit = async () => {
     if (submitLock.current) return
@@ -1203,10 +1227,18 @@ export function SplitPage({
         {
           label: '打开输出根目录',
           icon: FolderOpen,
-          disabled: !taskId,
-          title: taskId ? '在文件管理器里打开本批输出的文件夹' : '开始一次合并后可用',
+          title: '在文件管理器里打开输出根目录本身（本批产物在其下的 <时间戳>_<任务号> 子目录里）',
+          onSelect: () => api.openOutputDir().catch(() => toast.error('打开文件夹失败')),
+        },
+        {
+          label: '新建下一批',
+          icon: Plus,
+          disabled: running,
+          title: '保留来源目录、分件表与参数，清除本批任务引用：核对输出后即可开始下一批',
           onSelect: () => {
-            if (taskId) api.openFolder(taskId).catch(() => toast.error('打开文件夹失败'))
+            setTaskId('')
+            setPreview(null)
+            toast.info('已准备新批次：来源与分件表保留，核对输出后点「开始合并」')
           },
         },
         {
@@ -1312,11 +1344,6 @@ export function SplitPage({
         sourceHint={sourceHint}
         onSourceChange={onSourceChange}
         onSourceCommit={onSourceCommit}
-        onScan={() => {
-          // 「扫描」按钮强制重扫（含同目录）：目录里新添/删除了文件也能刷新统计
-          const f = srcFolder.trim()
-          if (f) void scanFolder(f)
-        }}
         onPickSource={() => void pickSource()}
         scanning={scanning}
         output={outFolder}

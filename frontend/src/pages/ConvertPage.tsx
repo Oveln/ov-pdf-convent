@@ -12,6 +12,7 @@ import { MoreMenu } from '@/components/shell/more-menu'
 import { PageToolbar } from '@/components/shell/PageToolbar'
 import { errText } from '@/components/archive/format'
 import { PREF, readNumPref } from '@/components/dense/prefs'
+import { orientationFrom, orientationLabel, orientationPatch } from '@/lib/orientation'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm'
 import { api, buildSnapshot } from '@/lib/api'
@@ -103,6 +104,8 @@ interface Row {
   kind: string
   size: number
   pages: number
+  /** 页数未知（还在后台统计）：明细里显示「待统计」，不冒充 1 页 */
+  pagesUnknown: boolean
   outPath: string
   status: 'new' | 'skip' | 'overwrite' | 'done' | 'error' | 'merged' | 'queued' | 'running'
   issues: string[]
@@ -167,12 +170,6 @@ function statusTone(s: Row['status']): 'positive' | 'critical' | 'attention' | u
   return undefined
 }
 
-function fmtSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-}
-
 function mergedFolderName(folder: string): string {
   const parts = folder.split(/[\\/]/).filter(Boolean)
   return parts[parts.length - 1] ?? '合并输出'
@@ -185,8 +182,7 @@ function defaultOpt(): ConvertOpt {
     quality: String(readNumPref(PREF.quality, 80)),
     fmt: 'searchable',
     merge: false,
-    autoRotate: true,
-    rotateDeg: '0',
+    orientation: 'none', // 设计 §12：默认「不转」
     keepStructure: true,
     skipExisting: false,
     overwrite: true,
@@ -194,12 +190,25 @@ function defaultOpt(): ConvertOpt {
   }
 }
 
+/** 旧缓存里的 {autoRotate, rotateDeg} → 五选一（§12.1：缺省 auto_rotate 按 false） */
+function migrateOpt(raw: Partial<ConvertOpt> & { autoRotate?: boolean; rotateDeg?: string }): ConvertOpt {
+  const base = defaultOpt()
+  if (typeof raw.orientation === 'string') return { ...base, ...raw } as ConvertOpt
+  const { autoRotate, rotateDeg, ...rest } = raw
+  return {
+    ...base,
+    ...(rest as Partial<ConvertOpt>),
+    orientation: orientationFrom(autoRotate, rotateDeg === undefined ? undefined : Number(rotateDeg) || 0),
+  }
+}
+
 function buildOptions(o: ConvertOpt): object {
+  const orient = orientationPatch(o.orientation)
   const base: Record<string, unknown> = {
     dpi: Number(o.dpi) || 300,
     keep_structure: o.keepStructure,
-    auto_rotate: o.autoRotate,
-    rotate_deg: Number(o.rotateDeg) || 0,
+    auto_rotate: orient.auto_rotate,
+    rotate_deg: orient.rotate_deg,
     skip_existing: o.skipExisting,
     overwrite: o.overwrite,
     zip_output: o.zipOutput,
@@ -244,7 +253,10 @@ export function ConvertPage({
   /** 扫描失败的中文原因（ScanResult 本身没有 error 字段，失败时 scan 置空 + 这里留话） */
   const [scanError, setScanError] = useState('')
   const [scanning, setScanning] = useState(false)
-  const [opt, setOpt] = useState<ConvertOpt>((cached?.opt as ConvertOpt) ?? defaultOpt())
+  const [opt, setOpt] = useState<ConvertOpt>(() => {
+    const cachedOpt = initRef.current?.opt
+    return cachedOpt ? migrateOpt(cachedOpt as ConvertOpt) : defaultOpt()
+  })
   const [optOpen, setOptOpen] = useState(false)
   const [filesOpen, setFilesOpen] = useState(false)
   const [reviewOpen, setReviewOpen] = useState(false)
@@ -403,6 +415,7 @@ export function ConvertPage({
         kind: f.kind || extOf(f.name) || '(无扩展名)',
         size: f.size,
         pages: f.pages ?? 1,
+        pagesUnknown: f.pages === null,
         outPath: predictOut(
           { name: f.name, rel, pages: f.pages ?? 1 },
           target,
@@ -712,6 +725,30 @@ export function ConvertPage({
                     disabled: !srcFolder.trim() || running,
                   },
                   {
+                    label: '打开输出根目录',
+                    title: '在文件管理器里打开输出根目录本身（本批产物在其下的 <时间戳>_<任务号> 子目录里）',
+                    onSelect: () => api.openOutputDir().catch(() => toast.error('打开文件夹失败')),
+                  },
+                  ...(taskId && !running
+                    ? [
+                        {
+                          label: '任务详情',
+                          onSelect: () => onOpenResults(taskId),
+                        },
+                      ]
+                    : []),
+                  {
+                    label: '新建下一批',
+                    disabled: running,
+                    title: '保留来源目录、方向与参数，清除本批任务引用：核对输出后即可开始下一批',
+                    onSelect: () => {
+                      setTaskId('')
+                      setPreview(null)
+                      bumpInput()
+                      toast.info('已准备新批次：方向与参数保留，核对输出后点「开始转换」')
+                    },
+                  },
+                  {
                     label: '清空本页…',
                     onSelect: () => setClearConfirm(true),
                     disabled: running || (!scan && !srcFolder.trim()),
@@ -765,11 +802,6 @@ export function ConvertPage({
         sourceHint="支持图片 / PDF / TIFF 混合目录；子目录默认一并纳入"
         onSourceChange={onSourceChange}
         onSourceCommit={onSourceCommit}
-        onScan={() => {
-          // 「扫描」按钮强制重扫（含同目录）：目录里新添/删除了文件也能刷新统计
-          const f = srcFolder.trim()
-          if (f) void scanFolder(f)
-        }}
         onPickSource={() => void pickSource()}
         scanning={scanning}
         output={outFolder}
@@ -786,19 +818,18 @@ export function ConvertPage({
         <span className="text-muted-foreground" title={TARGET_HINTS[target]}>
           {DIR_LABELS[target]}
           {isImage2pdf && opt.merge ? '（整批合并为一个 PDF）' : ''}
-          {!opt.autoRotate ? ' · 不自动转正' : ''}
         </span>
         <span className="text-border">·</span>
         <span
           className="min-w-0 flex-1 truncate text-muted-foreground"
           title={`DPI ${opt.dpi} · ${opt.keepStructure ? '保持文件夹结构' : '平铺'} · 同名${
             opt.overwrite ? '覆盖' : '跳过'
-          }${opt.autoRotate ? ' · 自动转正' : ''}${
-            opt.rotateDeg !== '0' ? ` · 手动旋转 ${opt.rotateDeg}°` : ''
-          }${isZipDir && opt.zipOutput ? ' · 多页源打 ZIP' : ''}`}
+          } · ${orientationLabel(opt.orientation)}${
+            isZipDir && opt.zipOutput ? ' · 多页源打 ZIP' : ''
+          }`}
         >
           参数 DPI {opt.dpi} · {opt.keepStructure ? '保持文件夹结构' : '平铺'} · 同名
-          {opt.overwrite ? '覆盖' : '跳过'} · 自动转正{opt.autoRotate ? '开' : '关'}
+          {opt.overwrite ? '覆盖' : '跳过'} · {orientationLabel(opt.orientation)}
         </span>
         {scanning && <span className="shrink-0 text-muted-foreground">正在读取目录并统计文件页数…</span>}
         {scanError && (
@@ -808,81 +839,57 @@ export function ConvertPage({
         )}
       </div>
 
-      {/* 主区：默认批次摘要已在上文；逐文件明细只占满列表（设计 §4） */}
-      <div className="min-h-0 flex-1 overflow-auto border-b bg-card">
-        <table className="w-full border-collapse text-[13px]">
-          <thead className="sticky top-0 z-10 bg-muted/90 text-left text-muted-foreground">
-            <tr>
-              <th className="w-10 px-2 py-1 font-medium">#</th>
-              <th className="px-2 py-1 font-medium">文件名</th>
-              <th className="px-2 py-1 font-medium">相对路径</th>
-              <th className="w-16 px-2 py-1 font-medium">类型</th>
-              <th className="w-14 px-2 py-1 text-right font-medium">页数</th>
-              <th className="w-20 px-2 py-1 text-right font-medium">大小</th>
-              <th className="w-16 px-2 py-1 font-medium">状态</th>
-              <th className="px-2 py-1 font-medium">计划输出</th>
-            </tr>
-          </thead>
-          <tbody>
-            {view.slice(0, 500).map((r, i) => (
-              <tr key={r.key} className="border-t border-border/60 hover:bg-accent/40">
-                <td className="px-2 py-[3px] text-muted-foreground">{i + 1}</td>
-                <td className="max-w-[220px] truncate px-2 py-[3px]" title={r.name}>
-                  {r.name}
-                </td>
-                <td
-                  className="max-w-[200px] truncate px-2 py-[3px] text-muted-foreground"
-                  title={r.rel}
-                >
-                  {dirOf(r.rel) || '—'}
-                </td>
-                <td className="px-2 py-[3px] text-muted-foreground">{r.kind}</td>
-                <td className="px-2 py-[3px] text-right tabular-nums">{r.pages}</td>
-                <td className="px-2 py-[3px] text-right tabular-nums text-muted-foreground">
-                  {fmtSize(r.size)}
-                </td>
-                <td className="px-2 py-[3px]">
-                  <span
-                    className={cn(
-                      statusTone(r.status) === 'critical'
-                        ? 'text-destructive'
-                        : statusTone(r.status) === 'positive'
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : statusTone(r.status) === 'attention'
-                            ? 'text-amber-600 dark:text-amber-400'
-                            : 'text-muted-foreground',
-                    )}
-                    title={statusHint(r.status) + (r.issues.length ? ` · ${r.issues.join('；')}` : '')}
-                  >
-                    {STATUS_TEXT[r.status]}
-                  </span>
-                </td>
-                <td
-                  className="max-w-[260px] truncate px-2 py-[3px] text-muted-foreground"
-                  title={r.outPath}
-                >
-                  {r.outPath}
-                </td>
-              </tr>
-            ))}
-            {view.length === 0 && (
-              <tr>
-                <td
-                  colSpan={8}
-                  className="px-2 py-10 text-center text-[13px] text-muted-foreground"
-                >
-                  {scan
-                    ? '目录里没有可转换的文件：换个目录，或在「更多 → 维护 → 重新扫描来源」。'
-                    : '选择来源目录后自动扫描；方向、参数、明细都从这里或「更多」菜单进入。'}
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-        {view.length > 500 && (
-          <div className="border-t px-2 py-1 text-[12px] text-muted-foreground">
-            仅显示前 500 个，共 {view.length} 个文件；完整明细在「更多 → 查看文件」
+      {/* 主区：默认只显示批次摘要（设计 §4：不逐行渲染 2 万文件）；
+          完整明细（含计划输出与状态）在「更多 → 查看文件」对话框，100/页分页 */}
+      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto border-b bg-card px-4 py-4 text-[13px]">
+        {!hasSource ? (
+          <div className="m-auto max-w-md text-center text-muted-foreground">
+            {scanError
+              ? `扫描失败：${scanError}`
+              : '选择来源目录后自动扫描；这里会显示批次摘要，完整明细在「更多 → 查看文件」。'}
           </div>
+        ) : (
+          <>
+            <div className="text-muted-foreground text-[12px]">批次摘要（完整明细在「更多 → 查看文件」）</div>
+            <div className="flex flex-wrap gap-x-8 gap-y-2">
+              <div>
+                <div className="num text-xl font-semibold">{rows.length}</div>
+                <div className="text-muted-foreground text-[12px]">文件</div>
+              </div>
+              <div>
+                <div className="num text-xl font-semibold">
+                  {rows.some((r) => r.pagesUnknown) ? '待统计' : totalPages}
+                </div>
+                <div className="text-muted-foreground text-[12px]">页</div>
+              </div>
+              <div>
+                <div className="num text-xl font-semibold">
+                  {rows.filter((r) => r.pagesUnknown).length}
+                </div>
+                <div className="text-muted-foreground text-[12px]">页数待统计</div>
+              </div>
+              <div>
+                <div className="text-xl font-semibold">
+                  {(() => {
+                    const kindCount = new Map<string, number>()
+                    for (const r of rows) kindCount.set(r.kind, (kindCount.get(r.kind) ?? 0) + 1)
+                    return [...kindCount.entries()]
+                      .sort((a, b) => b[1] - a[1])
+                      .slice(0, 4)
+                      .map(([k, n]) => `${k}×${n}`)
+                      .join(' / ') + (kindCount.size > 4 ? ' …' : '')
+                  })()}
+                </div>
+                <div className="text-muted-foreground text-[12px]">类型分布</div>
+              </div>
+              <div>
+                <div className={cn('num text-xl font-semibold', errors > 0 && 'text-destructive')}>
+                  {errors}
+                </div>
+                <div className="text-muted-foreground text-[12px]">异常文件</div>
+              </div>
+            </div>
+          </>
         )}
       </div>
 
@@ -920,21 +927,7 @@ export function ConvertPage({
           >
             查看任务
           </Button>
-        ) : (
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={openReview}
-            disabled={!hasSource}
-            title={
-              previewStale
-                ? '来源 / 方向 / 参数有变更，需重新核对'
-                : '按当前方向与参数预演转换，不写盘'
-            }
-          >
-            {previewing ? '核对中…' : reviewPending ? '核对输出' : '核对输出'}
-          </Button>
-        )}
+        ) : null}
         {finished && taskId && (
           <Button size="sm" onClick={() => void openOutput()}>
             打开本批输出
@@ -976,6 +969,7 @@ export function ConvertPage({
         rows={view.map((r) => ({
           rel: r.rel,
           pages: r.pages,
+          pagesLabel: r.pagesUnknown ? '待统计' : undefined,
           outPath: r.outPath,
           statusText: STATUS_TEXT[r.status],
           statusTone: statusTone(r.status),

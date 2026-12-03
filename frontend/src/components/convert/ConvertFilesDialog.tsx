@@ -16,7 +16,9 @@ export function ConvertFilesDialog({
   onClose: () => void
   rows: {
     rel: string
+    /** 页数；页数未知时显示 pagesLabel（「待统计」）而非假值 */
     pages: number
+    pagesLabel?: string
     outPath: string
     statusText: string
     statusTone?: 'positive' | 'critical' | 'attention'
@@ -87,7 +89,9 @@ export function ConvertFilesDialog({
                 >
                   {r.rel}
                 </td>
-                <td className="px-2 py-[3px] text-right tabular-nums">{r.pages}</td>
+                <td className="px-2 py-[3px] text-right tabular-nums">
+                  {r.pagesLabel ?? r.pages}
+                </td>
                 <td className="max-w-[280px] truncate px-2 py-[3px] text-muted-foreground" title={r.outPath}>
                   {r.outPath}
                 </td>

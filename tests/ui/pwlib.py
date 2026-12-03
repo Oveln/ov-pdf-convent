@@ -504,14 +504,14 @@ def sample_dir(scene: str, names: list) -> Path:
 
 
 def pick_src(app, folder, wait: str | None = '扫描完成') -> None:
-    """Electron 桥路径选源目录：设定 mock 返回值 → 点「选择来源目录」。
+    """Electron 桥路径选源目录：设定 mock 返回值 → 点「选择目录」。
 
     wait 给定时等待扫描成功 toast；预期扫描失败 / 目录为空时传 None，由调用方自行断言。
     """
     page = app.page
     assert page is not None
     page.evaluate('p => { window.__ovPickFolder = p }', str(folder))
-    page.get_by_role('button', name='选择来源目录').click()
+    page.get_by_role('button', name='选择目录').click()
     if wait:
         toast(page, wait, kind='success', timeout=20_000)
 

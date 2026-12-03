@@ -19,7 +19,7 @@ export function OrientationGroup({
 }) {
   const name = useId()
   return (
-    <fieldset className="flex flex-wrap gap-x-4 gap-y-1">
+    <fieldset role="radiogroup" aria-label="页面方向" className="flex flex-wrap gap-x-4 gap-y-1">
       <legend className="sr-only">页面方向</legend>
       {ORIENTATION_ITEMS.map((it) => (
         <label
@@ -54,7 +54,7 @@ export function SameNameGroup({
 }) {
   const name = useId()
   return (
-    <fieldset className="flex flex-wrap gap-x-4 gap-y-1">
+    <fieldset role="radiogroup" aria-label="同名处理" className="flex flex-wrap gap-x-4 gap-y-1">
       <legend className="sr-only">同名处理</legend>
       {SAME_NAME_ITEMS.map((it) => (
         <label

@@ -281,7 +281,7 @@ export function recalcRows(
 /**
  * 覆盖统计（服务端 validate 不可用时的本地兜底）。
  * 卷模式（与 recalcRows 共用 resolveVolumePlan 判定）下逐卷只核对「表引用到的那段页」：
- * 卷尾未纳入分件表的页不算空洞（与后端一致，多出页汇总由 SheetSummary 呈现）。
+ * 卷尾未纳入分件表的页不算空洞（与后端一致，多出页汇总由核对输出对话框呈现）。
  */
 export function coverStats(
   rows: EditableRow[],

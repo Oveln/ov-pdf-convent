@@ -122,23 +122,22 @@ def test_c1(app: L.App) -> None:
     app.shot('c1-split-mode')
 
 
-@L.case('C2', '点「选择」挑样张目录（Electron 原生对话框路径）',
-       steps='点「原图像存储文件夹」右侧的「选择」→ 桥 mock 返回 backend/data/samples/archive → 自动扫描',
+@L.case('C2', '点「选择目录」挑样张目录（Electron 原生对话框路径）',
+       steps='点源目录右侧的「选择目录」→ 桥 mock 返回 backend/data/samples/archive → 自动扫描',
        expect='toast「扫描完成：40 个文件 / 40 页 / …」；路径框显示所选绝对路径且可改；'
-              '底部状态栏显示「共 40 个文件 · 40 页」；「扫描」按钮可用（可强制重扫）；'
+              '底部状态栏显示「共 40 个文件 · 40 页」（r2 审核 F1：独立「扫描」按钮已删，'
+              '强制重扫走「更多 → 重新扫描来源」）；'
               '切直接合并后合并清单 1 组（组名=源文件夹名 archive、页号 1-40、状态待处理、archive.pdf）')
 def test_c2(app: L.App) -> None:
     page = app.page
     choose = page.locator('input[placeholder*="扫描件"] ~ button').nth(0)
-    L.has_text(choose.inner_text(), '选择', '源目录选择按钮')
+    L.has_text(choose.inner_text(), '选择目录', '源目录选择按钮')
     L.pick_src(app, L.ARCHIVE, wait='扫描完成：40 个文件 / 40 页')
     page.wait_for_timeout(400)
 
     src = page.locator('input[placeholder*="扫描件"]').first
     L.eq(src.input_value(), str(L.ARCHIVE), '选择后的源路径框（绝对路径）')
     L.check(src.get_attribute('readonly') is None, '路径模式下源路径框应可编辑')
-    scan_btn = page.locator('input[placeholder*="扫描件"] ~ button').nth(1)
-    L.check(scan_btn.is_enabled(), '「扫描」应可点（可强制重扫刷新统计）')
     footer = page.locator('main [data-slot="page-footer"]')
     L.has_text(footer.inner_text(), '共 40 个文件', '底部文件数')
     L.has_text(footer.inner_text(), '40 页', '底部页数')
@@ -336,8 +335,11 @@ def test_c9(app: L.App) -> None:
     # 前两项用例有意留下空洞；主按钮必须先阻止缺页提交。
     L.check(L.button(page, '开始合并').is_disabled(), '有空洞时不允许开始')
     _fill_cell(page, 1, 2, '4-40')
-    page.wait_for_timeout(900)
-    L.check(L.button(page, '开始合并').is_enabled(), '校验通过后可以开始')
+    # 等校验完成（编辑后自动防抖重校验）：开始按钮启用即校验通过（r2 审核 F5：未校验不能开始）
+    L.check(
+        L.button(page, '开始合并').is_enabled(timeout=15_000),
+        '校验通过后可以开始',
+    )
     L.button(page, '开始合并').click()
     toast_text = L.toast(page, '已开始分件合并', timeout=15_000)
     m = re.search(r'([0-9a-f]{12})', toast_text)

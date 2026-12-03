@@ -12,6 +12,8 @@ import {
 } from '@/components/ui/select'
 import type { OutputFormat } from '@/lib/types'
 import { OUTPUT_FORMAT_LABELS } from '@/lib/types'
+import { OrientationGroup } from '@/components/dense/param-groups'
+import type { OrientationChoice } from '@/lib/orientation'
 
 /** 通用转换的全部参数（页面上只留方向单选；其余都收进本对话框，设计 §4） */
 export interface ConvertOpt {
@@ -19,21 +21,14 @@ export interface ConvertOpt {
   quality: string
   fmt: OutputFormat
   merge: boolean
-  autoRotate: boolean
-  rotateDeg: string
+  /** 页面方向五选一（设计 §12：默认「不转」；映射见 lib/orientation.ts） */
+  orientation: OrientationChoice
   keepStructure: boolean
   skipExisting: boolean
   overwrite: boolean
   /** 逐页出图方向是否打 zip；默认 false = 每个源文件一个同名文件夹 */
   zipOutput: boolean
 }
-
-const ROT_ITEMS = [
-  { value: '0', label: '不转' },
-  { value: '90', label: '顺转 90°' },
-  { value: '180', label: '180°' },
-  { value: '270', label: '顺转 270°' },
-]
 
 const FMT_ITEMS = [
   { value: 'searchable', label: OUTPUT_FORMAT_LABELS.searchable },
@@ -167,48 +162,13 @@ export function ConvertParamsDialog({
           保持文件夹结构
         </label>
 
-        <label
-          className="flex items-center gap-1"
-          title="按 EXIF 方向标签与文字方向自动把侧躺 90/270 的图转正；关掉则保持源方向"
-        >
-          <input
-            type="checkbox"
-            className="size-4 accent-primary"
-            checked={draft.autoRotate}
-            onChange={(e) => setDraft({ ...draft, autoRotate: e.target.checked })}
+        {/* 页面方向五选一（设计 §12/§12.1）：默认「不转」，与分件合并页同一控件 */}
+        <div className="flex items-start gap-2">
+          <span className="w-24 shrink-0 pt-0.5 font-medium">页面方向</span>
+          <OrientationGroup
+            value={draft.orientation}
+            onChange={(c) => setDraft({ ...draft, orientation: c })}
           />
-          自动转正
-        </label>
-
-        <div className="flex items-center gap-2">
-          <span
-            className="w-24 shrink-0 font-medium"
-            title="人工兜底：整批先顺时针再转这个角度（自动转正之前生效），用于 180° 倒置等自动判不出的情况"
-          >
-            手动旋转
-          </span>
-          <Select
-            items={ROT_ITEMS}
-            value={draft.rotateDeg}
-            onValueChange={(v) => {
-              if (v) setDraft({ ...draft, rotateDeg: v })
-            }}
-          >
-            <SelectTrigger
-              size="sm"
-              className="w-40 text-[13px] data-[size=sm]:rounded-[4px]"
-              aria-label="手动旋转方向"
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {ROT_ITEMS.map((it) => (
-                <SelectItem key={it.value} value={it.value}>
-                  {it.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
         </div>
 
         {isZipDir && (

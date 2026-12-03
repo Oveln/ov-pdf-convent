@@ -47,9 +47,19 @@ function SaveDot({ state, onRetry }: { state: SaveState; onRetry?: () => void })
 }
 
 /** 默认值行：标签和说明在左，操作在右；窄窗口允许说明换行。 */
-function Row({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+function Row({
+  label,
+  hint,
+  error,
+  children,
+}: {
+  label: string
+  hint?: string
+  error?: string | null
+  children: ReactNode
+}) {
   return <div className="wb-setting-row" data-setting-label={label} role="group" aria-label={label}>
-    <div className="wb-setting-description"><span>{label}</span>{hint && <p>{hint}</p>}</div>
+    <div className="wb-setting-description"><span>{label}</span>{hint && <p>{hint}</p>}{error && <p className="text-destructive" role="alert">{error}</p>}</div>
     <div className="wb-setting-control">{children}</div>
   </div>
 }
@@ -112,6 +122,9 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
   const [dpiState, setDpiState] = useState<SaveState>('idle')
   const [qualityState, setQualityState] = useState<SaveState>('idle')
   const [workersState, setWorkersState] = useState<SaveState>('idle')
+  // 行内错误说明（r2 审核 M4：越界/非法不静默改值，也不只用 toast）
+  const [dpiError, setDpiError] = useState<string | null>(null)
+  const [qualityError, setQualityError] = useState<string | null>(null)
 
   useEffect(() => {
     let alive = true
@@ -141,16 +154,26 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
     const n = Number(raw)
     if (!Number.isFinite(n) || n <= 0) {
       setDpi(String(readNumPref(PREF.dpi, 300)))
+      setDpiState('error')
+      setDpiError('请输入 72–600 之间的整数（当前值无效，已回退）')
       return
     }
     const clamped = Math.min(600, Math.max(72, Math.round(n)))
+    if (clamped !== Math.round(n)) {
+      // 越界不静默夹值（r2 审核 M4）：保留输入，行内说明 + 显式提示
+      setDpi(String(Math.round(n)))
+      setDpiState('error')
+      setDpiError(`超出范围：DPI 需在 72–600 之间，当前输入 ${Math.round(n)}`)
+      return
+    }
     setDpi(String(clamped))
-    if (clamped !== Math.round(n)) toast.info('DPI 已按 72–600 的范围调整为 ' + clamped)
+    setDpiError(null)
     try {
       writePref(PREF.dpi, String(clamped))
       setDpiState('saved')
     } catch {
       setDpiState('error')
+      setDpiError('保存失败（写入本地偏好失败），可重试')
     }
   }
 
@@ -158,17 +181,47 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
     const n = Number(raw)
     if (!Number.isFinite(n) || n <= 0) {
       setQuality(String(readNumPref(PREF.quality, 80)))
+      setQualityState('error')
+      setQualityError('请输入 50–95 之间的整数（当前值无效，已回退）')
       return
     }
     const clamped = Math.min(95, Math.max(50, Math.round(n)))
+    if (clamped !== Math.round(n)) {
+      setQuality(String(Math.round(n)))
+      setQualityState('error')
+      setQualityError(`超出范围：质量需在 50–95 之间，当前输入 ${Math.round(n)}`)
+      return
+    }
     setQuality(String(clamped))
-    if (clamped !== Math.round(n)) toast.info('质量已按 50–95 的范围调整为 ' + clamped)
+    setQualityError(null)
     try {
       writePref(PREF.quality, String(clamped))
       setQualityState('saved')
     } catch {
       setQualityState('error')
+      setQualityError('保存失败（写入本地偏好失败），可重试')
     }
+  }
+
+  /**
+   * 保存并行线程数（r2 审核 F7）：失败时不清空输入、不回滚到旧值——
+   * 保留用户输入 + 行内错误（SaveDot 提供重试），重试用当前框里的值再提交。
+   */
+  const saveWorkers = (n: number) => {
+    setWorkersState('saving')
+    api
+      .saveWorkers(n)
+      .then((c) => {
+        setWorkers(String(c.workers))
+        setSavedWorkers(String(c.workers))
+        setWorkersLoadError(false)
+        setWorkersState('saved')
+        toast.success(`并行线程数已设为 ${c.workers}（下一个任务生效）`)
+      })
+      .catch((e) => {
+        setWorkersState('error')
+        toast.error(`保存失败：${e instanceof Error ? e.message : '未知错误'}（输入已保留，可修改后失焦重试或点「重试」）`)
+      })
   }
 
   /** 恢复输出默认值：只动 DPI / JPEG 质量；引擎、线程、主题、输出目录、已有作业不受影响 */
@@ -196,7 +249,7 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
             testid="daily-defaults"
             summary={`新建任务时使用 · DPI ${dpi} · 质量 ${quality}`}
           >
-            <Row label="默认 DPI" hint="扫描件建议 300，识别更准、耗时也更长">
+            <Row label="默认 DPI" hint="扫描件建议 300，识别更准、耗时也更长" error={dpiError}>
               <div className="flex items-center gap-2">
                 <Input
                   type="number"
@@ -212,7 +265,7 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
               </div>
             </Row>
 
-            <Row label="默认 JPEG 质量" hint="50–95，作用于全部页面模式（含黑白转灰度）；TIFF 输出的黑白页仍为 CCITT G4">
+            <Row label="默认 JPEG 质量" hint="50–95，作用于全部页面模式（含黑白转灰度）；TIFF 输出的黑白页仍为 CCITT G4" error={qualityError}>
               <div className="flex items-center gap-2">
                 <Input
                   type="number"
@@ -311,29 +364,22 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
                     const n = Math.round(Number(workers))
                     if (!Number.isFinite(n) || n < 1 || n > 16) {
                       setWorkers(savedWorkers ?? '') // 非法值不留在框里，回退到已知值
+                      setWorkersState('error')
                       toast.error('并行线程数应在 1–16 之间，已恢复原值')
                       return
                     }
                     if (String(n) === savedWorkers) return // 没变化不重复提交
-                    setWorkersState('saving')
-                    api
-                      .saveWorkers(n)
-                      .then((c) => {
-                        setWorkers(String(c.workers))
-                        setSavedWorkers(String(c.workers))
-                        setWorkersLoadError(false)
-                        setWorkersState('saved')
-                        toast.success(`并行线程数已设为 ${c.workers}（下一个任务生效）`)
-                      })
-                      .catch((e) => {
-                        setWorkers(savedWorkers ?? '') // 保存失败也要回退，别显示「看似已保存」
-                        setWorkersState('error')
-                        toast.error(`保存失败：${e instanceof Error ? e.message : '未知错误'}`)
-                      })
+                    saveWorkers(n)
                   }}
                   className="h-6 w-24 rounded-[3px] px-1.5 py-0 text-[12px] md:text-[12px]"
                 />
-                <SaveDot state={workersState} />
+                <SaveDot
+                  state={workersState}
+                  onRetry={() => {
+                    const n = Math.round(Number(workers))
+                    if (Number.isFinite(n) && n >= 1 && n <= 16) saveWorkers(n)
+                  }}
+                />
               </div>
             </Row>
           </Group>

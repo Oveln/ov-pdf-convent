@@ -1,4 +1,4 @@
-import { useRef } from 'react'
+import { useEffect, useRef } from 'react'
 import { ChevronDown, MoreHorizontal } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 
@@ -20,7 +20,8 @@ export interface MenuGroup {
 
 /**
  * 通用「更多」下拉菜单（设计 §3.6/§4.5：次要入口集中到一个菜单，行不铺按钮）。
- * details/summary 原生实现（无依赖）：点击外部 / Esc 关闭；分组标题 + 分隔线。
+ * details/summary 原生实现（无依赖）：点击外部 / Esc / 选中菜单项关闭；分组标题 + 分隔线。
+ * 注意：不监听 blur 关闭——任务行轮询重渲染会移走焦点元素，blur 会把还没点到的菜单自己收起。
  */
 export function MoreMenu({
   label = '更多',
@@ -40,13 +41,21 @@ export function MoreMenu({
     detailsRef.current.open = false
   }
 
+  // 点外部关闭：用 document pointerdown 而不是 blur（见上），轮询重渲染不打断用户操作
+  useEffect(() => {
+    const onDoc = (e: PointerEvent) => {
+      if (detailsRef.current?.open && !detailsRef.current.contains(e.target as Node)) {
+        detailsRef.current.open = false
+      }
+    }
+    document.addEventListener('pointerdown', onDoc)
+    return () => document.removeEventListener('pointerdown', onDoc)
+  }, [])
+
   return (
     <details
       ref={detailsRef}
       className="group/more relative z-20 shrink-0"
-      onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false
-      }}
       onKeyDown={(event) => {
         if (event.key === 'Escape' && event.currentTarget.open) {
           event.preventDefault()

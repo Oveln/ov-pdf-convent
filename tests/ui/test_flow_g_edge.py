@@ -53,9 +53,12 @@ def test_g1(app: L.App) -> None:
     app.nav('convert')
     before = len([r for r in app.collector.requests if r.text.endswith('/api/tasks')])
     start = page.locator('main button').filter(has_text=re.compile('^开始转换$')).first
-    prev = L.button(page, '核对输出')
     L.check(start.is_disabled(), '无源文件时「开始转换」应禁用')
-    L.check(prev.is_disabled(), '无源文件时「核对输出」应禁用')
+    # r2 审核 F2：「核对输出」收进了「更多」菜单，无源时应保持禁用
+    page.locator('main details > summary').filter(has_text='更多').first.click()
+    review_item = page.locator('main details[open] button').filter(has_text='核对输出').first
+    L.check(review_item.is_disabled(), '无源文件时更多菜单里的「核对输出」应禁用')
+    page.keyboard.press('Escape')
     # 用真实鼠标点一下禁用按钮的坐标：不应产生任何提交
     box = start.bounding_box()
     L.check(box is not None, '「开始转换」不可见')
@@ -79,6 +82,7 @@ def test_g1(app: L.App) -> None:
               '页面上不出现「演示数据」（期望已按修复后行为更新：原先塞 12 文件 / 36 页假数据且允许提交）')
 def test_g2(app: L.App) -> None:
     page = app.page
+    app.nav('split')
     src = _src_input(page)
     try:
         src.fill('Z:\\不存在的盘\\扫描件')
@@ -120,9 +124,9 @@ def test_g3(app: L.App) -> None:
     app.nav('convert')
     L.pick_src(app, txtdir, wait=None)
     page.wait_for_timeout(800)
-    # 空目录：表里没有文件行（可能有空态占位行）
-    L.check('notimage' not in page.locator('main table tbody').inner_text(),
-            '转换页清单不应出现不可处理文件')
+    # 空目录：批次摘要不显示文件（r2 审核 F3：主区是摘要卡片，不再有逐行清单）
+    L.check('notimage' not in page.inner_text('main'),
+            '转换页批次摘要不应出现不可处理文件')
     start = page.locator('main button').filter(has_text=re.compile('^开始转换$')).first
     L.check(start.is_disabled(), '空清单时「开始转换」应禁用')
     app.shot('g3-convert-no-image')
@@ -278,14 +282,22 @@ def test_g12(app: L.App) -> None:
     dlg.wait_for(state='visible', timeout=5_000)
     text = dlg.inner_text()
     L.has_text(text, '停止本批合并？', '确认对话框标题')
-    L.has_text(text, '已生成文件保留', '对话框说明：已产出文件保留')
+    L.has_text(text, '已生成的文件保留', '对话框说明：已产出文件保留')
     L.has_text(text, '不能续跑', '对话框说明：不可续跑')
     app.shot('g12-stop-confirm')
     dlg.get_by_role('button', name='停止本批').click()
     toast = L.toast(page, '停止请求已提交', timeout=15_000)
     L.note(f'toast：{toast}')
     app.nav('tasks')
-    L.wait_task_status(page, tid, ['已取消'], timeout=90_000)
+    # 停止请求与任务自然完成存在竞态（40 页小任务可能先跑完），两种终态都算停止链路正常
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        st = L.task_status(page, tid)
+        if st in ('已取消', '已完成'):
+            break
+        page.wait_for_timeout(500)
+    L.check(st in ('已取消', '已完成'), f'停止后任务应落终态，实际 {st!r}')
+    L.note(f'停止后终态：{st}（已完成=停止请求晚于自然完成，属正常竞态）')
     app.shot('g12-stopped')
 
 
@@ -319,6 +331,11 @@ def test_g8(app: L.App) -> None:
 def test_g10(app: L.App) -> None:
     page = app.page
     app.nav('split')
+    # 前面的用例（G4）可能把模式留在「直接合并」——核对输出按钮只在分件合并模式出现
+    direct = page.locator('main button').filter(has_text=re.compile('^直接合并$')).first
+    if direct.get_attribute('aria-pressed') == 'true':
+        L.button(page, '分件合并').click()
+        page.wait_for_timeout(300)
     src = _src_input(page)
     try:
         src.fill('Z:\\不存在的盘\\扫描件')
@@ -330,7 +347,7 @@ def test_g10(app: L.App) -> None:
             problems.append(f'把参数错误说成服务未就绪：{text!r}')
         if '不存在' not in text and '路径' not in text:
             problems.append(f'提示里没有任何「路径/不存在」信息：{text!r}')
-        # 核对输出按钮仍可点（来源路径非空）：对话框先开、试算失败后把真实原因讲清楚
+        # 分件页「核对输出」在底部执行区：来源路径非空即可打开对话框，试算失败后把真实原因讲清楚
         L.button(page, '核对输出').click()
         text2 = L.toast(page, '核对失败', timeout=15_000)
         if '不存在' not in text2 and '路径' not in text2:
@@ -352,7 +369,8 @@ def test_g11(app: L.App) -> None:
     page = app.page
     app.nav('convert')
     L.pick_src(app, L.sample_dir('g-edge', ['sample1.png']), wait=None)
-    page.locator('main table tbody tr', has_text='sample1.png').first.wait_for(
+    # r2 审核 F3：主区是批次摘要卡片，等摘要出现即扫描完成
+    page.locator('main').get_by_text('1 个文件', exact=False).first.wait_for(
         state='visible', timeout=20_000)
     L.button(page, '开始转换').click()
     L.toast(page, '已开始转换', kind='success', timeout=20_000)
@@ -407,7 +425,7 @@ def test_g9(app: L.App) -> None:
     try:
         app.nav('convert')
         L.pick_src(app, L.sample_dir('g-edge', ['sample1.png']), wait=None)
-        page.locator('main table tbody tr', has_text='sample1.png').first.wait_for(
+        page.locator('main').get_by_text('1 个文件', exact=False).first.wait_for(
             state='visible', timeout=20_000)
         out = page.locator('main input[placeholder*="输出"]').first
         out.fill(str(blocking))

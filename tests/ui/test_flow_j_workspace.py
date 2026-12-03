@@ -122,9 +122,11 @@ def test_j2(app: L.App) -> None:
             L.check(src_box['y'] + src_box['height'] <= out_box['y'], f'{key} 的源与输出应各占一行：{narrow}')
             L.check(abs(src_box['x'] - out_box['x']) <= 1 and abs(src_box['width'] - out_box['width']) <= 1,
                     f'{key} 的两行路径输入框应对齐：{narrow}')
+            # r2 审核 M1a：源按钮「选择目录」、输出按钮「更改输出」；键盘 Tab 从源输入进入源按钮
+            btn_names = {'来源目录': '选择目录', '输出根目录': '更改输出'}
             for label in ('来源目录', '输出根目录'):
                 field = main.get_by_role('textbox', name=label, exact=True)
-                choose = main.get_by_role('button', name=f'选择{label}', exact=True)
+                choose = main.get_by_role('button', name=btn_names[label], exact=True)
                 expect(field).to_be_visible()
                 expect(choose).to_be_enabled()
                 field_box, choose_box = field.bounding_box(), choose.bounding_box()

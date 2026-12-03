@@ -1,5 +1,5 @@
 import { useId } from 'react'
-import { FolderOpen, LoaderCircle, Search } from 'lucide-react'
+import { FolderOpen, LoaderCircle } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -13,8 +13,6 @@ interface Props {
   onSourceChange: (v: string) => void
   /** 回车/失焦触发扫描（同目录未变化时跳过，避免失焦重复扫） */
   onSourceCommit: () => void
-  /** 「扫描」按钮：强制重扫（含同目录，用于目录内容变化后刷新统计）；缺省回落到 onSourceCommit */
-  onScan?: () => void
   onPickSource: () => void
   scanning: boolean
   /** 输出根目录（产物落在 <该目录>/<时间戳>_<任务号>/ 子目录里） */
@@ -42,7 +40,6 @@ export function FolderBar({
   sourceHint,
   onSourceChange,
   onSourceCommit,
-  onScan,
   onPickSource,
   scanning,
   output,
@@ -77,25 +74,19 @@ export function FolderBar({
           size="sm"
           variant="outline"
           className={ACTION}
-          aria-label={`选择${sourceLabel}`}
+          aria-label="选择目录"
+          title="选择来源目录"
           onClick={onPickSource}
         >
           <FolderOpen className="size-4" />
-          选择
+          选择目录
         </Button>
-        {/* 设计 §3.2/§4.2：提交路径即自动扫描，常驻「扫描」按钮移除；强制重扫收进「更多」菜单 */}
-        {onScan && (
-          <Button
-            size="sm"
-            variant="ghost"
-            className={ACTION}
-            disabled={scanning || !source.trim()}
-            onClick={onScan}
-            title="扫描 / 重新扫描目录（目录里新添或删除了文件也点这里刷新统计）"
-          >
-            {scanning ? <LoaderCircle className="size-4 animate-spin" /> : <Search className="size-4" />}
-            扫描
-          </Button>
+        {/* 设计 §3.2/§4.2：提交路径即自动扫描，无「扫描」按钮；强制重扫收进「更多」菜单 */}
+        {scanning && (
+          <span className="inline-flex items-center gap-1 text-xs text-muted-foreground" role="status">
+            <LoaderCircle className="size-3.5 animate-spin" />
+            正在读取目录…
+          </span>
         )}
         {sourceHint && (
           <div id={hintId} className="col-span-full flex flex-wrap gap-x-2 text-xs text-muted-foreground sm:[grid-column:2/-1]">
@@ -122,12 +113,12 @@ export function FolderBar({
           size="sm"
           variant="outline"
           className={ACTION}
-          aria-label={`选择${outputLabel}`}
+          aria-label={`更改输出`}
           onClick={onPickOutput}
-          title="选择输出根目录（产物落在 <该目录>/<时间戳>_<任务号>/）"
+          title="更改输出根目录（产物落在 <该目录>/<时间戳>_<任务号>/；已有输出不受影响）"
         >
           <FolderOpen className="size-4" />
-          选择
+          更改输出
         </Button>
       </div>
     </div>
