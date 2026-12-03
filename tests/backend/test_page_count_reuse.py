@@ -581,3 +581,97 @@ def test_split_merge_run_plans_from_snapshot(tmp_path, src_dir, page_calls, pipe
     # 页流顺序 = 自然排序（doc.pdf 3 页在前、vol.tiff 2 页在后），count 全部来自快照
     assert page_calls == []
 
+
+@pytest.fixture
+def defer_tiff_dir(tmp_path, sample_tiff):
+    folder = tmp_path / "defer-tiff"
+    folder.mkdir()
+    shutil.copyfile(sample_tiff, folder / sample_tiff.name)
+    return folder, archive.page_count(sample_tiff)
+
+
+def _post_defer_scan(folder):
+    """直接向 ASGI router POST，不依赖可选的 TestClient/httpx 包。"""
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    app.include_router(routes.router)
+    body = json.dumps({"folder": str(folder), "defer_pages": True}).encode()
+    sent = []
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "http", "path": "/api/scan",
+        "raw_path": b"/api/scan", "query_string": b"", "root_path": "",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 8013),
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(app(scope, receive, send))
+    assert sent[0]["status"] == 200
+    return json.loads(b"".join(m.get("body", b"") for m in sent))
+
+
+def test_defer_scan_small_tiff_returns_completed_snapshot(defer_tiff_dir):
+    """A：小目录的完成页数必须随 HTTP 快照返回，不能依赖先到的 WS。"""
+    folder, expected = defer_tiff_dir
+    response = _post_defer_scan(folder)
+    assert response["pages_pending"] is False
+    assert response["files"][0]["pages"] == expected
+
+
+def test_defer_scan_retry_refreshes_pending_snapshot(defer_tiff_dir, monkeypatch):
+    """B：首次不等待会 pending；恢复短等待后重扫可拿到完整快照。"""
+    folder, expected = defer_tiff_dir
+    gate = threading.Event()
+    real_count = fs._count_pages
+    real_spawn = routes._spawn_page_fill
+    threads = []
+
+    def spawn(scan, fsmod):
+        thread = real_spawn(scan, fsmod)
+        if thread is not None:
+            threads.append(thread)
+        return thread
+
+    monkeypatch.setattr(routes, "_spawn_page_fill", spawn)
+    monkeypatch.setattr(routes, "_PAGE_FILL_JOIN_S", 0.0)
+    monkeypatch.setattr(fs, "_count_pages",
+                        lambda paths: (gate.wait(10), real_count(paths))[1])
+    try:
+        first = _post_defer_scan(folder)
+        assert first["pages_pending"] is True
+        assert first["files"][0]["pages"] is None
+    finally:
+        gate.set()
+        for thread in threads:
+            thread.join(5)
+    monkeypatch.setattr(routes, "_PAGE_FILL_JOIN_S", 0.25)
+    second = _post_defer_scan(folder)
+    assert second["pages_pending"] is False
+    assert second["files"][0]["pages"] == expected
+
+
+def test_spawn_page_fill_returns_thread_without_join(defer_tiff_dir, monkeypatch):
+    """C：不等待时仍返回真实 Thread，并入已有队列时返回 None。"""
+    folder, _ = defer_tiff_dir
+    gate = threading.Event()
+    real_count = fs._count_pages
+    monkeypatch.setattr(routes, "_PAGE_FILL_JOIN_S", 0.0)
+    monkeypatch.setattr(fs, "_count_pages",
+                        lambda paths: (gate.wait(10), real_count(paths))[1])
+    thread = routes._spawn_page_fill(fs.scan_folder(folder, defer_pages=True), fs)
+    try:
+        assert isinstance(thread, threading.Thread)
+        thread.join(routes._PAGE_FILL_JOIN_S)
+        assert thread.is_alive()
+        assert routes._spawn_page_fill(fs.scan_folder(folder, defer_pages=True), fs) is None
+    finally:
+        gate.set()
+        if isinstance(thread, threading.Thread):
+            thread.join(5)

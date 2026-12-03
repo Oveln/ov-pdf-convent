@@ -525,6 +525,23 @@ export function SplitPage({
     }
   }, [])
 
+  // WS 事件不可重放：断线/重连或响应晚于事件时，短暂重扫兜底；主路径仍是 WS。
+  // 每个目录最多重试两次，避免后台标签页持续轮询；完成或换目录时清零。
+  const pageFillRetry = useRef({ folder: '', count: 0 })
+  useEffect(() => {
+    const folder = scan?.folder ?? ''
+    if (pageFillRetry.current.folder !== folder || !scan?.pages_pending) {
+      pageFillRetry.current = { folder, count: 0 }
+    }
+    if (!scan?.pages_pending || pageFillRetry.current.count >= 2) return
+    const timer = setTimeout(() => {
+      pageFillRetry.current.count += 1
+      void scanFolder(folder)
+    }, 3000)
+    // 终态、目录变化及卸载都会清 timer；chunk 更新也会重新确认 pending。
+    return () => clearTimeout(timer)
+  }, [scan, scanFolder])
+
   const onSourceChange = (v: string) => {
     setSrcFolder(v)
     setScanError('')

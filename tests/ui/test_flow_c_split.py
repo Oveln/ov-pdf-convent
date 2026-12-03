@@ -507,3 +507,30 @@ def test_c12(app: L.App) -> None:
     mirror = page.evaluate("() => JSON.parse(sessionStorage.getItem('ov.tab.split'))")
     L.eq(mirror['data']['namePatternMigrationRev'], 1, '迁移版本不因用户重新选择而回退')
     app.shot('c12-explicit-kept')
+
+
+@L.case('C13', '多页 TIFF 扫描完成后自动解除开始按钮禁用',
+        steps='选择仅含多页 TIFF 与 PNG 的目录 → 等扫描 → 不手动重扫',
+        expect='8 秒内开始合并可用，底部不再显示统计页数')
+def test_c13(app: L.App) -> None:
+    page = app.page
+    app.nav('split')
+    L.button(page, '直接合并').click()
+    folder = L.sample_dir('c-split/defer-tiff', ['sample_multi.tiff', 'sample1.png'])
+
+    # 固定复现响应晚于 WS 的窗口，避免测试依赖本机线程/网络调度速度。
+    def delayed_scan(route):
+        response = route.fetch()
+        page.wait_for_timeout(250)
+        route.fulfill(response=response)
+
+    page.route('**/api/scan', delayed_scan)
+    try:
+        L.pick_src(app, folder)
+        start = L.button(page, '开始合并')
+        L.expect(start).to_be_enabled(timeout=8000)
+        footer = page.locator('main [data-slot="page-footer"]')
+        L.expect(footer).not_to_contain_text(re.compile('正在(?:后台)?统计|页数统计中'))
+    finally:
+        page.unroute('**/api/scan', delayed_scan)
+    app.shot('c13-tiff-ready')

@@ -257,6 +257,10 @@ def scan_folder_endpoint(payload: dict):
     ``null`` 并带 ``pages_pending/pending_count``，页数由后台线程补齐，逐批以
     WebSocket 事件 ``scan_progress``（``{folder, files:[{path,pages}]}``）推送，
     直到补完。缺省行为不变（当场数完页再返回）。
+
+    不能在线程启动前复制响应：小目录的补页事件可能先于 HTTP 响应到达，
+    前端尚无该目录快照而丢弃事件，随后旧副本会让 pending 永远为真。
+    先短暂等待补页，再复制 live scan，让快速完成的页数直接随响应返回。
     """
     from ..core import fs as fsmod
 
@@ -278,10 +282,11 @@ def scan_folder_endpoint(payload: dict):
     except OSError as e:
         raise HTTPException(400, f"目录不可读：{humanize(e)}") from e
     if defer and scan.get("pages_pending"):
-        # 后台补页：响应体是独立副本（线程继续改原 scan 不影响 JSON 序列化）
-        resp = {**scan, "files": [dict(f) for f in scan["files"]]}
-        _spawn_page_fill(scan, fsmod)
-        return resp
+        thread = _spawn_page_fill(scan, fsmod)
+        if thread is not None:
+            thread.join(_PAGE_FILL_JOIN_S)
+        # 等待后才从 live scan 复制；超时后线程继续改原字典，不影响序列化。
+        return {**scan, "files": [dict(f) for f in scan["files"]]}
     return scan
 
 
@@ -293,15 +298,18 @@ _page_fill_active: dict[str, list] = {}
 #: 每批文件数：万级目录一次事件塞几万条会把 WS 帧撑爆，64 条一批（JSON 数十
 #: KB）在弱机上可即时处理。模块常量便于测试注入小批验证分批行为。
 _PAGE_FILL_BATCH = 64
+#: 给小目录补页一个短窗口，避免 WS 事件先于 HTTP 快照被前端丢弃；
+#: 大目录最多等 0.25 秒，仍以 pending 响应和后续事件增量更新。
+_PAGE_FILL_JOIN_S = 0.25
 
 
-def _spawn_page_fill(scan: dict, fsmod) -> None:
+def _spawn_page_fill(scan: dict, fsmod) -> threading.Thread | None:
     """后台线程补齐 ``pages=None`` 的 PDF/TIFF 页数，逐批推 ``scan_progress``。
 
     批大小 ``_PAGE_FILL_BATCH``（64）：万级目录一次事件塞几万条会把 WS 帧
     撑爆，前端也要能增量消费；64 条一批（JSON 数十 KB）在弱机上可即时处理。
-    全程只动 ``scan`` 原始字典，HTTP 响应已返回独立副本，不存在与序列化的
-    数据竞争。
+    全程只动 ``scan`` 原始字典，路由在短暂 join 后才复制 HTTP 响应。
+    返回新启动的线程；并入已有队列时返回 None，由原线程继续处理。
 
     去重语义：同目录重复请求**并入**在跑线程的队列，而不是直接丢弃——两次
     扫描之间新增的 PDF/TIFF 不在旧线程的初始列表里，直接 return 会让这些
@@ -377,7 +385,9 @@ def _spawn_page_fill(scan: dict, fsmod) -> None:
                 if _page_fill_active.get(folder) is queue:
                     _page_fill_active.pop(folder, None)
 
-    threading.Thread(target=_run, name="scan-defer-pages", daemon=True).start()
+    thread = threading.Thread(target=_run, name="scan-defer-pages", daemon=True)
+    thread.start()
+    return thread
 
 
 @router.post("/scan/export")
