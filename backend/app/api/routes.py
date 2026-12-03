@@ -290,14 +290,18 @@ def scan_folder_endpoint(payload: dict):
 #: dict 兼作「线程还活着」标记；为空且线程已取完才退出。
 _page_fill_lock = threading.Lock()
 _page_fill_active: dict[str, list] = {}
+#: 每批文件数：万级目录一次事件塞几万条会把 WS 帧撑爆，64 条一批（JSON 数十
+#: KB）在弱机上可即时处理。模块常量便于测试注入小批验证分批行为。
+_PAGE_FILL_BATCH = 64
 
 
 def _spawn_page_fill(scan: dict, fsmod) -> None:
     """后台线程补齐 ``pages=None`` 的 PDF/TIFF 页数，逐批推 ``scan_progress``。
 
-    批大小 64：万级目录一次事件塞几万条会把 WS 帧撑爆，前端也要能增量消费；
-    64 条一批（JSON 数十 KB）在弱机上可即时处理。全程只动 ``scan`` 原始字典，
-    HTTP 响应已返回独立副本，不存在与序列化的数据竞争。
+    批大小 ``_PAGE_FILL_BATCH``（64）：万级目录一次事件塞几万条会把 WS 帧
+    撑爆，前端也要能增量消费；64 条一批（JSON 数十 KB）在弱机上可即时处理。
+    全程只动 ``scan`` 原始字典，HTTP 响应已返回独立副本，不存在与序列化的
+    数据竞争。
 
     去重语义：同目录重复请求**并入**在跑线程的队列，而不是直接丢弃——两次
     扫描之间新增的 PDF/TIFF 不在旧线程的初始列表里，直接 return 会让这些
@@ -323,7 +327,7 @@ def _spawn_page_fill(scan: dict, fsmod) -> None:
             return fsmod._count_pages([_Path(f["path"]) for f in chunk])
 
         try:
-            batch = 64
+            batch = _PAGE_FILL_BATCH
             while True:
                 # 锁内一次做完「取批 / 看空 / 并入新文件」：并入线程在
                 # _spawn_page_fill 里也要拿同一把锁，所以队列刚空就并发并入

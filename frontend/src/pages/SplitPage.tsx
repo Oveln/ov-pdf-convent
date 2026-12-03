@@ -264,6 +264,11 @@ export function SplitPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  // 首轮 render 抓住原始 query：深链 effect 在同一 commit 里先执行并
+  // replaceState 清掉 ?folder=，挂载重扫 effect 再读 location.search 永远读
+  // 不到 —— 守卫曾是死代码（审核 Minor②）。ref 在任何 effect 之前就固定住。
+  const initialQuery = useRef(new URLSearchParams(window.location.search))
+
   /** defer_pages 扫描：PDF/TIFF 页数还在后台统计（scan_progress 事件逐批回填）。
    *  期间 totalPages 未知 → 「开始」禁用（fail-closed），分件表照常可编辑。 */
   const pagesPending = !!scan?.pages_pending
@@ -337,7 +342,7 @@ export function SplitPage({
   // 深链场景（?folder=）已在上面 effect 里扫描，跳过避免双扫。
   useEffect(() => {
     if (!scan?.pages_pending || !scan.folder) return
-    if (new URLSearchParams(location.search).get('folder')) return
+    if (initialQuery.current.get('folder')) return
     void scanFolder(scan.folder)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])

@@ -353,8 +353,10 @@ def _terminal_seen(events: list[dict], timeout: float = 15.0) -> bool:
 
 
 def test_scan_endpoint_defer_batches_scan_progress(src_dir, page_calls, monkeypatch):
-    """/api/scan defer_pages：响应零开文件；scan_progress 分批（每批 ≤64）推送，
-    最后一批 ``files: []`` 为终态（F1）。"""
+    """/api/scan defer_pages：响应零开文件；scan_progress 按批（``_PAGE_FILL_BATCH``）
+    推送，最后一批 ``files: []`` 为终态（F1）。审核 Minor④ 回归：旧断言
+    ``len≤64`` 只有 2 个待数页文件时恒真——这里把批常量注入成 1、给足 3 个
+    PDF/TIFF，断言「确实分了 3 批、每批恰 1 个文件」。"""
     events: list[dict] = []
     monkeypatch.setattr(routes.bus, "publish",
                         lambda type_, data: events.append(data))
@@ -363,22 +365,28 @@ def test_scan_endpoint_defer_batches_scan_progress(src_dir, page_calls, monkeypa
     real_count = fs._count_pages
     monkeypatch.setattr(fs, "_count_pages",
                         lambda paths: (gate.wait(10), real_count(paths))[1])
+    _make_pdf(src_dir / "extra.pdf", 1)              # 第 3 个待数页文件
+    monkeypatch.setattr(routes, "_PAGE_FILL_BATCH", 1)   # 每文件一批
     resp = routes.scan_folder_endpoint(
         {"folder": str(src_dir), "recursive": True, "defer_pages": True})
-    assert resp["pages_pending"] is True and resp["pending_count"] == 2
+    assert resp["pages_pending"] is True and resp["pending_count"] == 3
     by_name = {f["name"]: f for f in resp["files"]}
-    assert by_name[_PDF]["pages"] is None and by_name[_TIFF]["pages"] is None
+    assert (by_name[_PDF]["pages"], by_name[_TIFF]["pages"],
+            by_name["extra.pdf"]["pages"]) == (None, None, None)
     assert by_name["img.png"]["pages"] == 1          # 纯图像立即可用
     assert page_calls == []                          # 线程被卡住：响应时还没数页
     gate.set()
 
     assert _terminal_seen(events), f"终态事件没到：{events}"
     batches = [e for e in events if e["files"]]
-    assert batches, "没有任何批次事件"
-    assert all(len(b["files"]) <= 64 for b in batches)
+    assert len(batches) == 3, f"批常量=1 时应正好 3 批：{events}"
+    assert all(len(b["files"]) == 1 for b in batches)
+    assert {b["files"][0]["path"] for b in batches} == {
+        str(src_dir / _PDF), str(src_dir / _TIFF), str(src_dir / "extra.pdf")}
     assert all(b["folder"] == str(src_dir.resolve()) for b in batches)
     # 页数确实被补上了（每个 PDF/TIFF 恰好数一次）
-    assert sorted(page_calls) == [str(src_dir / _PDF), str(src_dir / _TIFF)]
+    assert sorted(page_calls) == [str(src_dir / _PDF), str(src_dir / "extra.pdf"),
+                                  str(src_dir / _TIFF)]
 
 
 def test_spawn_page_fill_merges_new_files_into_running_thread(src_dir, page_calls,
