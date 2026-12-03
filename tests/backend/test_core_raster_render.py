@@ -154,33 +154,51 @@ def test_png_and_jpg_bytes_headers():
 
 
 # ---------------------------------------------------------------- encode_for_pdf
+# 2026-12 taskflow #3：encode_for_pdf 改 **JPEG 优先**（quality 缺省
+# settings.JPEG_QUALITY，来自任务 jpeg_quality）——300dpi A4 实测 JPEG 编码
+# 19ms/1.7MB vs PNG 634ms/14MB，档案扫描件标准做法；任一边超过 JPEG 65500
+# 上限或编码异常 → **按页回退 PNG**（超宽页回归场景不再整批失败）。
+# 旧「全 PNG」断言（b19cb4a 前的行为）随本次改动一并更新。
 
 
-def test_encode_for_pdf_bilevel_is_png():
+def test_encode_for_pdf_bilevel_is_jpeg():
+    # 黑白二值转灰度走 JPEG：档案扫描常规做法，体积约为 PNG 的 1/8
     data, ext = raster.encode_for_pdf(make_image((20, 20), color=1, mode="1"))
-    assert ext == "png" and data.startswith(b"\x89PNG")
+    assert ext == "jpg" and data.startswith(b"\xff\xd8")
+    with Image.open(io.BytesIO(data)) as im:
+        assert im.mode == "L"
 
 
 @pytest.mark.parametrize("mode", ["RGB", "L", "P"])
-def test_encode_for_pdf_all_modes_are_png(mode):
-    # 1.4 起页面编码一律 PNG（此前灰/彩走 JPEG）：保真，且不受 libjpeg 65500 单边上限限制
+def test_encode_for_pdf_all_modes_are_jpeg(mode):
     data, ext = raster.encode_for_pdf(make_image((20, 20), mode=mode), quality=70)
-    assert ext == "png" and data.startswith(b"\x89PNG")
+    assert ext == "jpg" and data.startswith(b"\xff\xd8")
 
 
-def test_encode_for_pdf_cmyk_converted_to_rgb_png():
+def test_encode_for_pdf_cmyk_converted_to_rgb_jpeg():
     data, ext = raster.encode_for_pdf(Image.new("CMYK", (20, 20), (10, 20, 30, 0)))
-    assert ext == "png" and data.startswith(b"\x89PNG")
+    assert ext == "jpg" and data.startswith(b"\xff\xd8")
     with Image.open(io.BytesIO(data)) as im:
         assert im.mode == "RGB"
 
 
-def test_encode_for_pdf_oversized_page_is_png_not_jpeg_error():
+def test_encode_for_pdf_oversized_page_falls_back_to_png():
     # 回归：71162×3635 坏 MediaBox 超宽页此前在 JPEG 编码下报
-    # 「broken data stream when writing image file」（libjpeg 65500 上限）；
-    # 全 PNG 后同一尺寸可以正常编码
+    # 「broken data stream when writing image file」（libjpeg 65500 上限）。
+    # 现在超限**按页回退 PNG**（不整批失败），该页产物为 FlateDecode。
     big = Image.new("RGB", (70000, 10))
     data, ext = raster.encode_for_pdf(big)
+    assert ext == "png" and data.startswith(b"\x89PNG")
+
+
+def test_encode_for_pdf_encoding_error_falls_back_to_png(monkeypatch):
+    # JPEG 编码本身抛错（如 Pillow 误报 broken data stream）→ 本页回退 PNG，
+    # 而不是把整批任务打断
+    def boom(img):
+        raise OSError("broken data stream when writing image file")
+
+    monkeypatch.setattr(raster, "_ensure_jpeg_encodable", boom)
+    data, ext = raster.encode_for_pdf(make_image((20, 20)))
     assert ext == "png" and data.startswith(b"\x89PNG")
 
 

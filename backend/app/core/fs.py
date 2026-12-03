@@ -271,7 +271,7 @@ def scan_folder(
     if defer_pages:
         page_iter = iter(repeat(None))  # 无穷 None 流：跳过数页，由后台线程补齐
     else:
-        page_iter = iter(_count_pages([Path(p) for _, p, name, _ in found
+        page_iter = iter(_count_pages([Path(p) for _, p, name, _s, _m in found
                                        if _suffix(name) in _PAGE_EXTS]))
     files: list[dict[str, Any]] = []
     for rel, path_str, name, size, mtime in found:

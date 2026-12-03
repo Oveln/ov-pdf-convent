@@ -1,0 +1,329 @@
+"""页数复用链路（taskflow #3）：同一目录的 ``archive.page_count`` 只在快照构建处发生。
+
+背景：旧链路里「选目录 → 预览 → 提交 → 运行规划」会把同一批 PDF/TIFF 数页
+**4 次**（/api/scan、/api/tasks、/api/tasks/preview、运行时规划），目标机磁盘
+40 MB/s 时每次都是白等。改造后页数的**唯一计数入口**是快照构建处（路由层
+扫描/复核），后续规划/复核一律从任务快照（FileState / counts 映射）复用。
+
+本文件用 monkeypatch 包装 ``archive.page_count`` 计数，逐层断言调用次数。
+"""
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import pytest
+
+from app import pipeline
+from app.core import archive, fs, volumes
+
+
+class _FakeFuture:
+    """orch.submit 的替身：任务不会被真跑，add_done_callback 挂着不触发。"""
+
+    def add_done_callback(self, cb) -> None:  # noqa: ANN001
+        self._cb = cb  # 永不完成，回调不触发
+
+    def exception(self):  # noqa: ANN201
+        return None
+
+
+def _stub_submit(monkeypatch) -> None:
+    """阻止 create_task 真跑任务（只要 FileState/规划，不要引擎/线程池）。"""
+    monkeypatch.setattr(pipeline.pipeline.orch, "submit",
+                        lambda *a, **k: _FakeFuture())
+
+
+@pytest.fixture
+def page_calls(monkeypatch):
+    """包装 ``archive.page_count`` 记录每次调用的路径（真实实现照常执行）。"""
+    calls: list[str] = []
+    real = archive.page_count
+
+    def wrapped(path, *args, **kwargs):
+        calls.append(str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(archive, "page_count", wrapped)
+    return calls
+
+
+def _make_pdf(path: Path, pages: int) -> None:
+    import pymupdf as fitz
+
+    doc = fitz.open()
+    for i in range(pages):
+        doc.new_page(width=72, height=36).insert_text(
+            fitz.Point(5, 20), f"p{i}", fontsize=9)
+    doc.save(str(path))
+    doc.close()
+
+
+def _make_tiff(path: Path, pages: int) -> None:
+    from PIL import Image
+
+    first = Image.new("RGB", (40, 30), "white")
+    rest = [Image.new("RGB", (40, 30), "black") for _ in range(pages - 1)]
+    first.save(path, format="TIFF", save_all=True, append_images=rest)
+
+
+@pytest.fixture
+def src_dir(tmp_path, sample_png):
+    """一个 PDF（3 页）+ 一个多页 TIFF（2 页）+ 一张 PNG 的源目录。"""
+    d = tmp_path / "src"
+    d.mkdir()
+    _make_pdf(d / "doc.pdf", 3)
+    _make_tiff(d / "vol.tiff", 2)
+    shutil.copy(sample_png, d / "img.png")
+    return d
+
+
+def _entries(scan: dict) -> list[tuple[str, Path]]:
+    return [(f["name"], Path(f["path"])) for f in scan["files"]]
+
+
+# ---------------------------------------------------------------- 扫描 / 快照
+
+
+def test_scan_folder_counts_each_page_file_once(src_dir, page_calls):
+    """快照构建处是唯一的计数入口：每个 PDF/TIFF 恰好数一次。"""
+    scan = fs.scan_folder(src_dir)
+    assert scan["total_pages"] == 3 + 2 + 1
+    assert len(page_calls) == 2
+    assert page_calls.count(str(src_dir / "doc.pdf")) == 1
+    assert page_calls.count(str(src_dir / "vol.tiff")) == 1
+
+
+def test_defer_scan_defers_page_counting(src_dir, page_calls):
+    """defer_pages=True（分件合并「秒开」）：零开文件，页数留空待后台补。"""
+    scan = fs.scan_folder(src_dir, defer_pages=True)
+    assert page_calls == []                      # 枚举零开文件
+    by_name = {f["name"]: f for f in scan["files"]}
+    assert by_name["doc.pdf"]["pages"] is None
+    assert by_name["vol.tiff"]["pages"] is None
+    assert by_name["img.png"]["pages"] == 1      # 纯图像立即可用
+    assert scan["pages_pending"] is True
+    assert scan["pending_count"] == 2
+    assert scan["total_pages"] == 1              # 只累计已知页数
+
+
+def test_fill_snapshot_reuses_pages_without_reopening(src_dir, page_calls):
+    """快照 size+mtime 全部一致 → 直接复用页数，不再打开任何文件。"""
+    files = fs.scan_folder(src_dir, defer_pages=True)["files"]
+    snapshot = [{"path": f["path"], "size": f["size"], "mtime": f["mtime"],
+                 "pages": 3 if f["name"] == "doc.pdf" else 2}
+                for f in files if f["pages"] is None]
+    recount = fs.fill_pages_from_snapshot(files, snapshot)
+    assert page_calls == []                      # 一条都没数
+    by_name = {f["name"]: f for f in files}
+    assert by_name["doc.pdf"]["pages"] == 3
+    assert by_name["vol.tiff"]["pages"] == 2
+    assert recount == []
+
+
+def test_fill_snapshot_recounts_only_stale_file(src_dir, page_calls):
+    """任一文件 size+mtime 变了 → 只对该文件重数，其余照常复用。"""
+    files = fs.scan_folder(src_dir, defer_pages=True)["files"]
+    snapshot = [{"path": f["path"], "size": f["size"], "mtime": f["mtime"],
+                 "pages": 3 if f["name"] == "doc.pdf" else 2}
+                for f in files if f["pages"] is None]
+    # 模拟 doc.pdf 在扫描后被改动（size 变化 → 复核失败）
+    for s in snapshot:
+        if s["path"].endswith("doc.pdf"):
+            s["size"] = int(s["size"]) + 1
+    recount = fs.fill_pages_from_snapshot(files, snapshot)
+    assert page_calls == [str(src_dir / "doc.pdf")]   # 只重数这一个
+    by_name = {f["name"]: f for f in files}
+    assert by_name["doc.pdf"]["pages"] == 3           # 现场数回真值
+    assert by_name["vol.tiff"]["pages"] == 2          # 复用快照
+    assert recount == [str(src_dir / "doc.pdf")]
+
+
+def test_fill_without_snapshot_keeps_old_behavior(src_dir, page_calls):
+    """不带快照 → 全部现场数页（旧调用行为不变）。"""
+    files = fs.scan_folder(src_dir, defer_pages=True)["files"]
+    recount = fs.fill_pages_from_snapshot(files, None)
+    assert sorted(recount) == [str(src_dir / "doc.pdf"), str(src_dir / "vol.tiff")]
+    assert len(page_calls) == 2
+
+
+def test_fill_snapshot_ignores_bad_entries(src_dir, page_calls):
+    """快照里的脏数据（缺页数/负数/size 对不上）按不匹配处理，不影响其余条目。"""
+    files = fs.scan_folder(src_dir, defer_pages=True)["files"]
+    snapshot = [{"path": f["path"], "size": f["size"], "mtime": f["mtime"],
+                 "pages": 3 if f["name"] == "doc.pdf" else 2}
+                for f in files if f["pages"] is None]
+    snapshot[1]["pages"] = 0                        # 非法页数 → 不盲信
+    fs.fill_pages_from_snapshot(files, snapshot)
+    by_name = {f["name"]: f for f in files}
+    assert by_name["doc.pdf"]["pages"] == 3         # 合法条目复用
+    assert by_name["vol.tiff"]["pages"] == 2        # 非法条目现场数回真值
+    assert page_calls == [str(src_dir / "vol.tiff")]
+
+
+# ---------------------------------------------------------------- 规划复用
+
+
+def test_plan_direct_groups_reuses_counts(src_dir, page_calls, tmp_path):
+    """plan_direct_groups 带 counts：规划阶段零读盘；缺项才现场数页。"""
+    entries = [("doc.pdf", src_dir / "doc.pdf"), ("vol.tiff", src_dir / "vol.tiff"),
+               ("img.png", src_dir / "img.png")]
+    counts = {str(src_dir / "doc.pdf"): 3, str(src_dir / "vol.tiff"): 2,
+              str(src_dir / "img.png"): 1}
+    planned = pipeline.plan_direct_groups(
+        entries, src_dir, {}, tmp_path / "out", counts=counts)
+    assert page_calls == []
+    assert [g["pages"] for g in planned] == [6]     # 一组（同在 src 根）
+
+    # 缺页数的文件才现场数页（PNG 的 page_count 不开文件、恒 1，但同样走 fallback）
+    pipeline.plan_direct_groups(
+        entries, src_dir, {}, tmp_path / "out",
+        counts={str(src_dir / "doc.pdf"): 3})
+    assert page_calls == [str(src_dir / "vol.tiff"), str(src_dir / "img.png")]
+
+
+def test_plan_direct_groups_without_counts_keeps_old_behavior(src_dir, page_calls, tmp_path):
+    """不传 counts 的旧调用行为不变：规划阶段自己逐文件数页。"""
+    entries = [("doc.pdf", src_dir / "doc.pdf"), ("vol.tiff", src_dir / "vol.tiff")]
+    pipeline.plan_direct_groups(entries, src_dir, {}, tmp_path / "out")
+    assert len(page_calls) == 2
+
+
+def test_build_volume_streams_reuses_counts(tmp_path, page_calls):
+    """卷流构建（分件合并按目录分卷）复用 counts，缺项才现场数页。"""
+    d = tmp_path / "root"
+    (d / "卷一").mkdir(parents=True)
+    (d / "卷二").mkdir()
+    _make_pdf(d / "卷一" / "a.pdf", 3)
+    _make_tiff(d / "卷二" / "b.tiff", 2)
+    entries = [("a.pdf", d / "卷一" / "a.pdf"), ("b.tiff", d / "卷二" / "b.tiff")]
+    counts = {str(d / "卷一" / "a.pdf"): 3, str(d / "卷二" / "b.tiff"): 2}
+    streams = volumes.build_volume_streams(entries, d, counts=counts)
+    assert page_calls == []
+    assert [(s.name, s.pages) for s in streams] == [("卷一", 3), ("卷二", 2)]
+
+    # 缺项 fallback：只数缺的那本
+    streams = volumes.build_volume_streams(
+        entries, d, counts={str(d / "卷一" / "a.pdf"): 3})
+    assert page_calls == [str(d / "卷二" / "b.tiff")]
+    assert [(s.name, s.pages) for s in streams] == [("卷一", 3), ("卷二", 2)]
+
+
+def test_page_stream_reuses_counts(src_dir, page_calls):
+    """PageStream 以 counts= 复用（_run_split_merge 的用法）。"""
+    paths = [src_dir / "doc.pdf", src_dir / "vol.tiff"]
+    counts = {str(paths[0]): 3, str(paths[1]): 2}
+    stream = archive.PageStream(paths, 300, counts=counts)
+    try:
+        assert stream.total == 5
+    finally:
+        stream.close()
+    assert page_calls == []                          # 零读盘
+
+
+# ---------------------------------------------------------------- 全链路
+
+
+def test_full_chain_counts_once_per_file(tmp_path, src_dir, page_calls, monkeypatch):
+    """验收 #1：选目录 → 预览 → 提交 → 运行规划 后，page_count 总次数 = 文件数。
+
+    （现状基线 4×：/api/scan、/api/tasks、/api/tasks/preview、运行时规划各一遍）
+    """
+    scan = fs.scan_folder(src_dir)                   # ① 选目录：快照构建（2 次）
+    entries = _entries(scan)
+    pages = {f["path"]: int(f["pages"]) for f in scan["files"]}
+    assert len(page_calls) == 2
+
+    opts = {"output_dir": str(tmp_path / "out")}
+
+    # ② 预览：复用快照，不再读盘
+    pipeline.pipeline.preview("direct_merge", opts, entries,
+                              source_folder=str(src_dir), pages=pages)
+    assert len(page_calls) == 2
+
+    # ③ 提交：不真跑任务（submit 置空），页数/大小/相对目录进 FileState
+    _stub_submit(monkeypatch)
+    sizes = {f["name"]: int(f["size"]) for f in scan["files"]}
+    meta = {name: {"pages": pages[str(path)], "size": sizes[name], "rel": ""}
+            for name, path in entries}
+    task = pipeline.pipeline.create_task(
+        "direct_merge", opts, entries, source_folder=str(src_dir), file_meta=meta)
+    assert len(page_calls) == 2
+    by_name = {f.name: f for f in task.files}
+    assert by_name["doc.pdf"].pages == 3
+    assert by_name["vol.tiff"].pages == 2
+    assert by_name["img.png"].pages == 1
+    assert by_name["doc.pdf"].size == sizes["doc.pdf"]
+
+    # ④ 运行规划：counts 来自任务快照，PageStream 以 counts= 复用
+    counts = {str(Path(task.paths[f.name])): f.pages
+              for f in task.files if f.pages > 0}
+    planned = pipeline.plan_direct_groups(
+        entries, src_dir, opts, Path(tmp_path / "out"), counts=counts)
+    assert len(page_calls) == 2
+    assert [g["pages"] for g in planned] == [6]
+    stream = archive.PageStream([Path(task.paths[f.name]) for f in task.files],
+                                300, counts=counts)
+    try:
+        assert stream.total == 6
+    finally:
+        stream.close()
+
+    # 总账：每个 PDF/TIFF 恰好一次
+    assert len(page_calls) == 2
+    assert page_calls.count(str(src_dir / "doc.pdf")) == 1
+    assert page_calls.count(str(src_dir / "vol.tiff")) == 1
+
+
+# ---------------------------------------------------------------- 任务快照字段
+
+
+def test_create_task_filestate_keeps_pages_size_rel(tmp_path, src_dir, monkeypatch):
+    """FileState 的 pages/size/rel 由 create_task 的 file_meta 传入，不再丢弃。"""
+    _stub_submit(monkeypatch)
+    saved = [("doc.pdf", src_dir / "doc.pdf")]
+    meta = {"doc.pdf": {"pages": 3, "size": 12345, "rel": "sub"}}
+    task = pipeline.pipeline.create_task(
+        "direct_merge", {"output_dir": str(tmp_path / "out")}, saved,
+        source_folder=str(src_dir), file_meta=meta)
+    f = task.files[0]
+    assert (f.pages, f.size, f.rel) == (3, 12345, "sub")
+
+
+def test_create_task_without_meta_keeps_old_fields(tmp_path, src_dir, monkeypatch):
+    """不传 file_meta 的旧调用行为不变：pages/size/rel 回落旧默认。"""
+    _stub_submit(monkeypatch)
+    task = pipeline.pipeline.create_task(
+        "direct_merge", {"output_dir": str(tmp_path / "out")},
+        [("doc.pdf", src_dir / "doc.pdf")], source_folder=str(src_dir))
+    f = task.files[0]
+    assert f.pages == 0 and f.size == 0
+
+
+def test_safe_file_skip_existing_uses_filestate_pages(tmp_path, src_dir, page_calls):
+    """skip_existing 判定优先用 FileState.pages（任务快照），没快照才现场数页。"""
+    out_root = tmp_path / "out"
+    t = pipeline.Task(
+        id="t-skip", target="pdf2jpg", options={"skip_existing": True},
+        paths={"doc.pdf": str(src_dir / "doc.pdf")},
+        files=[pipeline.FileState(name="doc.pdf", pages=3)],
+        out_dir=str(out_root), rel={"doc.pdf": ""}, stems={})
+    out = pipeline._convert_out_path("pdf2jpg", out_root, "", "doc", 3, t.options)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(b"x")
+
+    pipeline.pipeline._safe_file(t, t.files[0])
+    assert t.files[0].status == "skipped"
+    assert page_calls == []                          # 快照有页数 → 零读盘
+
+    # 没快照（pages=0）→ 旧 fallback：现场数页
+    t2 = pipeline.Task(
+        id="t-skip2", target="pdf2jpg", options={"skip_existing": True},
+        paths={"doc.pdf": str(src_dir / "doc.pdf")},
+        files=[pipeline.FileState(name="doc.pdf", pages=0)],
+        out_dir=str(out_root), rel={"doc.pdf": ""}, stems={})
+    pipeline.pipeline._safe_file(t2, t2.files[0])
+    assert t2.files[0].status == "skipped"
+    assert page_calls == [str(src_dir / "doc.pdf")]
+    assert t2.files[0].pages == 3                    # 数回的页数写回 FileState
+
