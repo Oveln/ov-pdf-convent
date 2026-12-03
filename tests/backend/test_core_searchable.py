@@ -205,7 +205,9 @@ def test_multiple_pages(tmp_path):
         doc.close()
 
 
-def test_bilevel_image_encoded_as_png(tmp_path):
+def test_bilevel_image_encoded_as_jpeg(tmp_path):
+    # 2026-12 taskflow #3：encode_for_pdf 改 JPEG 优先——黑白二值转灰度走
+    # JPEG（档案扫描常规做法，体积约为 PNG 的 1/8），不再是 PNG
     frame = make_image((200, 100), color=1, mode="1")
     out = tmp_path / "bw.pdf"
     build_image_pdf([frame], DPI, 80, out)
@@ -213,8 +215,8 @@ def test_bilevel_image_encoded_as_png(tmp_path):
     try:
         imgs = doc[0].get_images(full=True)
         assert len(imgs) == 1
-        # 黑白图走 PNG(Flate) 而不是 JPEG
-        assert doc.extract_image(imgs[0][0])["ext"] == "png"
+        # 黑白图现在也是 JPEG(DCTDecode)；只有超宽页（>65500）回退 PNG(Flate)
+        assert doc.extract_image(imgs[0][0])["ext"] == "jpeg"
     finally:
         doc.close()
 

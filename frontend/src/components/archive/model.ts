@@ -141,7 +141,7 @@ function consecutiveGroups(rows: EditableRow[]): [number, number][] {
  * 有文件直接躺在根目录 → null（不是「根 / 案卷目录 / 图片」结构，保持全局页流语义）。
  */
 export function scanVolumes(
-  scan: { files: { rel: string; pages: number }[] } | null | undefined,
+  scan: { files: { rel: string; pages: number | null }[] } | null | undefined,
 ): VolumePages[] | null {
   if (!scan || scan.files.length === 0) return null
   const order: string[] = []
@@ -155,7 +155,8 @@ export function scanVolumes(
       pages.set(name, 0)
       order.push(name)
     }
-    pages.set(name, (pages.get(name) ?? 0) + Math.max(0, f.pages))
+    // defer_pages 扫描里 PDF/TIFF 页数未知的记 0：补完由 scan_progress 回填重算
+    pages.set(name, (pages.get(name) ?? 0) + Math.max(0, f.pages ?? 0))
   }
   return order.map((name) => ({ name, pages: pages.get(name) ?? 0 }))
 }

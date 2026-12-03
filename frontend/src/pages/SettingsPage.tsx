@@ -127,7 +127,7 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
           />
         </Row>
 
-        <Row label="默认 JPEG 质量" hint="50–95，仅彩色/灰度页生效，黑白页自动无损">
+        <Row label="默认 JPEG 质量" hint="50–95，作用于全部页面模式（含黑白转灰度）；TIFF 输出的黑白页仍为 CCITT G4">
           <Input
             type="number"
             min={50}

@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -18,12 +20,15 @@ from fastapi.responses import FileResponse, Response
 from PIL import Image
 
 from .. import settings
+from ..bus import bus
 from ..core.errors import humanize
 from ..metrics import metrics
 from ..pipeline import TARGETS, pipeline, task_fingerprint, validate_options
 from ..version import APP_VERSION, BUILD_CHANNEL
 
 router = APIRouter(prefix="/api")
+
+logger = logging.getLogger(__name__)
 
 _SAFE = re.compile(r"[^A-Za-z0-9_\-\u4e00-\u9fff.() ]")
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -246,7 +251,13 @@ def open_output_dir():
 
 @router.post("/scan")
 def scan_folder_endpoint(payload: dict):
-    """扫本机目录成页流（不上传、不复制）。契约见 docs/对标与对齐/操作流对齐-云鼎兰台.md §3.1。"""
+    """扫本机目录成页流（不上传、不复制）。契约见 docs/对标与对齐/操作流对齐-云鼎兰台.md §3.1。
+
+    ``defer_pages=true``（分件合并页的「秒开」）：返回的 PDF/TIFF ``pages`` 为
+    ``null`` 并带 ``pages_pending/pending_count``，页数由后台线程补齐，逐批以
+    WebSocket 事件 ``scan_progress``（``{folder, files:[{path,pages}]}``）推送，
+    直到补完。缺省行为不变（当场数完页再返回）。
+    """
     from ..core import fs as fsmod
 
     body = payload or {}
@@ -256,14 +267,95 @@ def scan_folder_endpoint(payload: dict):
     folder = str(folder or "").strip()
     if not folder:
         raise HTTPException(400, "folder 不能为空")
+    defer = bool(body.get("defer_pages", False))
     try:
-        return fsmod.scan_folder(folder, bool(body.get("recursive", True)))
+        scan = fsmod.scan_folder(folder, bool(body.get("recursive", True)),
+                                 defer_pages=defer)
     except FileNotFoundError as e:
         raise HTTPException(400, str(e)) from e
     except NotADirectoryError as e:
         raise HTTPException(400, str(e)) from e
     except OSError as e:
         raise HTTPException(400, f"目录不可读：{humanize(e)}") from e
+    if defer and scan.get("pages_pending"):
+        # 后台补页：响应体是独立副本（线程继续改原 scan 不影响 JSON 序列化）
+        resp = {**scan, "files": [dict(f) for f in scan["files"]]}
+        _spawn_page_fill(scan, fsmod)
+        return resp
+    return scan
+
+
+#: 同一目录只允许一个后台补页线程（重复 POST /api/scan 同目录不叠加线程）。
+#: 值是该线程**共享的待补队列**（文件 dict 列表，含后续扫描并入的新文件），
+#: dict 兼作「线程还活着」标记；为空且线程已取完才退出。
+_page_fill_lock = threading.Lock()
+_page_fill_active: dict[str, list] = {}
+
+
+def _spawn_page_fill(scan: dict, fsmod) -> None:
+    """后台线程补齐 ``pages=None`` 的 PDF/TIFF 页数，逐批推 ``scan_progress``。
+
+    批大小 64：万级目录一次事件塞几万条会把 WS 帧撑爆，前端也要能增量消费；
+    64 条一批（JSON 数十 KB）在弱机上可即时处理。全程只动 ``scan`` 原始字典，
+    HTTP 响应已返回独立副本，不存在与序列化的数据竞争。
+
+    去重语义：同目录重复请求**并入**在跑线程的队列，而不是直接丢弃——两次
+    扫描之间新增的 PDF/TIFF 不在旧线程的初始列表里，直接 return 会让这些
+    文件永远数不到页（终态一到前端按非 null 求和 → 总页数偏小）。
+    """
+    folder = str(scan["folder"])
+    with _page_fill_lock:
+        queue = _page_fill_active.get(folder)
+        if queue is not None:
+            # 并入本次扫描里尚未数页、且旧线程还没接手的文件
+            queued_paths = {f["path"] for f in queue}
+            fresh = [f for f in scan["files"]
+                     if f["pages"] is None and f["path"] not in queued_paths]
+            queue.extend(fresh)
+            return
+        queue = [f for f in scan["files"] if f["pages"] is None]
+        _page_fill_active[folder] = queue
+
+    def _run() -> None:
+        from pathlib import Path as _Path
+
+        try:
+            batch = 64
+            while True:
+                with _page_fill_lock:
+                    chunk = queue[:batch]
+                    del queue[:batch]
+                if not chunk:
+                    break
+                counts = fsmod._count_pages([_Path(f["path"]) for f in chunk])
+                done = []
+                for f, n in zip(chunk, counts):
+                    f["pages"] = n
+                    done.append({"path": f["path"], "pages": n})
+                if done:
+                    bus.publish("scan_progress", {"folder": folder, "files": done})
+            # 终态前核对：本线程的 scan 理论上已无数页文件；若仍发现 None
+            # （并发窗口漏并等异常情况）→ 保持 pending（fail-closed），
+            # 不发终态事件，下次扫描会另起线程把漏掉的文件补上。
+            missing = [f["path"] for f in scan["files"] if f["pages"] is None]
+            if missing:
+                logger.warning(
+                    "后台补页结束，目录 %s 仍有 %d 个文件未数到页（保持 pages_pending）：%s…",
+                    folder, len(missing), missing[:5])
+                return
+            scan["pages_pending"] = False
+            scan["pending_count"] = 0
+            scan["total_pages"] = sum(int(f["pages"]) for f in scan["files"]
+                                      if f["pages"] is not None)
+            bus.publish("scan_progress", {"folder": folder, "files": []})
+        except Exception:  # noqa: BLE001 - 补页失败不该崩线程；pages_pending 保持 true，
+            # 「开始」保持禁用（fail-closed）；记日志方便排查，用户重选目录全量扫描兜底
+            logger.exception("后台补页线程异常（目录 %s，保持 pages_pending）", folder)
+        finally:
+            with _page_fill_lock:
+                _page_fill_active.pop(folder, None)
+
+    threading.Thread(target=_run, name="scan-defer-pages", daemon=True).start()
 
 
 @router.post("/scan/export")
@@ -335,29 +427,62 @@ def scan_export(payload: dict):
     return _xlsx_response(out, filename)
 
 
-def _scan_entries(folder: str, recursive: bool) -> tuple[list[tuple[str, Path]], str]:
-    """目录 → ``(任务内文件名, 绝对路径)`` 列表；同名文件自动加序号。
+def _parse_snapshot(payload) -> list[dict] | None:
+    """校验前端快照（``[{path,size,mtime,pages}, ...]``）→ list[dict] 或 None。
+
+    结构不合预期**不报错**（快照是性能优化，不是契约）：整份丢弃 → 全部现场
+    数页，行为退回旧路径；单条坏项在 ``fs.fill_pages_from_snapshot`` 的复核里
+    被当作不匹配、单文件重数。
+    """
+    if payload is None:
+        return None
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(payload, list):
+        return None
+    return [item for item in payload if isinstance(item, dict)] or None
+
+
+def _scan_entries(
+    folder: str,
+    recursive: bool,
+    snapshot: list[dict] | None = None,
+) -> tuple[list[tuple[str, Path]], str, dict[str, dict]]:
+    """目录 → ``(任务内文件名, 绝对路径)`` 列表 + 逐文件元数据；同名文件自动加序号。
 
     目录不存在/不是目录/不可读一律转 400（历史缺陷 DEF-2：建任务与预览曾直接 500）。
+
+    ``snapshot``（可选，来自前端的扫描结果快照）：先用 ``defer_pages`` 扫描拿到
+    大小/mtime（枚举零开文件），再 ``fs.fill_pages_from_snapshot`` 服务端复核——
+    size+mtime 一致的 PDF/TIFF 直接复用快照页数**不开文件**，不一致/缺项的只对
+    该文件现场数页。快照为空时行为与旧实现完全一致（全部现场数页）。
+    返回的 meta：``{任务内文件名: {pages, size, rel}}``，交给 ``create_task``
+    存进 ``FileState``，运行期规划/导出/skip_existing 全部复用，不再重复数页。
     """
     from ..core import fs as fsmod
 
     try:
-        scan = fsmod.scan_folder(folder, recursive)
+        scan = fsmod.scan_folder(folder, recursive, defer_pages=True)
     except FileNotFoundError as e:
         raise HTTPException(400, str(e)) from e
     except NotADirectoryError as e:
         raise HTTPException(400, str(e)) from e
     except OSError as e:
         raise HTTPException(400, f"目录不可读：{humanize(e)}") from e
-    if not scan["files"]:
+    files = scan["files"]
+    if not files:
         raise HTTPException(
             400,
             "目录里没有可处理的图像/PDF（支持 TIF/TIFF、PDF、PNG、JPG、BMP、WebP）",
         )
+    fsmod.fill_pages_from_snapshot(files, snapshot)
     seen: dict[str, int] = {}
     entries: list[tuple[str, Path]] = []
-    for item in scan["files"]:
+    meta: dict[str, dict] = {}
+    for item in files:
         name = item["name"]
         if name in seen:
             seen[name] += 1
@@ -365,7 +490,12 @@ def _scan_entries(folder: str, recursive: bool) -> tuple[list[tuple[str, Path]],
         else:
             seen[name] = 1
         entries.append((name, Path(item["path"])))
-    return entries, str(scan["folder"])
+        meta[name] = {
+            "pages": int(item["pages"] or 1),
+            "size": int(item["size"] or 0),
+            "rel": str(item.get("rel") or ""),
+        }
+    return entries, str(scan["folder"]), meta
 
 
 @router.post("/tasks")
@@ -374,8 +504,15 @@ async def create_task(
     recursive: bool = Form(True),
     target: str = Form(...),
     options: str = Form("{}"),
+    snapshot: str | None = Form(None),
 ):
-    """建任务：``source_folder`` 指向本机目录，直接读盘、不复制。"""
+    """建任务：``source_folder`` 指向本机目录，直接读盘、不复制。
+
+    ``snapshot``（可选，JSON 数组 ``[{path,size,mtime,pages}]``）：前端扫描结果
+    快照。服务端按 size+mtime 复核（见 :func:`_scan_entries`），一致的文件复用
+    页数不再打开文件——「选目录已数过页 → 提交不再重扫」；不带快照的旧调用
+    行为不变。
+    """
     if target not in TARGETS:
         raise HTTPException(400, f"未知 target: {target}")
     try:
@@ -410,10 +547,12 @@ async def create_task(
     if dup is not None:
         return {"task_id": dup.id, "deduped": True}
 
-    # 路径式输入：直接读盘，不复制文件（扫描件动辄几百 MB）
-    saved, src_folder = _scan_entries(src_folder, recursive)
+    # 路径式输入：直接读盘，不复制文件（扫描件动辄几百 MB）。
+    # 前端快照存在时：服务端复核 size+mtime，页数一致就不重开文件。
+    saved, src_folder, file_meta = _scan_entries(
+        src_folder, recursive, _parse_snapshot(snapshot))
     task = pipeline.create_task(target, opts, saved, source_folder=src_folder,
-                                 fingerprint=fingerprint)
+                                fingerprint=fingerprint, file_meta=file_meta)
     return {"task_id": task.id}
 
 
@@ -431,10 +570,16 @@ def preview_task(payload: dict):
     src_folder = str(body.get("source_folder") or "").strip()
     if not src_folder:
         raise HTTPException(400, "预览需要 source_folder（请先选择要处理的文件夹）")
-    entries, src_folder = _scan_entries(src_folder, bool(body.get("recursive", True)))
+    snapshot = _parse_snapshot(body.get("snapshot"))
+    entries, src_folder, file_meta = _scan_entries(
+        src_folder, bool(body.get("recursive", True)), snapshot)
 
+    # 任务快照里已有页数：预览直接复用，不再逐文件数页
+    pages = {str(path): int(file_meta[name]["pages"]) for name, path in entries
+             if file_meta.get(name, {}).get("pages")}
     try:
-        return pipeline.preview(target, opts, entries, source_folder=src_folder)
+        return pipeline.preview(target, opts, entries, source_folder=src_folder,
+                                pages=pages or None)
     except FileNotFoundError as e:
         raise HTTPException(400, str(e)) from e
     except ValueError as e:

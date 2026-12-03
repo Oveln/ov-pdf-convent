@@ -139,6 +139,10 @@ export default function App() {
                 duration: 12000,
               })
             }
+          } else if (msg.type === 'scan_progress') {
+            // 扫描后台补页（defer_pages）：转发给当前挂载的 SplitPage，
+            // 它按 folder 过滤后增量回填页数并重算分件表（监听 ov-scan-progress）
+            window.dispatchEvent(new CustomEvent('ov-scan-progress', { detail: msg.data }))
           } else if (msg.type === 'file_update') {
             // 批量任务逐件增量：只更新这一行 + 重算进度合计，不重建全量 summary
             const d = msg.data as FileUpdateEvent

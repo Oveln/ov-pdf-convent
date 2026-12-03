@@ -259,7 +259,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
               取消「保持文件夹结构」才会把全部产物平铺到输出根（同名自动加 <Code>_2</Code>，不会互相覆盖）。
             </P>
             <P>
-              DPI 建议 300（扫描件识别更准），JPEG 质量 50–95 只作用于彩色/灰度页，黑白页自动走无损压缩。文件类型会自动推荐方向
+              DPI 建议 300（扫描件识别更准），JPEG 质量 50–95 作用于全部页面模式（黑白页转灰度后同样有损压缩，这是档案扫描的常规做法；TIFF 输出的黑白页仍为 CCITT G4）。文件类型会自动推荐方向
               （有 PDF 就推荐 PDF → PNG，否则推荐图像 → PDF），手动选过之后不再覆盖。
             </P>
             <P>
@@ -377,7 +377,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
             </P>
 
             <P className="mt-2 font-medium">输出文件为什么很小？</P>
-            <P>黑白扫描页自动用无损压缩（CCITT G4 / PNG），灰彩页才用 JPEG，所以体积小但字仍然清晰。</P>
+            <P>黑白扫描页同样走 JPEG（二值转灰度，档案扫描常规做法，体积约为 PNG 的 1/8），只有超宽坏页按页回退 PNG 无损；TIFF 输出的黑白页仍为 CCITT G4，所以体积小但字仍然清晰。</P>
           </section>
 
           <footer className="text-muted-foreground mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 border-t pt-2 text-[11px]">

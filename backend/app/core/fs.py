@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from itertools import repeat
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -80,10 +81,10 @@ def _walk_entries(
     root: Path,
     recursive: bool,
     progress: Callable[[int, int], None] | None = None,
-) -> list[tuple[str, str, str, int]]:
-    """单遍扫描：``os.scandir`` 遍历，一次枚举拿全 类型/大小/相对路径。
+) -> list[tuple[str, str, str, int, float]]:
+    """单遍扫描：``os.scandir`` 遍历，一次枚举拿全 类型/大小/相对路径/mtime。
 
-    返回 ``(rel, path, name, size)`` 元组列表。语义与旧 ``rglob`` 版逐项对齐
+    返回 ``(rel, path, name, size, mtime)`` 元组列表。语义与旧 ``rglob`` 版逐项对齐
     （以本项目运行时 Python 3.12 的 ``pathlib`` 实现为准）：
 
     - 只收 ``IMAGE_EXTS`` 且非 ``_skip_name`` 的**普通文件**；隐藏目录照样下钻
@@ -94,7 +95,7 @@ def _walk_entries(
       ``rglob`` 的容错；非递归模式沿用旧 ``iterdir()`` 语义、错误直抛。
       条目 ``is_file`` 出错跳过、``stat`` 出错大小记 0（同旧行为）。
     """
-    found: list[tuple[str, str, str, int]] = []
+    found: list[tuple[str, str, str, int, float]] = []
     cache: dict[str, list[os.DirEntry]] = {}
     dirs_done = 0
     if not recursive:
@@ -168,9 +169,13 @@ def _iterate_dirs(
 def _collect_files(
     entries: Sequence[os.DirEntry],
     rel_dir: str,
-    found: list[tuple[str, str, str, int]],
+    found: list[tuple[str, str, str, int, float]],
 ) -> bool:
-    """单目录条目筛选（后缀/隐藏/普通文件）并带上大小，追加到 ``found``。
+    """单目录条目筛选（后缀/隐藏/普通文件）并带上大小/mtime，追加到 ``found``。
+
+    mtime（``st_mtime`` 浮点秒）随大小一起带回：DirEntry.stat() 已包含它，
+    零额外系统调用；前端把它随 snapshot 回传，服务端用 size+mtime 复核
+    「文件没变 → 页数可直接复用，不再打开文件」。
 
     返回是否已达 :data:`MAX_FILES`（调用方据此停止遍历，同旧实现的截断点）。
     """
@@ -185,11 +190,14 @@ def _collect_files(
         except OSError:
             continue
         try:
-            size = entry.stat().st_size
+            st = entry.stat()
+            size = st.st_size
+            mtime = st.st_mtime
         except OSError:
             size = 0
+            mtime = 0.0
         rel = f"{rel_dir}{sep}{name}" if rel_dir else name
-        found.append((rel, entry.path, name, size))
+        found.append((rel, entry.path, name, size, mtime))
         if len(found) >= MAX_FILES:
             return True
     return False
@@ -228,12 +236,18 @@ def scan_folder(
     recursive: bool = True,
     *,
     progress: Callable[[int, int], None] | None = None,
+    defer_pages: bool = False,
 ) -> dict:
     """扫描目录 → 页流描述（见契约 §3.1）。
 
     - 只收 ``IMAGE_EXTS`` 里的后缀，按**相对路径自然排序**（目录名也参与排序）；
     - ``files[*].pages`` 用 :func:`archive.page_count` 只数页，不解码像素
       （PDF/TIFF 需打开文件，内部有界并发 ≤8；纯图像不开文件，恒 1 页）；
+    - ``defer_pages=True``（分件合并页的「秒开」）：PDF/TIFF **不数页**，
+      ``pages`` 置 ``None``、``total_pages`` 只累计已知页数，并在结果里给
+      ``pages_pending: true`` + ``pending_count: N``；调用方随后用
+      :func:`_count_pages` 补数并逐批回传（见 routes 的 ``scan_progress`` 事件），
+      目录枚举本身零开文件，选中目录后立即可用。缺省 ``False`` 行为不变；
     - ``folders`` 是按「文件所在目录」聚合的组（直接合并按这个分组落盘）；
     - 目录不存在抛 ``FileNotFoundError``，路径不是目录抛 ``NotADirectoryError``
       （路由层统一转 400）。
@@ -253,26 +267,102 @@ def scan_folder(
 
     # 数页：只有 PDF/TIFF 需要打开文件（旧实现同样走 archive.page_count，语义不变）；
     # 纯图像后缀的 page_count 恒返回 1（不开文件），直接内联，1 万+ 图片不白进线程池。
-    counts = iter(_count_pages([Path(p) for _, p, name, _ in found
-                                if _suffix(name) in _PAGE_EXTS]))
+    # defer_pages：跳过数页（pages=None），页数由后台线程补齐。
+    if defer_pages:
+        page_iter = iter(repeat(None))  # 无穷 None 流：跳过数页，由后台线程补齐
+    else:
+        page_iter = iter(_count_pages([Path(p) for _, p, name, _s, _m in found
+                                       if _suffix(name) in _PAGE_EXTS]))
     files: list[dict[str, Any]] = []
-    for rel, path_str, name, size in found:
-        pages = next(counts) if _suffix(name) in _PAGE_EXTS else 1
+    for rel, path_str, name, size, mtime in found:
+        pages = next(page_iter) if _suffix(name) in _PAGE_EXTS else 1
         files.append({
             "path": path_str,
             "name": name,
             "rel": rel,
             "pages": pages,
             "size": size,
+            "mtime": mtime,
             "kind": _suffix(name).lstrip(".") or "bin",
         })
 
+    pending = sum(1 for f in files if f["pages"] is None)
     return {
         "folder": str(root),
         "files": files,
-        "total_pages": sum(int(f["pages"]) for f in files),
+        "total_pages": sum(int(f["pages"]) for f in files if f["pages"] is not None),
         "folders": group_by_dir(files, root),
+        "pages_pending": bool(pending),
+        "pending_count": pending,
     }
+
+
+#: mtime 复核容差（秒）：浮点经 JSON 往返有亚微秒量化误差，100µs 远大于量化
+#: 误差、又远小于任何真实的文件修改间隔
+_MTIME_TOL = 1e-4
+
+
+def fill_pages_from_snapshot(
+    files: list[dict[str, Any]],
+    snapshot: Sequence[Mapping[str, Any]] | None,
+) -> list[str]:
+    """用前端快照回填 PDF/TIFF 页数（服务端复核，不盲信前端）。
+
+    - ``snapshot`` 形如 ``[{path,size,mtime,pages}, ...]``，按 ``path`` 匹配；
+      ``size`` 与 ``mtime``（浮点秒，容差 :data:`_MTIME_TOL`）都一致且带页数
+      （≥1）→ 直接复用快照页数，**不开文件**；
+    - 任何不匹配（路径不在快照里 / 大小变了 / mtime 变了 / 没带页数）→ 只对
+      **该文件**现场数页（沿用 :func:`_count_pages` 的串行探测+有界并发策略）；
+    - ``snapshot`` 为 None/空 → 全部 PDF/TIFF 照旧数页（旧调用行为不变）。
+
+    ``files`` 就地更新 ``pages``；返回实际重新数页的路径列表（上层统计用）。
+    调用方须先用 ``scan_folder(..., defer_pages=True)`` 拿到 pages=None 的文件列表。
+    """
+    need: list[dict[str, Any]] = [f for f in files if f.get("pages") is None]
+
+    if not snapshot:
+        # 旧行为：所有 PDF/TIFF 现场数页
+        _fill(need)
+        return [str(f["path"]) for f in need]
+
+    snap = {str(s.get("path") or ""): s
+            for s in snapshot if isinstance(s, Mapping)}
+    counted: list[dict[str, Any]] = []
+    for f in need:
+        s = snap.get(str(f["path"]))
+        if s is not None and _snapshot_matches(s, f):
+            f["pages"] = int(s["pages"])
+        else:
+            counted.append(f)
+    _fill(counted)
+    return [str(f["path"]) for f in counted]
+
+
+def _snapshot_matches(s: Mapping[str, Any], f: Mapping[str, Any]) -> bool:
+    """快照条目与当前文件按 size+mtime 复核（任一缺失/异常都算不匹配）。"""
+    pages = s.get("pages")
+    if not isinstance(pages, int) or isinstance(pages, bool) or pages < 1:
+        return False
+    try:
+        if int(s["size"]) != int(f["size"]):
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    try:
+        if abs(float(s["mtime"]) - float(f["mtime"])) > _MTIME_TOL:
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _fill(files: list[dict[str, Any]]) -> None:
+    """对给定文件现场数页（保持输入顺序，无并发饥饿）。"""
+    if not files:
+        return
+    counts = iter(_count_pages([Path(f["path"]) for f in files]))
+    for f in files:
+        f["pages"] = next(counts)
 
 
 def group_by_dir(

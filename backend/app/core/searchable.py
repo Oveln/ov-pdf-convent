@@ -25,8 +25,12 @@ def _write_pages(
     out_path: Path,
     meta: dict | None,
     with_text: bool,
+    quality: int | None = None,
 ) -> None:
     """逐页写 PDF 公共体：``with_text`` 决定是否插不可见文本层。
+
+    ``quality`` 透传给 :func:`raster.encode_for_pdf`（JPEG 优先编码的质量，
+    来自任务 ``jpeg_quality``；缺省回落 ``settings.JPEG_QUALITY``）。
 
     页流为空（取消 / 无输入）时**不产出文件**并抛 ValueError —— 归档场景宁可
     报错，也不能静默写出空 PDF（ zip 截断会让产物页数与源件不符，同旧契约）。
@@ -40,7 +44,7 @@ def _write_pages(
             w_pt = frame.width * k
             h_pt = frame.height * k
             page = doc.new_page(width=w_pt, height=h_pt)
-            data, _ext = encode_for_pdf(frame)
+            data, _ext = encode_for_pdf(frame, quality=quality)
             page.insert_image(fitz.Rect(0, 0, w_pt, h_pt), stream=data)
             if not with_text:
                 continue
@@ -106,9 +110,9 @@ def build_searchable_pdf_iter(
     此时 ``lines`` 的坐标是「转正后」的坐标系，这里会把锚点映射回原图
     （:func:`app.core.orient.unrotate_point`）并用 ``rotate=`` 写入旋转文本，
     使隐形文字**压在原图真实字形上**，而页面图像保持源方向不变。
-    ``quality`` 仅为兼容旧签名保留（encode_for_pdf 现为统一无损 PNG）。
+    ``quality`` 透传给 ``encode_for_pdf``（JPEG 优先编码的质量）。
     """
-    _write_pages(pages, dpi, out_path, meta, with_text=True)
+    _write_pages(pages, dpi, out_path, meta, with_text=True, quality=quality)
 
 
 def build_image_pdf_iter(
@@ -121,8 +125,9 @@ def build_image_pdf_iter(
     """流式仅图像层 PDF（不插任何文本）：``pages`` 逐页产出 ``(帧, 角度)``。
 
     页面尺寸与编码同 :func:`build_searchable_pdf_iter`；角度仅为签名对齐，不参与写入。
+    ``quality`` 透传给 ``encode_for_pdf``（JPEG 优先编码的质量）。
     """
-    _write_pages(((fr, [], 0) for fr, _d in pages), dpi, out_path, meta, with_text=False)
+    _write_pages(((fr, [], 0) for fr, _d in pages), dpi, out_path, meta, with_text=False, quality=quality)
 
 
 def build_searchable_pdf(
@@ -146,7 +151,7 @@ def build_searchable_pdf(
             deg = int(rots[i]) % 360 if i < len(rots) else 0
             yield fr, page_lines[i], deg
 
-    _write_pages(it(), dpi, out_path, meta, with_text=True)
+    _write_pages(it(), dpi, out_path, meta, with_text=True, quality=quality)
 
 
 def build_image_pdf(
@@ -157,4 +162,4 @@ def build_image_pdf(
     meta: dict | None = None,
 ) -> None:
     """仅图像层 PDF（不插任何文本）：整件列表版（兼容旧调用），委托流式实现。"""
-    _write_pages(((fr, [], 0) for fr in frames), dpi, out_path, meta, with_text=False)
+    _write_pages(((fr, [], 0) for fr in frames), dpi, out_path, meta, with_text=False, quality=quality)

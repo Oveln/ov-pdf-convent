@@ -12,6 +12,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Mapping
 
 from . import settings
 from .bus import bus
@@ -258,11 +259,24 @@ def _page_count(path: Path) -> int:
     return archive.page_count(path)
 
 
+def _counts_for(entries: list[tuple[str, Path]],
+                counts: Mapping[str, int] | None) -> int:
+    """entries 的总页数：优先任务快照（``counts``：绝对路径文本 → 页数），
+    缺项才现场数页。**页数的唯一计数入口是快照构建处**（路由层扫描/复核），
+    规划阶段原则上不再读盘；未传快照的旧调用方保持旧 fallback。"""
+    total = 0
+    for _name, p in entries:
+        v = counts.get(str(p)) if counts is not None else None
+        total += v if v is not None else _page_count(p)
+    return total
+
+
 def plan_direct_groups(
     entries: list[tuple[str, Path]],
     source_root: Path | None,
     options: dict,
     out_root: Path,
+    counts: Mapping[str, int] | None = None,
 ) -> list[dict]:
     """规划直接合并分组（预览与真跑共用，保证两者一致）。
 
@@ -274,8 +288,10 @@ def plan_direct_groups(
     - 文件直接放在 source_root 下（rel 为空）→ 名字取 source_root 目录名，落 out 根
     - ``prefix_folders`` → 名字 = 相对路径各级目录名用 ``connect_char`` 拼接，位置不变
     - ``keep_structure=false`` → 全部平铺到 out 根
+
+    ``counts``：可选的任务快照（绝对路径文本 → 页数），传了就不再逐文件数页。
     """
-    from .core import archive, catalog
+    from .core import catalog
 
     keep_structure = bool(options.get("keep_structure", True))
     prefix_folders = bool(options.get("prefix_folders", False))
@@ -306,7 +322,7 @@ def plan_direct_groups(
             "rel": rel,
             "parent": "" if parent == out_root else str(Path(*parts[:-1])),
             "items": items,
-            "pages": sum(archive.page_count(p) for _n, p in items),
+            "pages": _counts_for(items, counts),
             "out_path": parent / f"{name}{ext}",
         })
     return groups
@@ -367,12 +383,15 @@ def plan_split(
     out_root: Path,
     total_pages: int,
     source_root: Path | None = None,
+    counts: Mapping[str, int] | None = None,
 ) -> dict:
     """规划分件合并（预览与真跑共用）：分件表行 → 件；扩展名随 output_format。
 
     「根 / 案卷目录 / 图片」树（每个文件都在一级子目录里）且分件表是**卷内页码**
     时，按目录分卷：每卷页数以目录实际页数为权威，页号在**本卷目录内**切片，
     并逐卷对账（目录页数 < 表引用页 → error，任务 fail-closed；卷尾多出的页只 warn）。
+
+    ``counts``：可选任务快照（绝对路径文本 → 页数），传给卷流构建，避免再读盘数页。
 
     返回 ``{groups, rows, resolved, mode, volumes, warnings, volume_plan}``；
     ``plan_split_groups`` 是只取 ``groups`` 的兼容包装。
@@ -390,7 +409,7 @@ def plan_split(
     volume_list: list[dict] | None = None
     volume_warnings: list[str] = []
     if first["mode"] == sheet.MODE_VOLUME:
-        streams = volumes_mod.build_volume_streams(entries, source_root)
+        streams = volumes_mod.build_volume_streams(entries, source_root, counts=counts)
         if streams:
             volume_plan = volumes_mod.bind_volumes(
                 _sheet_volume_groups(rows_raw), streams
@@ -531,6 +550,7 @@ def plan_convert_groups(
     options: dict,
     out_root: Path,
     source_root: Path | None = None,
+    counts: Mapping[str, int] | None = None,
 ) -> list[dict]:
     """规划通用转换的产物（预览与真跑共用，§6.1）。
 
@@ -540,14 +560,15 @@ def plan_convert_groups(
     ``<原文件名>_p001.<ext>`` 这种「文件名当前缀」）；``zip_output=True`` 多页源打成一个
     ``<原文件名>.<ext>.zip``（内含 ``<原文件名>/p001.<ext>``…），单页源仍是一张
     ``<原文件名>.<ext>``。``image2pdf + merge`` 是整批合成一份，名字取源目录名
-    
+
+    ``counts``：可选的任务快照（绝对路径文本 → 页数），传了就不再逐文件数页。
     """
     if target == "image2pdf" and bool(options.get("merge")):
         from .core import catalog
 
         name = catalog.safe_filename(source_root.name) if source_root is not None else ""
         name = name or _MERGE_STEM
-        pages = sum(_page_count(p) for _n, p in entries)
+        pages = _counts_for(entries, counts)
         return [{
             "name": name,
             "stem": name,
@@ -571,7 +592,8 @@ def plan_convert_groups(
         seen[key] = seen.get(key, 0) + 1
         if seen[key] > 1:
             stem = f"{stem}_{seen[key]}"
-        pages = _page_count(p)
+        v = counts.get(str(p)) if counts is not None else None
+        pages = v if v is not None else _page_count(p)
         groups.append({
             "name": name,
             "stem": stem,
@@ -729,6 +751,8 @@ class FileState:
     stage_ms: dict = field(default_factory=_StageMs)
     outputs: list = field(default_factory=list)  # {name, path, kind}
     error: str = ""
+    size: int = 0  # 源文件字节数（create_task 由任务快照传入，规划/复核不再读盘）
+    rel: str = ""  # 源相对目录（与 Task.rel 同源，随文件状态走，便于逐文件呈现）
 
 
 @dataclass
@@ -924,12 +948,17 @@ class Pipeline:
         saved: list[tuple[str, Path]],
         source_folder: str = "",
         fingerprint: str = "",
+        file_meta: dict[str, dict] | None = None,
     ) -> Task:
         """建任务。``saved`` 是 ``(任务内文件名, 绝对路径)``；路径式输入不会复制文件。
 
         带 ``source_folder`` 时按源相对目录填 ``t.rel``（通用转换要保持目录结构）。
         ``fingerprint``：提交幂等指纹；路由层已查过一次，这里再查一次是为了关掉
         「并发双击」在检查与登记之间的竞态窗口 —— 命中时直接复用既有任务。
+        ``file_meta``：可选的任务快照 ``{文件名: {pages,size,rel}}``，来自路由层
+        扫描结果（页数已在扫描/复核时算好）——不传则 FileState.pages 留 0，
+        各 worker 沿用旧 fallback。**这是页数的唯一计数入口之一（另一处是
+        路由层的快照复核），规划阶段不再各自读盘数页。**
         """
         if fingerprint:
             dup = self.find_active_by_fingerprint(fingerprint)
@@ -941,9 +970,16 @@ class Pipeline:
         t = Task(id=tid, target=target, options=options, source_folder=source_folder,
                  fingerprint=fingerprint, out_root=str(settings.get_output_dir()))
         root = Path(source_folder) if source_folder else None
+        meta = file_meta or {}
         for name, p in saved:
             t.paths[name] = str(p)
-            t.files.append(FileState(name=name))
+            m = meta.get(name) or {}
+            t.files.append(FileState(
+                name=name,
+                pages=int(m.get("pages") or 0),
+                size=int(m.get("size") or 0),
+                rel=str(m.get("rel") or ""),
+            ))
             t.rel[name] = _rel_dir(Path(p).parent, root)
         self.tasks[tid] = t
         self._order.append(tid)
@@ -1147,21 +1183,33 @@ class Pipeline:
         options: dict,
         entries: list[tuple[str, Path]],
         source_folder: str = "",
+        pages: Mapping[str, int] | None = None,
     ) -> dict:
-        """算出将会产出什么，供「预览」按钮使用；与真跑共用同一套分组函数。"""
+        """算出将会产出什么，供「预览」按钮使用；与真跑共用同一套分组函数。
+
+        ``pages``：可选任务快照（绝对路径文本 → 页数，来自路由层扫描/复核），
+        传入后规划阶段不再逐文件数页；未传沿用旧 fallback（现场数页）。
+        """
         opts = validate_options(target, dict(options or {}))
         explicit = str(opts.get("output_dir") or "").strip()
         # 预览是一次性调用，读「此刻」的输出根即可，无需像任务那样在提交时固化
         # （排队期间改目录只影响之后的预览，不影响已排队任务的落盘位置）
         out_root = Path(explicit) if explicit else settings.get_output_dir()
-        total_pages = sum(_page_count(p) for _n, p in entries)
+        if pages is not None:
+            total_pages = 0
+            for _n, p in entries:
+                v = pages.get(str(p))
+                total_pages += v if v is not None else _page_count(p)
+        else:
+            total_pages = sum(_page_count(p) for _n, p in entries)
         warnings: list[str] = []
         if not entries:
             warnings.append("没有可处理的图像/PDF")
 
         if target == "direct_merge":
             planned = plan_direct_groups(
-                entries, Path(source_folder) if source_folder else None, opts, out_root
+                entries, Path(source_folder) if source_folder else None, opts, out_root,
+                counts=pages,
             )
             groups = [
                 {
@@ -1180,6 +1228,7 @@ class Pipeline:
             planned = plan_split(
                 entries, opts, out_root, total_pages,
                 Path(source_folder) if source_folder else None,
+                counts=pages,
             )
             groups = [
                 {
@@ -1202,6 +1251,7 @@ class Pipeline:
             planned = plan_convert_groups(
                 target, entries, opts, out_root,
                 Path(source_folder) if source_folder else None,
+                counts=pages,
             )
             groups = [
                 {
@@ -1279,12 +1329,17 @@ class Pipeline:
             raise ValueError("分件表为空：请先导入或填写分件表")
 
         paths = [Path(t.paths[f.name]) for f in t.files if f.name in t.paths]
-        stream = archive.PageStream(paths, dpi)
+        # 任务快照（FileState.pages，来自路由层扫描/复核）：页流/卷流直接复用页数，
+        # 不再逐文件读盘数页（页数=0 的文件按旧 fallback 现场数）
+        counts = {str(Path(t.paths[f.name])): f.pages
+                  for f in t.files if f.name in t.paths and f.pages > 0}
+        stream = archive.PageStream(paths, dpi, counts=counts or None)
         try:
             planned = plan_split(
                 [(f.name, Path(t.paths[f.name])) for f in t.files if f.name in t.paths],
                 opts, out_dir, stream.total,
                 Path(t.source_folder) if t.source_folder else None,
+                counts=counts or None,
             )
             resolved = planned["resolved"]
             rows = planned["rows"]
@@ -1592,7 +1647,11 @@ class Pipeline:
         if not entries:
             raise ValueError("直接合并需要页流文件")
         root = Path(t.source_folder) if t.source_folder else None
-        planned = plan_direct_groups(entries, root, opts, out_dir)
+        # 任务快照（FileState.pages，来自路由层扫描/复核）：规划与取页流都复用页数，
+        # 不再逐文件读盘数页（页数=0 的文件按旧 fallback 现场数）
+        counts = {str(Path(t.paths[f.name])): f.pages
+                  for f in t.files if f.name in t.paths and f.pages > 0}
+        planned = plan_direct_groups(entries, root, opts, out_dir, counts=counts or None)
         # 一组一行：档号 + 组内总页数（一文件一行会把界面炸成几十行）
         t.files = [FileState(name=g["name"], pages=g["pages"]) for g in planned]
         _log(
@@ -1631,7 +1690,8 @@ class Pipeline:
                 continue
             else:
                 target = _dedup_target(target, claimed)
-            jobs.append({"idx": idx, "n": len(planned), "g": g, "fs": fs, "target": target})
+            jobs.append({"idx": idx, "n": len(planned), "g": g, "fs": fs, "target": target,
+                         "counts": counts or None})
 
         # ---- 并行执行（worker 池）：一组一个 job，组内仍是流式逐页 ----
         outcomes: dict[int, dict] = {}
@@ -1672,7 +1732,9 @@ class Pipeline:
                 rows: list[dict] = []
                 cursor = 1
                 for name, p in g["items"]:
-                    pages = _page_count(p)
+                    # 页数来自任务快照（counts），缺项才现场数页
+                    v = counts.get(str(p)) if counts else None
+                    pages = v if v is not None else _page_count(p)
                     try:
                         size = p.stat().st_size
                     except OSError:
@@ -1721,7 +1783,8 @@ class Pipeline:
         t0 = time.perf_counter()
         boxes: list = []
         stat = {"pages": 0, "orient": 0}
-        stream = archive.PageStream([p for _n, p in g["items"]], dpi)
+        stream = archive.PageStream([p for _n, p in g["items"]], dpi,
+                                    counts=job.get("counts"))
 
         def _group_pages():
             """逐组惰性供给（方案 A）：边取页边交给组装器，不攒整组像素。"""
@@ -1905,8 +1968,10 @@ class Pipeline:
             out_root = Path(t.out_dir) if t.out_dir else settings.DATA_DIR / t.id / "out"
             rel = t.rel.get(f.name, "")
             stem = t.stems.get(f.name) or src.stem
+            # 页数优先用任务快照（FileState.pages，路由层扫描/复核时已数好）；
+            # 没快照（pages=0）才现场数页，保持旧 fallback
             try:
-                pages = _page_count(src)
+                pages = f.pages if f.pages > 0 else _page_count(src)
             except Exception:
                 pages = 0
             out = _convert_out_path(t.target, out_root, rel, stem, pages, t.options)

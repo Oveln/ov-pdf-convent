@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from . import archive
 from . import fs as fsmod
@@ -58,6 +58,7 @@ def _first_segment(rel: str) -> str:
 def build_volume_streams(
     entries: Sequence[tuple[str, Path]],
     source_root: str | Path | None,
+    counts: Mapping[str, int] | None = None,
 ) -> list[VolumeStream] | None:
     """扫描条目 → 逐卷页流（按目录自然顺序）。
 
@@ -67,6 +68,9 @@ def build_volume_streams(
 
     目录名取自相对路径的第一段；卷内文件按相对路径自然排序（1,2,10 不会排成
     1,10,2），与 ``fs.scan_folder`` 的页流顺序一致。
+
+    ``counts``：可选任务快照（绝对路径文本 → 页数）；给了就复用页数不再读盘，
+    缺项的文件才现场数页（保持旧 fallback）。
     """
     if source_root is None:
         return None
@@ -94,7 +98,11 @@ def build_volume_streams(
             streams[top] = stream
         stream.entries.append((name, path))
     for stream in streams.values():
-        stream.pages = sum(archive.page_count(p) for _n, p in stream.entries)
+        pages = 0
+        for _n, p in stream.entries:
+            v = counts.get(str(p)) if counts is not None else None
+            pages += v if v is not None else archive.page_count(p)
+        stream.pages = pages
     return list(streams.values())
 
 
