@@ -1,30 +1,33 @@
 """路由函数**进程内**直调：验证坏入参必须先被拒，而不是把服务拖出僵尸任务。
 
 为什么要进程内：像 ``options="[]"`` 这种入参在 8010 上会真的建出一个永远 running 的
-任务（见 test_pipeline_lifecycle.py 的 P0），跑一次测试就多一条僵尸。这里改用
-``asyncio.run(routes.create_task(...))`` 直调同一个函数，隔离在 pytest 进程里。
+任务（见 test_pipeline_lifecycle.py 的 P0），跑一次测试就多一条僵尸。这里直调同一个
+函数，隔离在 pytest 进程里。（taskflow #10 之后 ``create_task`` 收 ``Request``、
+显式解析 multipart——经 ``test_routes_snapshot_size.post_create_task`` 构造请求体
+直调，不再 ``asyncio.run``。）
 """
 from __future__ import annotations
-
-import asyncio
 
 import pytest
 from fastapi import HTTPException
 
 from app import pipeline as pl
 from app.api import routes
+from test_routes_snapshot_size import post_create_task
 
 
 def _create(target="image2pdf", options="{}", source_folder=None):
-    return routes.create_task(source_folder=source_folder,
-                              recursive=True, target=target, options=options)
+    fields = {"target": target, "options": options, "recursive": "true"}
+    if source_folder is not None:
+        fields["source_folder"] = str(source_folder)
+    return post_create_task(fields)
 
 
-def _assert_rejected_before_task(coro_factory, status=400):
-    """执行协程并断言：抛 HTTPException(status) 且没有登记任务。"""
+def _assert_rejected_before_task(call, status=400):
+    """调用并断言：抛 HTTPException(status) 且没有登记任务。"""
     before = set(pl.pipeline.tasks)
     try:
-        asyncio.run(coro_factory())
+        call()
     except HTTPException as exc:
         assert exc.status_code == status, f"期望 {status}，实际 {exc.status_code}: {exc.detail}"
         assert set(pl.pipeline.tasks) == before, "非法请求仍然创建了任务"
@@ -101,8 +104,7 @@ def test_create_task_duplicate_active_submission_deduped(tmp_path):
     fp = pl.task_fingerprint("image2pdf", str(tmp_path), {"dpi": 300})
     _seed_task("duprun", fp, "running")
     try:
-        r = asyncio.run(_create(source_folder=str(tmp_path),
-                            options='{"dpi": 300}'))
+        r = _create(source_folder=str(tmp_path), options='{"dpi": 300}')
         assert r == {"task_id": "duprun", "deduped": True}
         # 没有建新任务（去重命中时连目录扫描都不该发生）
         assert set(pl.pipeline.tasks) == {"duprun"}
@@ -116,8 +118,7 @@ def test_create_task_finished_same_fingerprint_not_deduped(tmp_path):
     _seed_task("fin1", fp, "done")
     try:
         with pytest.raises(HTTPException) as ei:
-            asyncio.run(_create(source_folder=str(tmp_path),
-                            options='{"dpi": 300}'))
+            _create(source_folder=str(tmp_path), options='{"dpi": 300}')
         # 没命中去重才会走到目录扫描：空目录 → 400「没有可处理的图像/PDF」
         assert ei.value.status_code == 400
         assert "可处理" in ei.value.detail
