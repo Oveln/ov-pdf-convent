@@ -213,6 +213,10 @@ export function FileTable({
                   key={row.uid}
                   data-selected={selected.has(row.uid) ? 'true' : undefined}
                   data-state={bad ? 'error' : undefined}
+                  onDoubleClick={(e) => {
+                    if ((e.target as HTMLElement).closest('input, button, textarea, select')) return
+                    onOpenDetail(row.uid)
+                  }}
                 >
                   <td onClick={(e) => onToggleRow(row.uid, e.metaKey || e.ctrlKey || e.shiftKey)}>
                     <input

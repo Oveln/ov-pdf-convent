@@ -68,12 +68,14 @@ function Row({
 function Group({
   title,
   summary,
+  error,
   defaultOpen,
   children,
   testid,
 }: {
   title: string
   summary?: ReactNode
+  error?: boolean
   defaultOpen?: boolean
   children: ReactNode
   testid?: string
@@ -83,6 +85,12 @@ function Group({
       <summary className="bg-secondary/60 flex h-7 cursor-pointer items-center border-y px-3 text-[12px] font-medium">
         <ChevronRight aria-hidden="true" className="text-muted-foreground mr-1 size-3.5 shrink-0 transition-transform group-open:rotate-90" />
         <span>{title}</span>
+        {error && (
+          <span className="ml-2 inline-flex items-center gap-1 text-destructive" role="status">
+            <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
+            保存失败
+          </span>
+        )}
         {summary && (
           <span className="text-muted-foreground ml-2 truncate text-[11px]" title={typeof summary === 'string' ? summary : undefined}>
             {summary}
@@ -117,6 +125,7 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
   const [workersLoading, setWorkersLoading] = useState(true)
   const [workersLoadError, setWorkersLoadError] = useState(false)
   const [workersLoadAttempt, setWorkersLoadAttempt] = useState(0)
+  const [engineSaveError, setEngineSaveError] = useState(false)
   const [restoreConfirm, setRestoreConfirm] = useState(false)
   // 每项保存状态（dpi / quality 写本地偏好，落盘即「已保存」；失败只会来自写入异常）
   const [dpiState, setDpiState] = useState<SaveState>('idle')
@@ -246,6 +255,7 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
           <Group
             title="日常默认值"
             testid="daily-defaults"
+            error={dpiState === 'error' || qualityState === 'error'}
             summary={`新建任务时使用 · DPI ${dpi} · 质量 ${quality}`}
           >
             <Row label="默认 DPI" hint="扫描件建议 300，识别更准、耗时也更长" error={dpiError}>
@@ -318,13 +328,14 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
           <Group
             title="引擎与设备"
             testid="engine-settings"
+            error={engineSaveError}
             summary={
               tasksRunning
                 ? '有任务运行中：引擎改动在下一个空闲任务生效'
                 : '当前空闲：改动立即对下一个任务生效'
             }
           >
-            <EnginePanel tasksRunning={tasksRunning} />
+            <EnginePanel tasksRunning={tasksRunning} onSaveErrorChange={setEngineSaveError} />
           </Group>
         </section>
 
@@ -333,6 +344,7 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
           <Group
             title="性能与诊断"
             testid="advanced-settings"
+            error={workersState === 'error'}
             summary={`并行线程数 ${
               workersLoading || !savedWorkers
                 ? '读取中…'

@@ -148,6 +148,7 @@ export function SplitPage({
   const [outFolder, setOutFolder] = useState(outputDir)
   const [scan, setScan] = useState<ScanResult | null>(() => (cached?.scan as ScanResult) ?? null)
   const [scanning, setScanning] = useState(false)
+  const [scanError, setScanError] = useState('')
   const [opt, setOpt] = useState<MergeOptions>(() => ({
     ...defaultOpt(),
     ...((cached?.opt as Partial<MergeOptions> | undefined) ?? {}),
@@ -384,11 +385,13 @@ export function SplitPage({
       // 补页期间页数不全：校验会误报「卷页数不足」，不校验；补完自动重跑（见下）
       if (pagesPending) {
         setValidation(null)
+        setValidateError('')
         return
       }
       if (next.length === 0) {
         setValidation(null)
         setValidating(false)
+        setValidateError('')
         return
       }
       const seq = validateSeq.current + 1
@@ -492,6 +495,7 @@ export function SplitPage({
     // 迟到扫描守卫：用户已改选 B 目录、A 目录的慢扫描才返回时，序号对不上直接丢弃
     const seq = ++scanSeq.current
     setScanning(true)
+    setScanError('')
     try {
       // defer_pages：目录枚举零开文件立即可用，PDF/TIFF 页数后台补（scan_progress 回填）
       const r = await api.scanFolder(f, true, true)
@@ -514,6 +518,7 @@ export function SplitPage({
       // 扫描失败就是失败：清单清空、开始按钮禁用，绝不拿假数据顶上
       setScan(null)
       setPreview(null)
+      setScanError(errText(e))
       toast.error('扫描失败：' + errText(e))
     } finally {
       if (seq === scanSeq.current) setScanning(false)
@@ -522,6 +527,7 @@ export function SplitPage({
 
   const onSourceChange = (v: string) => {
     setSrcFolder(v)
+    setScanError('')
     if (!v.trim()) setScan(null)
   }
 
@@ -731,6 +737,8 @@ export function SplitPage({
     setPreview(null)
     setTaskId('')
     setValidation(null)
+    setValidateError('')
+    setScanError('')
     setVolFilter('all')
     setIssueOnly(false)
     setSearch('')
@@ -1260,6 +1268,8 @@ export function SplitPage({
             setSearch('')
             setTaskId('')
             setPreview(null)
+            setValidateError('')
+            setScanError('')
             toast.info('已回到准备态：选择来源目录、导入分件表后开始下一批')
           },
         },
@@ -1373,6 +1383,25 @@ export function SplitPage({
         onOutputCommit={() => void commitOutput()}
         onPickOutput={() => void pickOutput()}
       />
+
+      {(scanError || (mode === 'split' && validateError)) && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-destructive/30 bg-destructive/5 px-3 py-1.5 text-[12px] text-destructive" role="alert">
+          {scanError && <span className="min-w-0 flex-1">扫描失败：{scanError}</span>}
+          {mode === 'split' && validateError && (
+            <span className="min-w-0 flex-1">分件表校验失败：{validateError}</span>
+          )}
+          {scanError && (
+            <Button size="xs" variant="outline" className="h-6" disabled={scanning} onClick={() => void scanFolder(srcFolder)}>
+              {scanning ? '扫描中…' : '重试扫描'}
+            </Button>
+          )}
+          {mode === 'split' && validateError && (
+            <Button size="xs" variant="outline" className="h-6" disabled={validating} onClick={() => runValidate(rowsRef.current)}>
+              {validating ? '校验中…' : '重试校验'}
+            </Button>
+          )}
+        </div>
+      )}
 
       {/* 工作信息行：搜索 / 问题筛选（分件模式）+ 参数摘要（设计 §3.4：信息不靠弹窗） */}
       <div className="flex h-7 shrink-0 items-center gap-2 border-b bg-card px-2 text-[12px]">

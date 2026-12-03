@@ -32,7 +32,13 @@ function fmtBytes(n?: number): string {
 }
 
 /** 可插拔运行库状态与管理。日常视图显示选择结果；安装和排障按需展开。 */
-export function EnginePanel({ tasksRunning = false }: { tasksRunning?: boolean }) {
+export function EnginePanel({
+  tasksRunning = false,
+  onSaveErrorChange,
+}: {
+  tasksRunning?: boolean
+  onSaveErrorChange?: (failed: boolean) => void
+}) {
   const [data, setData] = useState<EngineDescribe | null>(null)
   const [job, setJob] = useState<EngineInstallStatus | null>(null)
   const [mirrors, setMirrors] = useState<EngineMirrorRow[] | null>(null)
@@ -41,6 +47,7 @@ export function EnginePanel({ tasksRunning = false }: { tasksRunning?: boolean }
   const dirty = useRef(false)
   const mutating = useRef(false)
   const [error, setError] = useState('')
+  const [saveError, setSaveError] = useState('')
   const timer = useRef<number | null>(null)
   const revision = useRef(0)
   const [refreshedAt, setRefreshedAt] = useState<Date | null>(null)
@@ -121,6 +128,8 @@ export function EnginePanel({ tasksRunning = false }: { tasksRunning?: boolean }
 
   const apply = async () => {
     if (tasksRunning || busy || !draft || mutating.current) return
+    setSaveError('')
+    onSaveErrorChange?.(false)
     mutating.current = true
     revision.current += 1
     setBusy('save')
@@ -129,8 +138,13 @@ export function EnginePanel({ tasksRunning = false }: { tasksRunning?: boolean }
       setData(previous => previous ? { ...previous, ...result } : previous)
       dirty.current = false
       setDraft({ engine: canonical(result.setting), device: result.gpu_device })
+      setSaveError('')
+      onSaveErrorChange?.(false)
       toast.success('配置已应用，下一个任务生效')
     } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      setSaveError(message)
+      onSaveErrorChange?.(true)
       toast.error('保存失败', { description: e instanceof Error ? e.message : String(e) })
     } finally {
       mutating.current = false
@@ -189,6 +203,11 @@ export function EnginePanel({ tasksRunning = false }: { tasksRunning?: boolean }
           <Button size="xs" variant="ghost" className="h-6 shrink-0" onClick={() => void refresh()}>
             重试
           </Button>
+        </div>
+      )}
+      {saveError && (
+        <div className="text-destructive border-b px-3 py-1.5 text-[12px]" role="alert">
+          引擎配置保存失败：{saveError}
         </div>
       )}
 

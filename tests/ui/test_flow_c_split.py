@@ -209,6 +209,12 @@ def test_c4(app: L.App) -> None:
     pages_cells = [t.strip() for t in sheet.locator('tbody tr td:nth-child(8)').all_inner_texts()]
     L.check(len(pages_cells) == 3, f'页码列单元格数：{len(pages_cells)}（应为 3 行）')
     L.check(all(re.fullmatch(r'\d+-\d+', c) for c in pages_cells), f'「页码」列应是起止页，实际 {pages_cells}')
+    sheet.locator('tbody tr').first.locator('td').nth(1).dblclick()
+    detail = _dialog(page)
+    detail.wait_for(state='visible')
+    L.has_text(detail.inner_text(), '选中件详情', '双击件表行打开详情')
+    page.keyboard.press('Escape')
+    detail.wait_for(state='hidden')
     # 题名列（DOM 第 6 个 td）里应看到题名文本
     titles = [t.strip() for t in sheet.locator('tbody tr td:nth-child(6) input').evaluate_all(
         'els => els.map(e => e.value)')]
@@ -275,8 +281,8 @@ def test_c6(app: L.App) -> None:
     confirm_dlg = _dialog(page)
     L.has_text(confirm_dlg.inner_text(), '删除选中的件行', '删除确认对话框')
     confirm_dlg.get_by_role('button', name='删除').click()
-    page.wait_for_timeout(1200)
-
+    footer = page.locator('main [data-slot="page-footer"]')
+    L.wait_text(footer, '校验未通过', '删除后校验结果更新', timeout=15_000)
     L.wait_count(_sheet(page).locator('tbody tr'), 2, '删除后的分件表行数')
     # 空洞是确定性阻塞：核对输出里持久列出，主按钮禁用并写原因
     head = _review(page)

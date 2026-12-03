@@ -353,6 +353,7 @@ export function ConvertPage({
     const p = await api.pickFolder(outFolder.trim())
     if (!p) return
     setOutFolder(p)
+    bumpInput()
     try {
       const r = await api.saveConfig(p)
       onOutputDirChange(r.output_dir)
@@ -360,7 +361,7 @@ export function ConvertPage({
     } catch (e) {
       toast.error(`保存输出目录失败：${errText(e)}`)
     }
-  }, [outFolder, onOutputDirChange])
+  }, [outFolder, onOutputDirChange, bumpInput])
 
   // 输出框被清空时给提示并回填原值（否则点开始又会静默写回旧目录）
   const commitOutput = useCallback(async () => {
@@ -538,7 +539,6 @@ export function ConvertPage({
         buildSnapshot(scan?.files ?? []),
       )
       setTaskId(r.task_id)
-      bumpInput() // taskId 也是输入的一部分：旧试算失效
       if (r.deduped) {
         toast.info(`该批次已在运行（${r.task_id}），未重复提交`, {
           action: { label: '任务队列', onClick: () => onSubmitted(r.task_id) },
@@ -556,7 +556,7 @@ export function ConvertPage({
       submitLock.current = false
       setSubmitting(false)
     }
-  }, [running, scan, srcFolder, hasSource, startHint, target, opt, scanFolder, onSubmitted, bumpInput])
+  }, [running, scan, srcFolder, hasSource, startHint, target, opt, scanFolder, onSubmitted])
 
   /** 停止 = 当前批次结束，已生成文件保留，不可续跑；先提示已提交请求，最终状态以服务端为准 */
   const stopTask = useCallback(async () => {

@@ -353,6 +353,16 @@ def test_d7(app: L.App) -> None:
     L.check(finished > 0, f'没有已结束任务可清理：{chips}')
     before_rows = _row_count(page)
 
+    _toolbar_btn(page, '已结束').click()
+    done_row = None
+    for row in page.locator('main table.dt tbody tr').all():
+        if row.locator('td:nth-child(3)').inner_text().strip() not in ACTIVE:
+            done_row = row
+            break
+    L.check(done_row is not None, '没有找到可清理的已结束任务行')
+    done_row.locator('input[type="radio"]').check()
+    L.has_text(_footer(page), '已选：', '清理前选中批次')
+
     _toolbar_btn(page, '清理已结束').click()
     dlg = page.locator('[role="dialog"]')
     dlg.wait_for(state='visible', timeout=5_000)
@@ -373,7 +383,9 @@ def test_d7(app: L.App) -> None:
     text = L.toast(page, '已清理', kind='success', timeout=30_000)
     L.has_text(text, f'{finished} 条', '清理条数')
     L.not_has_text(text, '含输出文件', '未勾选时不应连带删文件')
-    page.wait_for_timeout(500)
+    L.not_has_text(_footer(page), '已选：', '清理后底部选中状态复位')
+    L.eq(page.locator('main table.dt tbody tr[data-state="selected"]').count(), 0,
+         '清理后任务行选中标记复位')
 
     L.eq(_chips(page).get('已结束', 0), 0, '清理后「已结束」计数')
     remaining = _badges(page)
