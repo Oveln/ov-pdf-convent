@@ -7,7 +7,7 @@
 """
 from __future__ import annotations
 
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.3.3"
 
 # 发布通道：stable（正式交付）/ beta（内测）/ dev（开发）。仅展示与排障用，不参与构建逻辑。
 BUILD_CHANNEL = "stable"
