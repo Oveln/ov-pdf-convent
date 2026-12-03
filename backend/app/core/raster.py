@@ -1,6 +1,7 @@
 """图像读写层：多页 TIFF、DPI 元数据、面向 PDF 的编码选择。"""
 from __future__ import annotations
 
+import logging
 import struct
 from collections.abc import Iterable
 from io import BytesIO
@@ -9,6 +10,8 @@ from pathlib import Path
 from PIL import Image, ImageSequence
 
 from . import orient
+
+logger = logging.getLogger(__name__)
 
 Image.MAX_IMAGE_PIXELS = None  # 扫描大图放行
 
@@ -173,17 +176,22 @@ JPEG_MAX_DIMENSION = 65500
 
 
 def _ensure_jpeg_encodable(img: Image.Image) -> None:
-    """JPEG 输出前检查单边尺寸，超限抛中文 ValueError（humanize 原样透出）。
+    """JPEG 输出前检查单边尺寸，超限抛中文 ValueError。
 
     不做前置检查时，Pillow 会把 libjpeg 的尺寸拒绝包装成一句误导性的
     「OSError: broken data stream when writing image file」（真实原因被吞掉），
     上层再误报成「图片文件损坏」。
+
+    抛出的 ValueError 在两个路径上被消费：
+    - :func:`encode_for_pdf`（PDF 页编码）：**按页回退 PNG**，不整批失败；
+    - ``save_jpg`` / ``jpg_bytes``（JPG/TIFF 直出路径）：原样透出给用户，
+      提示换输出格式或降 DPI（这两条路径没有 PNG 兜底，报错是正确行为）。
     """
     long_side = max(img.width, img.height)
     if long_side > JPEG_MAX_DIMENSION:
         raise ValueError(
             f"图片单边 {long_side} 像素，超过 JPEG 上限 {JPEG_MAX_DIMENSION}："
-            "请改用 PDF/PNG/TIFF 输出，或降低 DPI 后重试"
+            "请降低 DPI 或换输出格式后重试"
         )
 
 
@@ -194,11 +202,10 @@ def encode_for_pdf(img: Image.Image, quality: int | None = None) -> tuple[bytes,
     300dpi A4 页实测编码 19 ms / 1.7 MB（PNG 634 ms / 14 MB），产物体积约 1/8，
     ``insert_image`` 直收 JPEG 流还免去 PyMuPDF 再压缩。
 
-    异常回退（**按页**，不是整批失败）：
-    - 任一边超过 ``JPEG_MAX_DIMENSION``（libjpeg 单边 65500 上限）→ PNG；
-    - JPEG 编码本身抛错（如 Pillow 把 libjpeg 失败误报成
-      「OSError: broken data stream when writing image file」）→ PNG。
-    超宽页此前是全 PNG 编码的唯一理由，现在只在回退路径出现，产物为
+    异常回退（**按页**，不是整批失败）：任一边超过 ``JPEG_MAX_DIMENSION``
+    （libjpeg 单边 65500 上限）或 JPEG 编码本身抛错（如 Pillow 把 libjpeg
+    失败误报成「OSError: broken data stream when writing image file」）→ 本页
+    PNG。超宽页此前是全 PNG 编码的唯一理由，现在只在回退路径出现，产物为
     FlateDecode；常规页过滤器为 DCTDecode。
     CMYK 等非常规模式先转 RGB；黑白/灰度（"1"/"L"）也走 JPEG——二值转灰度
     是档案扫描的常规做法，体积约为 PNG 的 1/8。
@@ -215,8 +222,13 @@ def encode_for_pdf(img: Image.Image, quality: int | None = None) -> tuple[bytes,
         buf = BytesIO()
         img.save(buf, "JPEG", quality=int(quality))
         return buf.getvalue(), "jpg"
-    except Exception:
-        # 超限或编码异常 → 本页回退 PNG（Flate），整批继续
+    except (OSError, ValueError) as e:
+        # 超限（ValueError）或编码异常（OSError，含 Pillow 的 broken data stream
+        # 误报）→ 本页回退 PNG（Flate），整批继续；其余异常不吞，让它暴露。
+        # 每页记一条 warning（含尺寸与原因）：超宽页是坏 MediaBox 的征兆，
+        # 静默回退会让人以为产物完全正常。
+        logger.warning("JPEG 编码失败，本页回退 PNG：%dx%d px，%s",
+                       img.width, img.height, e)
         buf = BytesIO()
         img.save(buf, "PNG")
         return buf.getvalue(), "png"

@@ -294,9 +294,22 @@ export function SplitPage({
       setScan((cur) => {
         if (!cur || cur.folder !== d.folder) return cur
         if (evFiles.length === 0) {
-          // 终态事件（files 为空）：补页完成 → 重算总页数，触发分件表重算与校验
+          // 终态事件（files 为空）：补页完成 → 重算总页数，触发分件表重算与校验；
+          // folders 页数一并重算（defer 时后端 group_by_dir 按 0 累加，直接合并
+          // 面板的页数列永远偏小，这里按「文件 rel 的上级目录」重新聚合）
+          const byDir = new Map<string, number>()
+          for (const f of cur.files) {
+            const i = f.rel.lastIndexOf('\\')
+            const k = i < 0 ? '' : f.rel.slice(0, i)
+            byDir.set(k, (byDir.get(k) ?? 0) + (f.pages ?? 0))
+          }
+          const folders = (cur.folders ?? []).map((g) => ({
+            ...g,
+            pages: byDir.get(g.rel) ?? g.pages,
+          }))
           return {
             ...cur,
+            folders,
             pages_pending: false,
             pending_count: 0,
             total_pages: cur.files.reduce((s, f) => s + (f.pages ?? 0), 0),
@@ -316,6 +329,17 @@ export function SplitPage({
     }
     window.addEventListener('ov-scan-progress', handler)
     return () => window.removeEventListener('ov-scan-progress', handler)
+  }, [])
+
+  // 页签恢复 / 刷新时快照的 pages_pending 可能已经过时：切走的期间后台补完、
+  // 终态事件全丢 → 「开始」永久禁用。挂载时还挂着 pending 就重扫一次兜底
+  // （后端同目录去重：线程还在跑就并入其事件流，已结束就重新补数）。
+  // 深链场景（?folder=）已在上面 effect 里扫描，跳过避免双扫。
+  useEffect(() => {
+    if (!scan?.pages_pending || !scan.folder) return
+    if (new URLSearchParams(location.search).get('folder')) return
+    void scanFolder(scan.folder)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   /* ---------------- 分件表校验 ---------------- */

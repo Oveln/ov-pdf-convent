@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import re
 import subprocess
@@ -26,6 +27,8 @@ from ..pipeline import TARGETS, pipeline, task_fingerprint, validate_options
 from ..version import APP_VERSION, BUILD_CHANNEL
 
 router = APIRouter(prefix="/api")
+
+logger = logging.getLogger(__name__)
 
 _SAFE = re.compile(r"[^A-Za-z0-9_\-\u4e00-\u9fff.() ]")
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -282,9 +285,11 @@ def scan_folder_endpoint(payload: dict):
     return scan
 
 
-#: 同一目录只允许一个后台补页线程（重复 POST /api/scan 同目录不叠加线程）
+#: 同一目录只允许一个后台补页线程（重复 POST /api/scan 同目录不叠加线程）。
+#: 值是该线程**共享的待补队列**（文件 dict 列表，含后续扫描并入的新文件），
+#: dict 兼作「线程还活着」标记；为空且线程已取完才退出。
 _page_fill_lock = threading.Lock()
-_page_fill_active: set[str] = set()
+_page_fill_active: dict[str, list] = {}
 
 
 def _spawn_page_fill(scan: dict, fsmod) -> None:
@@ -293,21 +298,35 @@ def _spawn_page_fill(scan: dict, fsmod) -> None:
     批大小 64：万级目录一次事件塞几万条会把 WS 帧撑爆，前端也要能增量消费；
     64 条一批（JSON 数十 KB）在弱机上可即时处理。全程只动 ``scan`` 原始字典，
     HTTP 响应已返回独立副本，不存在与序列化的数据竞争。
+
+    去重语义：同目录重复请求**并入**在跑线程的队列，而不是直接丢弃——两次
+    扫描之间新增的 PDF/TIFF 不在旧线程的初始列表里，直接 return 会让这些
+    文件永远数不到页（终态一到前端按非 null 求和 → 总页数偏小）。
     """
     folder = str(scan["folder"])
     with _page_fill_lock:
-        if folder in _page_fill_active:
+        queue = _page_fill_active.get(folder)
+        if queue is not None:
+            # 并入本次扫描里尚未数页、且旧线程还没接手的文件
+            queued_paths = {f["path"] for f in queue}
+            fresh = [f for f in scan["files"]
+                     if f["pages"] is None and f["path"] not in queued_paths]
+            queue.extend(fresh)
             return
-        _page_fill_active.add(folder)
+        queue = [f for f in scan["files"] if f["pages"] is None]
+        _page_fill_active[folder] = queue
 
     def _run() -> None:
         from pathlib import Path as _Path
 
         try:
-            pending = [f for f in scan["files"] if f["pages"] is None]
             batch = 64
-            for i in range(0, len(pending), batch):
-                chunk = pending[i:i + batch]
+            while True:
+                with _page_fill_lock:
+                    chunk = queue[:batch]
+                    del queue[:batch]
+                if not chunk:
+                    break
                 counts = fsmod._count_pages([_Path(f["path"]) for f in chunk])
                 done = []
                 for f, n in zip(chunk, counts):
@@ -315,16 +334,26 @@ def _spawn_page_fill(scan: dict, fsmod) -> None:
                     done.append({"path": f["path"], "pages": n})
                 if done:
                     bus.publish("scan_progress", {"folder": folder, "files": done})
+            # 终态前核对：本线程的 scan 理论上已无数页文件；若仍发现 None
+            # （并发窗口漏并等异常情况）→ 保持 pending（fail-closed），
+            # 不发终态事件，下次扫描会另起线程把漏掉的文件补上。
+            missing = [f["path"] for f in scan["files"] if f["pages"] is None]
+            if missing:
+                logger.warning(
+                    "后台补页结束，目录 %s 仍有 %d 个文件未数到页（保持 pages_pending）：%s…",
+                    folder, len(missing), missing[:5])
+                return
             scan["pages_pending"] = False
             scan["pending_count"] = 0
             scan["total_pages"] = sum(int(f["pages"]) for f in scan["files"]
                                       if f["pages"] is not None)
             bus.publish("scan_progress", {"folder": folder, "files": []})
         except Exception:  # noqa: BLE001 - 补页失败不该崩线程；pages_pending 保持 true，
-            pass  # 「开始」保持禁用（fail-closed），用户重选目录全量扫描兜底
+            # 「开始」保持禁用（fail-closed）；记日志方便排查，用户重选目录全量扫描兜底
+            logger.exception("后台补页线程异常（目录 %s，保持 pages_pending）", folder)
         finally:
             with _page_fill_lock:
-                _page_fill_active.discard(folder)
+                _page_fill_active.pop(folder, None)
 
     threading.Thread(target=_run, name="scan-defer-pages", daemon=True).start()
 
