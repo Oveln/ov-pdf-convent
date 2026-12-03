@@ -472,6 +472,42 @@ def test_orient_frame_keeps_page_when_candidates_tie(pipe, monkeypatch):
     assert deg == 0
 
 
+def test_orient_frame_prefilter_fail_skips_ocr(pipe, monkeypatch):
+    """预筛不判侧躺 → 一次 OCR 都不能跑（便宜层必须兜住绝大多数页）。"""
+    calls: list[int] = []
+    monkeypatch.setattr(pl.orient, "looks_sideways",
+                        lambda img: (False, {"row_blank": 0.8, "col_blank": 0.3}))
+    monkeypatch.setattr(pipe, "_ocr_quick", lambda frame, use_cls=True: calls.append(1))
+    frame = make_image((400, 300))
+    out, deg = pipe._orient_frame(frame, None)
+    assert deg == 0
+    assert not calls, "预筛没放行就跑 OCR，判向就不便宜了"
+    assert out is frame, "不判侧躺时帧必须原样返回"
+
+
+def test_orient_frame_small_score_diff_keeps_page(pipe, monkeypatch):
+    """两候选识别分差距 < ``ORIENT_MIN_SCORE_DIFF`` → 宁可不转。
+
+    全零差距（完全打平）已有用例；这里锁「差距很小但非零」也必须放弃 ——
+    分不开时转错就是把文字层转 180°。
+    """
+    good = _flat_lines([50, 50, 50, 50, 50, 50], [150, 210, 250, 190, 230, 270], score=0.95)
+    near = _flat_lines([50, 110, 150, 90, 130, 170], [150, 150, 150, 150, 150, 150], score=0.92)
+    seq = [_tall_lines(), good, near]
+    calls: list[int] = []
+
+    def fake_ocr(frame, use_cls=True):
+        calls.append(1)
+        return seq[min(len(calls) - 1, len(seq) - 1)]
+
+    monkeypatch.setattr(pl.orient, "looks_sideways", lambda img: (True, {"col_blank": 0.9,
+                                                                       "row_blank": 0.4}))
+    monkeypatch.setattr(pipe, "_ocr_quick", fake_ocr)
+    monkeypatch.setattr(pl, "ORIENT_MIN_SCORE_DIFF", 0.5)   # 0.95 vs 0.92 差 0.03 < 0.5
+    _out, deg = pipe._orient_frame(make_image((400, 300)), None)
+    assert deg == 0
+
+
 # ---------------------------------------------------------------- P0（Lead 定位）
 
 
