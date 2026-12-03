@@ -1,10 +1,9 @@
 import { useState } from 'react'
-import { CircleCheck, TriangleAlert } from 'lucide-react'
+import { CircleCheck } from 'lucide-react'
 
 import { Modal } from '@/components/ui/modal'
 import { cn } from 'cn'
 
-import type { PreviewGroup } from '@/lib/types'
 import { issueText } from './format'
 
 /** 一行试算计划：卷 / 件档号 / 页范围 / 计划路径 / 新建·跳过·覆盖 / 问题 */

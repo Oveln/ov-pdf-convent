@@ -39,7 +39,6 @@ import type { EditableRow, FocusCell, SheetField, VolumePages } from '@/componen
 import {
   autoRows,
   blankRow,
-  coverStats,
   importRows,
   recalcRows,
   scanVolumes,
@@ -48,7 +47,7 @@ import {
 } from '@/components/archive/model'
 import type { PanelRow, RowOpts } from '@/components/archive/panel'
 import { directRows, overlayPreview, sheetRows } from '@/components/archive/panel'
-import { errText, toRanges } from '@/components/archive/format'
+import { errText } from '@/components/archive/format'
 import { MoreMenu } from '@/components/shell/more-menu'
 import type { MenuGroup } from '@/components/shell/more-menu'
 import {
@@ -960,16 +959,6 @@ export function SplitPage({
   // 来源表只画前 RENDER_CAP 行（task-4：12202 行 ≈ 8.5 万 DOM 节点会卡数十秒）；
   // 校验 / 预览 / 导出 / 任务仍按全量 rows 执行，不受渲染截断影响
   const rowsViewShown = rowsView.length > RENDER_CAP ? rowsView.slice(0, RENDER_CAP) : rowsView
-
-  const localStats = useMemo(() => coverStats(rows, totalPages, volumePages), [rows, totalPages, volumePages])
-  const stat = useMemo(
-    () => ({
-      covered: validation?.covered_pages ?? localStats.covered,
-      uncovered: validation ? toRanges(validation.uncovered) : localStats.uncovered,
-      overlaps: validation ? toRanges(validation.overlaps) : localStats.overlaps,
-    }),
-    [validation, localStats],
-  )
 
   /** 参数摘要：不用打开对话框就知道当前参数（输出 / 方向 / 同名 / 命名等关键项） */
   const optSummary = useMemo(() => {

@@ -700,7 +700,7 @@ export function ConvertPage({
                 actions: [
                   {
                     label: '重新扫描来源',
-                    icon: <RefreshCw className="size-4" />,
+                    icon: RefreshCw,
                     onSelect: () => {
                       const f = srcFolder.trim()
                       if (f) void scanFolder(f)

@@ -63,6 +63,7 @@ export function FileTable({
   onToggleRow,
   onTogglePage,
   onSelectAllFiltered,
+  onReorder,
   onOpenDetail,
   pageMode,
   pending,
@@ -245,30 +246,6 @@ export function FileTable({
                     </span>
                   </td>
                   {SHEET_FIELDS.map((field, c) => {
-                    if (field === 'volume_no') {
-                      return (
-                        <td
-                          key={field}
-                          className={cn('p-0', field === 'title' && 'min-w-[180px]')}
-                          onClick={() => onFocusChange({ r: i, c })}
-                        >
-                          <input
-                            className="cell-input"
-                            data-r={i}
-                            data-c={c}
-                            value={row[field]}
-                            placeholder={c === 0 && i === 0 ? FIELD_HINT[field] : undefined}
-                            spellCheck={false}
-                            title={row[field] || FIELD_HINT[field]}
-                            aria-invalid={field === 'page_spec' && bad ? true : undefined}
-                            onChange={(e) => onEdit(row.uid, field, e.target.value)}
-                            onFocus={() => onFocusChange({ r: i, c })}
-                            onKeyDown={(e) => onKeyDown(e, i, c)}
-                            onBlur={onBlurCell}
-                          />
-                        </td>
-                      )
-                    }
                     return (
                       <td
                         key={field}

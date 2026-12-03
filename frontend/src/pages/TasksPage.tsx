@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   ChevronDown,
   ChevronUp,
@@ -405,7 +405,7 @@ export function TasksPage({
                         },
                         {
                           label: '打开输出文件夹',
-                          icon: <FolderOpen className="size-4" />,
+                          icon: FolderOpen,
                           onSelect: () => void openFolder(t.id),
                           disabled: !outs,
                           title: outs ? undefined : '还没有生成输出文件',
