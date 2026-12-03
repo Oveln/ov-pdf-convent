@@ -43,7 +43,7 @@ export function MoreMenu({
   return (
     <details
       ref={detailsRef}
-      className="group/more relative shrink-0"
+      className="group/more relative z-20 shrink-0"
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false
       }}

@@ -46,7 +46,7 @@ const FIELD_HINT: Record<SheetField, string> = {
   extra: '自定义',
 }
 
-const COLS = 8
+const COLS = 10
 
 /**
  * 件表（设计 §3.1/§3.2 主从视图右侧：卷 | 件档号 | 题名 | 卷内页码 | 校验）。
@@ -137,11 +137,13 @@ export function FileTable({
           <colgroup>
             <col style={{ width: 30 }} />
             <col style={{ width: 52 }} />
+            <col style={{ width: 120 }} />
             <col style={{ width: 140 }} />
-            <col style={{ width: 160 }} />
-            <col style={{ width: 220 }} />
-            <col style={{ width: 100 }} />
-            <col style={{ width: 150 }} />
+            <col style={{ width: 96 }} />
+            <col style={{ width: 180 }} />
+            <col style={{ width: 90 }} />
+            <col style={{ width: 90 }} />
+            <col style={{ width: 110 }} />
             <col style={{ width: 48 }} />
           </colgroup>
           <thead>
@@ -158,7 +160,6 @@ export function FileTable({
               <th className="num">#</th>
               <th>卷</th>
               <th>件档号</th>
-              <th className="min-w-[180px]">题名</th>
               <th
                 className="num"
                 title={
@@ -167,6 +168,18 @@ export function FileTable({
                     : pageMode === 'global'
                       ? '整表页号连续递增，按全局页号理解（末条终止页 = 页流总页数）'
                       : '等待扫描与校验后确认页号含义'
+                }
+              >
+                页号
+              </th>
+              <th className="min-w-[180px]">题名</th>
+              <th title="自定义输出列（默认不参与命名，可留空）">自定义</th>
+              <th
+                className="num"
+                title={
+                  pageMode === 'volume'
+                    ? '换算后的卷内起止页（只读，由页号与案卷页数算出）'
+                    : '换算后的全局起止页（只读）'
                 }
               >
                 {pageMode === 'volume' ? '卷内页码' : pageMode === 'global' ? '全局页码' : '页码'}

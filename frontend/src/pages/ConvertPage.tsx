@@ -108,7 +108,7 @@ interface Row {
   issues: string[]
 }
 
-/** 计划输出路径：与后端目录语义一致（平铺 / 保结构 / 合并 / zip / _p001 序列） */
+/** 计划输出路径：与后端目录语义一致（平铺 / 保结构 / 合并 / zip / <stem>/p001 序列） */
 function predictOut(
   r: { name: string; rel: string; pages: number },
   target: ConvertTarget,
@@ -122,7 +122,8 @@ function predictOut(
     return p(`${stemOf(r.name)}${ext}.zip`)
   }
   if (ZIP_DIRS.has(target) && !o.zipOutput) {
-    return p(`${stemOf(r.name)}_p001${ext}`)
+    // 与后端一致（pipeline.py:543）：默认一个源文件一个同名文件夹，代表页 <stem>/p001.<ext>
+    return p(`${stemOf(r.name)}\\p001${ext}`)
   }
   return p(`${stemOf(r.name)}${ext}`)
 }
@@ -256,6 +257,8 @@ export function ConvertPage({
   const [clearConfirm, setClearConfirm] = useState(false)
   const scanSeq = useRef(0)
   const submitLock = useRef(false)
+  /** 提交时的输入版本：完成态下再改任何输入，主区应重新出现「开始转换」（§4 可以连续跑多批） */
+  const submitRevRef = useRef(0)
 
   /** 输入版本号：来源 / 表 / 参数 / 输出任一变更 +1，与试算时记录的版本比对 → 「上次核对已失效」 */
   const [inputRev, setInputRev] = useState(0)
@@ -510,6 +513,7 @@ export function ConvertPage({
       return
     }
     submitLock.current = true
+    submitRevRef.current = inputRevRef.current
     setSubmitting(true)
     try {
       const r = await api.submitFolder(
@@ -897,13 +901,13 @@ export function ConvertPage({
           </span>
           <span className="truncate text-muted-foreground">
             {running
-              ? `任务${TASK_STATUS[task!.status] ?? task!.status}（${task?.pages_done ?? 0}/${task?.pages_total ?? 0} 页）`
+              ? `任务 ${taskId} · ${TASK_STATUS[task!.status] ?? task!.status}（${task?.pages_done ?? 0}/${task?.pages_total ?? 0} 页）`
               : finished
                 ? task?.error
-                  ? `本批完成（有告警）：${task.error}`
-                  : '本批已完成，输出在输出目录'
+                  ? `任务 ${taskId} · 已完成（有告警）：${task.error}`
+                  : `任务 ${taskId} · 已完成，输出在输出目录`
                 : failed
-                  ? `本批${TASK_STATUS[task!.status] ?? task!.status}：可在「更多 → 导出本批日志」查看原因`
+                  ? `任务 ${taskId} · ${TASK_STATUS[task!.status] ?? task!.status}：可在「更多 → 导出本批日志」查看原因`
                   : (startHint ?? '准备就绪')}
           </span>
         </div>
@@ -931,11 +935,12 @@ export function ConvertPage({
             {previewing ? '核对中…' : reviewPending ? '核对输出' : '核对输出'}
           </Button>
         )}
-        {finished && taskId ? (
+        {finished && taskId && (
           <Button size="sm" onClick={() => void openOutput()}>
             打开本批输出
           </Button>
-        ) : (
+        )}
+        {(!finished || !taskId || inputRev !== submitRevRef.current) && (
           <Button
             size="sm"
             disabled={!hasSource || !!startHint || running || submitting}

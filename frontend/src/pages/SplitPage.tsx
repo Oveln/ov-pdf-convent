@@ -227,6 +227,8 @@ export function SplitPage({
   const inputRevRef = useRef(0)
   const [inputRev, setInputRev] = useState(0)
   const [previewRev, setPreviewRev] = useState(-1)
+  /** 提交时的输入版本（-1=本会话还没提交过）：完成态下再改任何输入，「开始合并」应重新出现（§3.6 可连续跑多批） */
+  const submitRevRef = useRef(-1)
 
   useEffect(() => {
     setOutFolder(outputDir)
@@ -818,6 +820,7 @@ export function SplitPage({
       return
     }
     submitLock.current = true
+    submitRevRef.current = inputRevRef.current
     setSubmitting(true)
     try {
       const target = mode === 'direct' ? 'direct_merge' : 'split_merge'
@@ -1069,6 +1072,13 @@ export function SplitPage({
   const blockers = useMemo<ReviewBlocker[]>(() => {
     if (mode !== 'split' || validation?.ok !== false) return []
     const list: ReviewBlocker[] = (validation.warnings ?? []).map((w) => ({ message: w }))
+    // 空洞/重叠区间直显（设计 §12：阻塞原因在页面/对话框直读，不藏在 tooltip 里）
+    for (const [s, e] of validation.uncovered ?? []) {
+      list.push({ message: `空洞：第 ${s}-${e} 页没有任何分件覆盖` })
+    }
+    for (const [s, e] of validation.overlaps ?? []) {
+      list.push({ message: `重叠：第 ${s}-${e} 页被多个分件覆盖` })
+    }
     list.push({ message: `分件表校验未通过：${problemRowCount} 行有问题，修正后才能开始合并` })
     return list
   }, [mode, validation, problemRowCount])
@@ -1298,6 +1308,7 @@ export function SplitPage({
 
       <FolderBar
         source={srcFolder}
+        sourceLabel="来源目录"
         sourceHint={sourceHint}
         onSourceChange={onSourceChange}
         onSourceCommit={onSourceCommit}
@@ -1456,7 +1467,7 @@ export function SplitPage({
               核对输出
             </Button>
           )}
-          {finished ? (
+          {finished && (
             /* 完成态：主按钮原位变「打开本批输出」 */
             <Button
               size="sm"
@@ -1468,7 +1479,8 @@ export function SplitPage({
               <FolderOpen className="size-4" />
               打开本批输出
             </Button>
-          ) : (
+          )}
+          {(!finished || (submitRevRef.current >= 0 && inputRev !== submitRevRef.current)) && (
             <span className="inline-flex" title={startHint}>
               <Button
                 size="sm"
@@ -1573,7 +1585,7 @@ export function SplitPage({
       <ConfirmDialog
         open={confirmClear}
         title="清空本页？"
-        message="将清空来源目录、分件表与任务转跟。\n只清本页工作状态，不动已产出的文件与任务记录。"
+        message="将清空来源目录、分件表与任务跟踪。\n只清本页工作状态，不动已产出的文件与任务记录。"
         confirmLabel="清空"
         destructive
         onConfirm={clearPanel}

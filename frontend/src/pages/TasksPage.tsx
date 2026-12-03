@@ -392,7 +392,7 @@ export function TasksPage({
               <td>
                 <StageCell files={t.files} />
               </td>
-              <td onClick={(e) => e.stopPropagation()}>
+              <td className="overflow-visible" onClick={(e) => e.stopPropagation()}>
                 <MoreMenu
                   label=""
                   groups={[
