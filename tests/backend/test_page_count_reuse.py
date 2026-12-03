@@ -418,6 +418,59 @@ def test_spawn_page_fill_merges_new_files_into_running_thread(src_dir, page_call
     assert by_name[_PDF]["pages"] == 3               # scan2 的文件 dict 也在队列里被回填
 
 
+def test_spawn_page_fill_no_merge_into_dying_thread(src_dir, page_calls, monkeypatch):
+    """审核 Minor① 回归（609fa97 复现路径）：终态判定/弹出标记与并入必须同锁。
+
+    旧实现的窗口：线程取完队列 → break → 终态发布（bus.publish 内阻塞）
+    → finally 弹标记，全程无锁；此时第二次扫描把新文件并进濒死队列后直接
+    return，新文件永远 pages=None（终态一到前端按非 null 求和 → 总页数偏
+    小）。这里在**终态事件**的发布里阻塞（此时旧实现还握着「还活着」标记
+    却已不再取队列），窗口内并发并入新 PDF，断言它仍被数到页。
+    """
+    events: list[dict] = []
+    real_publish = routes.bus.publish
+    entered = threading.Event()
+    gate = threading.Event()
+
+    def gated_publish(type_, data):
+        if type_ == "scan_progress" and data.get("files") == [] and not entered.is_set():
+            # 终态事件：队列已空、线程即将退出 —— 旧实现从 break 到 finally
+            # 弹标记之间无锁，并发扫描会并进濒死队列
+            entered.set()
+            gate.wait(10)
+        events.append({"type": type_, **data})
+        return real_publish(type_, data)
+
+    monkeypatch.setattr(routes.bus, "publish", gated_publish)
+    scan1 = fs.scan_folder(src_dir, defer_pages=True)
+    routes._spawn_page_fill(scan1, fs)
+    assert entered.wait(5), "补页线程没发终态（没卡到终态发布的窗口）"
+
+    # 线程阻塞在终态发布里：目录新增 PDF，第二次扫描并入
+    _make_pdf(src_dir / "new.pdf", 1)
+    scan2 = fs.scan_folder(src_dir, defer_pages=True)
+    routes._spawn_page_fill(scan2, fs)
+    gate.set()
+
+    assert _terminal_seen(events), f"终态事件没到：{events}"
+    # 新文件在窗口内并入，仍被数到页（旧实现：永远数不到）
+    assert page_calls.count(str(src_dir / "new.pdf")) == 1
+    by_name = {f["name"]: f for f in scan2["files"]}
+    assert by_name["new.pdf"]["pages"] == 1
+    # 终态语义：新文件的 done 事件之后必须还有一次终态（并入它的线程负责收尾；
+    # 旧实现根本没有这个 done 事件）
+    new_done_idx = next(i for i, e in enumerate(events)
+                        if any(f["path"].endswith("new.pdf") for f in e.get("files", [])))
+    assert any(e.get("files") == [] for e in events[new_done_idx + 1:]), \
+        f"新文件页数到达后没有终态收尾：{events}"
+    # 线程退出后不留「还活着」标记（泄漏会让后续请求永远并入死队列）
+    folder_key = str(src_dir.resolve())
+    deadline = time.time() + 5
+    while time.time() < deadline and folder_key in routes._page_fill_active:
+        time.sleep(0.02)
+    assert folder_key not in routes._page_fill_active
+
+
 def test_create_task_endpoint_with_snapshot_route(src_dir, page_calls, monkeypatch,
                                                   tmp_path):
     """POST /api/tasks 带 snapshot：全匹配 → 复核零读盘；mtime 变了 → 只重数该文件。"""
