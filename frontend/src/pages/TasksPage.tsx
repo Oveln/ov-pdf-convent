@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import {
   ChevronDown,
   ChevronUp,
@@ -94,18 +94,22 @@ export function TasksPage({
   )
   const totalPages = useMemo(() => tasks.reduce((s, t) => s + t.pages_total, 0), [tasks])
 
+  // 失败筛选由状态派生：失败任务清零后「失败」chip 消失，回落到「全部」。
+  // 渲染期派生，不用 effect 写 setFilter（避免 set-state-in-effect）。
+  const effectiveFilter: FilterKey = filter === 'error' && errorCount === 0 ? 'all' : filter
+
   // 失败筛选由状态派生（errorCount>0 才出现，设计 §5）
   const filtered = useMemo(() => {
     const kw = q.trim().toLowerCase()
     return tasks.filter((t) => {
-      if (filter === 'active' && !isActive(t)) return false
-      if (filter === 'done' && isActive(t)) return false
-      if (filter === 'error' && t.status !== 'error') return false
+      if (effectiveFilter === 'active' && !isActive(t)) return false
+      if (effectiveFilter === 'done' && isActive(t)) return false
+      if (effectiveFilter === 'error' && t.status !== 'error') return false
       if (!kw) return true
       if (t.id.toLowerCase().includes(kw)) return true
       return t.files.some((f) => f.name.toLowerCase().includes(kw))
     })
-  }, [tasks, filter, q])
+  }, [tasks, effectiveFilter, q])
 
   const activeList = filtered.filter(isActive)
   const finishedList = filtered.filter((t) => !isActive(t))
@@ -127,9 +131,6 @@ export function TasksPage({
     ...(errorCount > 0 ? [{ key: 'error' as FilterKey, label: '失败', count: errorCount }] : []),
   ]
 
-  useEffect(() => {
-    if (filter === 'error' && errorCount === 0) setFilter('all')
-  }, [filter, errorCount])
 
   /* ---------------- 行内动作（全部走确认对话框，不用双击确认，设计 §8） ---------------- */
   const stopTask = async (id: string) => {
@@ -193,6 +194,7 @@ export function TasksPage({
       const r = await api.purgeTasks(purgeFiles)
       onPurged(r.removed)
       setPurgeConfirm(false)
+      setPurgeFiles(false)
       setSelectedId(null)
       toast.success(`已清理 ${r.count} 条已结束记录${purgeFiles ? '（含输出文件）' : ''}`)
     } catch (e) {
@@ -223,7 +225,7 @@ export function TasksPage({
         actions={
           !emptyQueue && !loadError ? (
             <div className="flex items-center gap-2">
-              <ToolbarChips items={chips} value={filter} onChange={setFilter} />
+              <ToolbarChips items={chips} value={effectiveFilter} onChange={setFilter} />
               <div className="relative shrink-0">
                 <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-1.5 size-3 -translate-y-1/2" />
                 <Input
@@ -274,9 +276,9 @@ export function TasksPage({
           ) : (
             <EmptyHint
               icon={FileText}
-              title={q.trim() || filter !== 'all' ? '没有匹配的任务' : '队列为空'}
+              title={q.trim() || effectiveFilter !== 'all' ? '没有匹配的任务' : '队列为空'}
               hint={
-                q.trim() || filter !== 'all'
+                q.trim() || effectiveFilter !== 'all'
                   ? '换个关键词，或切回「全部」'
                   : '去「分件合并」或「通用转换」页提交任务，进度会实时出现在这里。'
               }
@@ -301,6 +303,11 @@ export function TasksPage({
               onClick={(e) => {
                 if ((e.target as HTMLElement).closest('button, a, details')) return
                 setSelectedId(isSelected ? null : t.id)
+              }}
+              onDoubleClick={(e) => {
+                if ((e.target as HTMLElement).closest('button, a, details')) return
+                // 双击行 = 打开结果的等价快捷（仅已结束且有产物的批次）
+                if (!active && outs) onPreview(t.id)
               }}
             >
               <td onClick={(e) => e.stopPropagation()}>
@@ -524,11 +531,6 @@ export function TasksPage({
             打开本批输出
           </Button>
         )}
-        {selected && selectedHasOutput && !isActive(selected) && (
-          <Button size="xs" variant="outline" className="h-6" onClick={() => onPreview(selected.id)}>
-            预览结果
-          </Button>
-        )}
       </div>
 
       {/* 停止：确认对话框（与分件/转换页同语义，设计 §5） */}
@@ -569,7 +571,10 @@ export function TasksPage({
         confirmLabel="确认清理"
         destructive
         onConfirm={() => void doPurge()}
-        onClose={() => setPurgeConfirm(false)}
+        onClose={() => {
+          setPurgeConfirm(false)
+          setPurgeFiles(false)
+        }}
       >
         {/* extra 内容区：勾选「同时删除输出文件」 */}
         <label className="flex items-center gap-2 text-[12.5px]">

@@ -30,6 +30,14 @@ def _out_input(page):
     return page.locator('main input[placeholder*="输出"]').first
 
 
+def _open_daily(page):
+    """三组默认收起：展开「日常默认值」组后再读写里面的输入框。"""
+    daily = page.locator('details[data-testid=daily-defaults]')
+    if not daily.evaluate('(el) => el.open'):
+        daily.locator('summary').click()
+    return daily
+
+
 def _statusbar_path(page) -> str:
     txt = page.get_by_test_id('app-statusbar').inner_text()
     m = re.search(r'输出：(.*)', txt)
@@ -38,11 +46,16 @@ def _statusbar_path(page) -> str:
 
 @L.case('E1', '设置页内容与「输出目录」的落点说明',
        steps='进设置页，核对三组（日常默认值 / 引擎与设备 / 性能与诊断）的展开状态与摘要',
-       expect='日常默认值默认展开（DPI / JPEG 质量 / 暗色主题）；引擎与设备、性能与诊断默认收起但摘要外显'
+       expect='三组默认收起（审核 r2-a-2）；展开日常默认值可见 DPI / JPEG 质量 / 暗色主题；'
+              '引擎与设备、性能与诊断摘要外显'
               '（引擎名、并行线程数「读取中…」→数值）；设置页无输出目录输入框、无命名模板项')
 def test_e1(app: L.App) -> None:
     page = app.page
     app.nav('settings')
+    daily = page.locator('details[data-testid=daily-defaults]')
+    L.eq(daily.count(), 1, '日常默认值区数量')
+    L.check(not daily.evaluate('(el) => el.open'), '日常默认值应默认收起（三组一致）')
+    daily.locator('summary').click()
     main = page.inner_text('main')
     for label in ('默认 DPI', '默认 JPEG 质量', '暗色主题'):
         L.has_text(main, label, '设置行')
@@ -76,6 +89,8 @@ def test_e1(app: L.App) -> None:
        expect='刷新后两项仍是新值；localStorage 里 ov.dpi=200 / ov.jpeg_quality=70；设置页仍无命名模板项')
 def test_e2(app: L.App) -> None:
     page = app.page
+    app.nav('settings')
+    _open_daily(page)
     dpi = _input(page, '默认 DPI')
     dpi.fill('200')
     dpi.press('Tab')
@@ -86,6 +101,7 @@ def test_e2(app: L.App) -> None:
 
     page.reload(wait_until='networkidle')
     app.nav('settings')
+    _open_daily(page)
     L.eq(_input(page, '默认 DPI').input_value(), '200', '刷新后 DPI')
     L.eq(_input(page, '默认 JPEG 质量').input_value(), '70', '刷新后质量')
     ls = page.evaluate('() => ({dpi: localStorage.getItem("ov.dpi"), q: localStorage.getItem("ov.jpeg_quality"),'
@@ -99,6 +115,8 @@ def test_e2(app: L.App) -> None:
        expect='负数不写入；localStorage 仍是上一个合法值 200，刷新后输入框回到 200')
 def test_e3(app: L.App) -> None:
     page = app.page
+    app.nav('settings')
+    _open_daily(page)
     dpi = _input(page, '默认 DPI')
     dpi.fill('-5')
     dpi.press('Tab')
@@ -106,6 +124,7 @@ def test_e3(app: L.App) -> None:
     L.eq(page.evaluate('() => localStorage.getItem("ov.dpi")'), '200', '输入 -5 后的 localStorage')
     page.reload(wait_until='networkidle')
     app.nav('settings')
+    _open_daily(page)
     L.eq(_input(page, '默认 DPI').input_value(), '200', '刷新后的 DPI 值')
     L.note('负数被忽略且不写库（符合预期），但输入框失焦后仍显示 -5，直到刷新才纠正')
     app.shot('e3-invalid-dpi')
@@ -189,6 +208,7 @@ def test_e5(app: L.App) -> None:
 def test_e4(app: L.App) -> None:
     page = app.page
     app.nav('settings')
+    _open_daily(page)  # 恢复输出默认值按钮在「日常默认值」组里，先展开
     L.button(page, '恢复输出默认值').click()
     dlg = page.locator('[role="dialog"]')
     dlg.wait_for(state='visible')

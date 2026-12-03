@@ -45,12 +45,23 @@ def _cell(page, r: int, c: int):
     return page.locator(f'input[data-r="{r}"][data-c="{c}"]').first
 
 
+def _wait_validated(page) -> None:
+    """等防抖校验完成（无固定睡眠）：开始按钮旁的「正在核对分件表…」提示消失。"""
+    hint = page.locator('main [data-slot="page-footer"] span[title]').filter(
+        has_text='正在核对分件表…')
+    try:
+        hint.wait_for(state='visible', timeout=1_000)  # 250ms 防抖期间才出现
+    except Exception:
+        pass  # 校验已在等待窗口内完成
+    hint.wait_for(state='detached', timeout=15_000)
+
+
 def _fill_cell(page, r: int, c: int, value: str) -> None:
     cell = _cell(page, r, c)
     cell.click()
     cell.fill(value)
     page.keyboard.press('Tab')
-    page.wait_for_timeout(900)   # 250ms 防抖 + 服务端校验往返
+    _wait_validated(page)
 
 
 def _menu_item(page, text: str):
@@ -214,7 +225,7 @@ def test_c5(app: L.App) -> None:
     page = app.page
     _fill_cell(page, 1, 2, '4-6')
     _fill_cell(page, 1, 3, '测试报告')
-    page.wait_for_timeout(600)
+    _wait_validated(page)
 
     L.eq(_cell(page, 1, 2).input_value(), '4-6', '第 2 行页号输入框')
     L.eq(_cell(page, 1, 3).input_value(), '测试报告', '第 2 行题名输入框')
@@ -282,7 +293,6 @@ def test_c7(app: L.App) -> None:
     page = app.page
     _fill_cell(page, 0, 2, '1-4')
     _fill_cell(page, 1, 2, '3-6')
-    page.wait_for_timeout(700)
 
     head = _review(page)
     dlg_text = _dialog(page).inner_text()
@@ -296,7 +306,6 @@ def test_c7(app: L.App) -> None:
 
     _fill_cell(page, 0, 2, '1')
     _fill_cell(page, 1, 2, '4-6')
-    page.wait_for_timeout(700)
     head = _review(page)
     dlg_text = _dialog(page).inner_text()
     L.not_has_text(dlg_text, '重叠', '恢复后不应再有重叠')
@@ -336,10 +345,9 @@ def test_c9(app: L.App) -> None:
     L.check(L.button(page, '开始合并').is_disabled(), '有空洞时不允许开始')
     _fill_cell(page, 1, 2, '4-40')
     # 等校验完成（编辑后自动防抖重校验）：开始按钮启用即校验通过（r2 审核 F5：未校验不能开始）
-    L.check(
-        L.button(page, '开始合并').is_enabled(timeout=15_000),
-        '校验通过后可以开始',
-    )
+    # 注意 is_enabled() 不等待，必须用 expect(...).to_be_enabled() 轮询
+    L.expect(L.button(page, '开始合并')).to_be_enabled(timeout=15_000)
+    L.check(True, '校验通过后可以开始')
     L.button(page, '开始合并').click()
     toast_text = L.toast(page, '已开始分件合并', timeout=15_000)
     m = re.search(r'([0-9a-f]{12})', toast_text)
@@ -377,19 +385,13 @@ def test_c9(app: L.App) -> None:
     L.has_text(row.inner_text(), '分件合并', '任务类型列')
 
     # 任务行内「更多」菜单里的「导出清单」（放在同一用例里，避免切页签后被外部清理打断）
-    # 任务页轮询会周期性重渲染行、重置 details 展开态：打开后立即点，失败重试
+    # more-menu 已改为 pointerdown 外点关闭，不再被轮询重渲染收起 → 单次操作
     row = L.task_row(page, tid)
-    row_xlsx: Path | None = None
-    for _ in range(5):
-        row.locator('details > summary').first.click()
-        try:
-            row_xlsx = L.download(
-                page, row.locator('button').filter(has_text='导出清单').first,
-                out / f'{tid}-任务清单.xlsx', timeout=3_000)
-            break
-        except Exception:
-            page.wait_for_timeout(600)
-    L.check(row_xlsx is not None, '任务行「导出清单」下载失败（菜单被轮询重渲染收起）')
+    row.locator('details > summary').first.click()
+    row_xlsx = L.download(
+        page, row.locator('button').filter(has_text='导出清单').first,
+        out / f'{tid}-任务清单.xlsx', timeout=3_000)
+    L.check(row_xlsx is not None, '任务行「导出清单」下载失败')
     L.check(L.xlsx_ok(row_xlsx), '任务行导出的清单不是合法 xlsx')
     L.note(f'任务行清单 {row_xlsx.name} {row_xlsx.stat().st_size}B')
 

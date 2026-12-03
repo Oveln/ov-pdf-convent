@@ -188,6 +188,8 @@ export function SplitPage({
   const [focus, setFocus] = useState<FocusCell | null>(null)
   const [validation, setValidation] = useState<SheetValidation | null>(null)
   const [validating, setValidating] = useState(false)
+  /** 最近一次校验请求的失败原因（非空 = 校验不可用，需要重试） */
+  const [validateError, setValidateError] = useState('')
   /** 主从视图筛选：卷索引选中项（'all' = 全部卷）/ 只看问题行 / 搜索词 */
   const [volFilter, setVolFilter] = useState('all')
   const [issueOnly, setIssueOnly] = useState(false)
@@ -228,7 +230,8 @@ export function SplitPage({
   const [inputRev, setInputRev] = useState(0)
   const [previewRev, setPreviewRev] = useState(-1)
   /** 提交时的输入版本（-1=本会话还没提交过）：完成态下再改任何输入，「开始合并」应重新出现（§3.6 可连续跑多批） */
-  const submitRevRef = useRef(-1)
+  /** 提交时的输入版本（state 镜像；渲染期只读 state，不读 ref） */
+  const [submitRev, setSubmitRev] = useState(-1)
 
   useEffect(() => {
     setOutFolder(outputDir)
@@ -391,6 +394,7 @@ export function SplitPage({
       const seq = validateSeq.current + 1
       validateSeq.current = seq
       setValidating(true)
+      setValidateError('')
       api
         .validateSheet(next.map(toSheetRow), totalPages, volumePages ?? undefined)
         .then((v) => {
@@ -412,8 +416,11 @@ export function SplitPage({
             })
           })
         })
-        .catch(() => {
-          if (seq === validateSeq.current) setValidation(null)
+        .catch((e) => {
+          if (seq === validateSeq.current) {
+            setValidation(null)
+            setValidateError(errText(e))
+          }
         })
         .finally(() => {
           if (seq === validateSeq.current) setValidating(false)
@@ -815,6 +822,8 @@ export function SplitPage({
                 ? '先导入分件表'
                 : mode === 'split' && validating
                   ? '正在核对分件表…'
+                : mode === 'split' && validateError
+                  ? `校验请求失败：${validateError}`
                   : mode === 'split' && validation === null
                     ? '分件表还没核对完成：校验通过后才能开始（导入/编辑后自动进行）'
                     : undefined
@@ -844,7 +853,7 @@ export function SplitPage({
       return
     }
     submitLock.current = true
-    submitRevRef.current = inputRevRef.current
+    setSubmitRev(inputRevRef.current)
     setSubmitting(true)
     try {
       const target = mode === 'direct' ? 'direct_merge' : 'split_merge'
@@ -1222,7 +1231,10 @@ export function SplitPage({
           icon: RefreshCw,
           disabled: !srcFolder.trim() || scanning,
           title: '强制重扫当前目录（含同目录），刷新文件与页数统计',
-          onSelect: () => void scanFolder(srcFolder),
+          onSelect: () => {
+            validatedForKey.current = '' // 绕过 scanKey 去重：扫描返回后强制重新校验
+            void scanFolder(srcFolder)
+          },
         },
         {
           label: '打开输出根目录',
@@ -1234,11 +1246,21 @@ export function SplitPage({
           label: '新建下一批',
           icon: Plus,
           disabled: running,
-          title: '保留来源目录、分件表与参数，清除本批任务引用：核对输出后即可开始下一批',
+          // 设计（ui-redesign.md :43）：清空本批来源/表/结果关联，回到准备态；输出目录与参数保留
+          title: '清空来源目录、分件表与本批结果关联，回到准备态（输出目录与参数保留）',
           onSelect: () => {
+            setSrcFolder('')
+            setScan(null)
+            setRows([])
+            setSelected(new Set())
+            setFocus(null)
+            setValidation(null)
+            setVolFilter('all')
+            setIssueOnly(false)
+            setSearch('')
             setTaskId('')
             setPreview(null)
-            toast.info('已准备新批次：来源与分件表保留，核对输出后点「开始合并」')
+            toast.info('已回到准备态：选择来源目录、导入分件表后开始下一批')
           },
         },
         {
@@ -1467,6 +1489,17 @@ export function SplitPage({
               {startHint}
             </span>
           )}
+          {validateError && !running && !finished && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6"
+              onClick={() => runValidate(rowsRef.current)}
+              title="重新发送校验请求"
+            >
+              重试校验
+            </Button>
+          )}
           {running ? (
             /* 运行态：核对输出原位改「查看任务」（设计 §3.6） */
             <Button
@@ -1507,7 +1540,7 @@ export function SplitPage({
               打开本批输出
             </Button>
           )}
-          {(!finished || (submitRevRef.current >= 0 && inputRev !== submitRevRef.current)) && (
+          {(!finished || (submitRev >= 0 && inputRev !== submitRev)) && (
             <span className="inline-flex" title={startHint}>
               <Button
                 size="sm"

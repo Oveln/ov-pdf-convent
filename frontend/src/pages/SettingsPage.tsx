@@ -245,7 +245,6 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
         <section className="wb-settings-block">
           <Group
             title="日常默认值"
-            defaultOpen
             testid="daily-defaults"
             summary={`新建任务时使用 · DPI ${dpi} · 质量 ${quality}`}
           >
