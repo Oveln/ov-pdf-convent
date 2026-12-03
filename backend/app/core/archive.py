@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_right
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pymupdf as fitz
@@ -62,12 +63,19 @@ class PageStream:
     """把若干文件当成一条连续页流，按 1 基全局页号取帧。"""
 
     def __init__(self, paths: list[Path], dpi: int = 300,
-                 counts: list[int] | None = None) -> None:
+                 counts: Sequence[int] | Mapping[str, int] | None = None) -> None:
         self.paths = list(paths)
         self.dpi = dpi
         # counts 由调用方共享：件级并行时每个 worker 各持一个 PageStream，
-        # 复用主线程数好的页数，不再把全部文件重复开一遍
-        self._counts = list(counts) if counts is not None else [page_count(p) for p in self.paths]
+        # 复用主线程数好的页数，不再把全部文件重复开一遍。
+        # 两种形态：与 paths 对齐的页数列表；或任务快照映射（绝对路径文本 → 页数，
+        # 缺项/为 0 的文件现场数页保持旧 fallback）。
+        if counts is None:
+            self._counts = [page_count(p) for p in self.paths]
+        elif isinstance(counts, Mapping):
+            self._counts = [counts.get(str(p)) or page_count(p) for p in self.paths]
+        else:
+            self._counts = list(counts)
         self._offsets: list[int] = []
         acc = 0
         for c in self._counts:
