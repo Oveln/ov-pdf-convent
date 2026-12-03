@@ -5,16 +5,24 @@
 40 MB/s 时每次都是白等。改造后页数的**唯一计数入口**是快照构建处（路由层
 扫描/复核），后续规划/复核一律从任务快照（FileState / counts 映射）复用。
 
-本文件用 monkeypatch 包装 ``archive.page_count`` 计数，逐层断言调用次数。
+本文件用 monkeypatch 包装 ``archive.page_count`` 计数，逐层断言调用次数；
+F1（审核 finding）补了 routes 层直调与**真跑**的运行路径两条腿——函数层
+复用 ≠ 端到端复用，契约要落在 ``routes.scan_folder_endpoint`` /
+``routes.create_task`` / ``_run_direct_merge`` / ``_run_split_merge`` 上。
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import shutil
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
 from app import pipeline
+from app.api import routes
 from app.core import archive, fs, volumes
 
 
@@ -326,4 +334,189 @@ def test_safe_file_skip_existing_uses_filestate_pages(tmp_path, src_dir, page_ca
     assert t2.files[0].status == "skipped"
     assert page_calls == [str(src_dir / "doc.pdf")]
     assert t2.files[0].pages == 3                    # 数回的页数写回 FileState
+
+
+# ---------------------------------------------------------------- routes 层直调（F1）
+
+_PDF = "doc.pdf"
+_TIFF = "vol.tiff"
+
+
+def _terminal_seen(events: list[dict], timeout: float = 15.0) -> bool:
+    """等后台补页线程的终态事件（files==[]）。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if any(e.get("files") == [] for e in events):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_scan_endpoint_defer_batches_scan_progress(src_dir, page_calls, monkeypatch):
+    """/api/scan defer_pages：响应零开文件；scan_progress 分批（每批 ≤64）推送，
+    最后一批 ``files: []`` 为终态（F1）。"""
+    events: list[dict] = []
+    monkeypatch.setattr(routes.bus, "publish",
+                        lambda type_, data: events.append(data))
+    # 后台线程是异步起跑的：用 gate 卡住数页，才能确定性断言「响应零读盘」
+    gate = threading.Event()
+    real_count = fs._count_pages
+    monkeypatch.setattr(fs, "_count_pages",
+                        lambda paths: (gate.wait(10), real_count(paths))[1])
+    resp = routes.scan_folder_endpoint(
+        {"folder": str(src_dir), "recursive": True, "defer_pages": True})
+    assert resp["pages_pending"] is True and resp["pending_count"] == 2
+    by_name = {f["name"]: f for f in resp["files"]}
+    assert by_name[_PDF]["pages"] is None and by_name[_TIFF]["pages"] is None
+    assert by_name["img.png"]["pages"] == 1          # 纯图像立即可用
+    assert page_calls == []                          # 线程被卡住：响应时还没数页
+    gate.set()
+
+    assert _terminal_seen(events), f"终态事件没到：{events}"
+    batches = [e for e in events if e["files"]]
+    assert batches, "没有任何批次事件"
+    assert all(len(b["files"]) <= 64 for b in batches)
+    assert all(b["folder"] == str(src_dir.resolve()) for b in batches)
+    # 页数确实被补上了（每个 PDF/TIFF 恰好数一次）
+    assert sorted(page_calls) == [str(src_dir / _PDF), str(src_dir / _TIFF)]
+
+
+def test_spawn_page_fill_merges_new_files_into_running_thread(src_dir, page_calls,
+                                                              monkeypatch):
+    """F4：同目录重复请求**并入**在跑线程的队列——两次扫描间新增的 PDF/TIFF
+    也能被数到，而不是被旧线程的初始列表漏掉。"""
+    events: list[dict] = []
+    monkeypatch.setattr(routes.bus, "publish",
+                        lambda type_, data: events.append(data))
+    real_count = fs._count_pages
+    entered = threading.Event()
+    gate = threading.Event()
+
+    def gated_count(paths):
+        entered.set()                                # 第一批已进入数页（线程活着）
+        gate.wait(10)
+        return real_count(paths)
+
+    monkeypatch.setattr(fs, "_count_pages", gated_count)
+    scan1 = fs.scan_folder(src_dir, defer_pages=True)
+    routes._spawn_page_fill(scan1, fs)
+    assert entered.wait(5), "补页线程没启动"
+
+    # 线程被 gate 卡住期间：目录新增一个 PDF，第二次扫描 → 去重命中 → 并入
+    _make_pdf(src_dir / "new.pdf", 1)
+    scan2 = fs.scan_folder(src_dir, defer_pages=True)
+    routes._spawn_page_fill(scan2, fs)
+    gate.set()
+
+    assert _terminal_seen(events), f"终态事件没到：{events}"
+    # 并入成功：scan2 新增的 new.pdf 也被数到页（漏掉就是只数旧两个）
+    assert page_calls.count(str(src_dir / "new.pdf")) == 1
+    assert {str(src_dir / "new.pdf"), str(src_dir / _PDF),
+            str(src_dir / _TIFF)} <= set(page_calls)
+    by_name = {f["name"]: f for f in scan2["files"]}
+    assert by_name["new.pdf"]["pages"] == 1
+    assert by_name[_PDF]["pages"] == 3               # scan2 的文件 dict 也在队列里被回填
+
+
+def test_create_task_endpoint_with_snapshot_route(src_dir, page_calls, monkeypatch,
+                                                  tmp_path):
+    """POST /api/tasks 带 snapshot：全匹配 → 复核零读盘；mtime 变了 → 只重数该文件。"""
+    _stub_submit(monkeypatch)
+
+    def _snapshot(pages_off: str | None = None) -> str:
+        scan = fs.scan_folder(src_dir)               # 非 defer：pages 已填好
+        page_calls.clear()                           # 快照构建本身要数页，清掉再复核
+        items = []
+        for f in scan["files"]:
+            if f["pages"] is not None:               # PDF/TIFF（+页数=1 的图像）
+                mtime = f["mtime"]
+                if pages_off == f["name"]:
+                    mtime += 1.0                     # 模拟文件被改动
+                items.append({"path": f["path"], "size": f["size"],
+                              "mtime": mtime, "pages": int(f["pages"])})
+        return json.dumps(items)
+
+    opts = json.dumps({"output_format": "pdf", "auto_rotate": False,
+                       "output_dir": str(tmp_path / "out")})
+
+    # 全部一致：服务端复核零读盘
+    r = asyncio.run(routes.create_task(source_folder=str(src_dir), recursive=True,
+                                       target="direct_merge", options=opts,
+                                       snapshot=_snapshot()))
+    assert page_calls == []
+    task_id = r["task_id"]
+    t = pipeline.pipeline.tasks[task_id]
+    assert {f.name: f.pages for f in t.files} == {_PDF: 3, _TIFF: 2, "img.png": 1}
+
+    # 一个文件 mtime 变了：只对它重数
+    pipeline.pipeline.tasks.pop(task_id, None)
+    pipeline.pipeline._order.remove(task_id)
+    r2 = asyncio.run(routes.create_task(source_folder=str(src_dir), recursive=True,
+                                        target="direct_merge", options=opts,
+                                        snapshot=_snapshot(pages_off=_PDF)))
+    assert page_calls == [str(src_dir / _PDF)]       # 只重数失配的那一个
+    t2 = pipeline.pipeline.tasks[r2["task_id"]]
+    assert {f.name: f.pages for f in t2.files} == {_PDF: 3, _TIFF: 2, "img.png": 1}
+
+
+# ---------------------------------------------------------------- 运行路径真跑（F1）
+
+
+@pytest.fixture
+def pipe():
+    p = pipeline.Pipeline()
+    try:
+        yield p
+    finally:
+        p.shutdown()
+
+
+def _wait(t, timeout: float = 30.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline and t.status in ("queued", "running"):
+        time.sleep(0.05)
+    return t
+
+
+def _snapshot_entries(src, page_calls):
+    """routes 层 _scan_entries + snapshot：返回 (entries, folder, meta)。"""
+    scan = fs.scan_folder(src)                       # 快照构建（唯一计数入口）
+    snapshot = [{"path": f["path"], "size": f["size"], "mtime": f["mtime"],
+                 "pages": int(f["pages"])} for f in scan["files"]]
+    page_calls.clear()
+    entries, folder, meta = routes._scan_entries(str(src), True, snapshot)
+    assert page_calls == []                          # 复核零读盘
+    return entries, folder, meta
+
+
+def test_direct_merge_run_plans_from_snapshot(tmp_path, src_dir, page_calls, pipe):
+    """真跑 _run_direct_merge：counts 经 job["counts"] 进 PageStream，规划+流水
+    全程零 page_count（页数只来自任务快照）。"""
+    entries, folder, meta = _snapshot_entries(src_dir, page_calls)
+    t = pipe.create_task("direct_merge",
+                         {"output_format": "pdf", "auto_rotate": False,
+                          "output_dir": str(tmp_path / "out")},
+                         entries, source_folder=folder, file_meta=meta)
+    _wait(t)
+    assert t.status == "done", (t.status, t.error, t.logs[-3:])
+    assert (tmp_path / "out" / "src.pdf").is_file()
+    # 运行全程零读盘：规划、PageStream、导出全走快照
+    assert page_calls == []
+
+
+def test_split_merge_run_plans_from_snapshot(tmp_path, src_dir, page_calls, pipe):
+    """真跑 _run_split_merge：PageStream 以 counts= 复用，零 page_count。"""
+    entries, folder, meta = _snapshot_entries(src_dir, page_calls)
+    rows = [{"volume_no": "V", "file_no": "F1", "page_spec": "1-3", "title": "前件"},
+            {"volume_no": "V", "file_no": "F2", "page_spec": "4-5", "title": "后件"}]
+    t = pipe.create_task("split_merge",
+                         {"rows": rows, "output_format": "pdf", "auto_rotate": False,
+                          "output_dir": str(tmp_path / "out")},
+                         entries, source_folder=folder, file_meta=meta)
+    _wait(t)
+    assert t.status == "done", (t.status, t.error, t.logs[-3:])
+    assert [f.name for f in t.files] == ["F1", "F2"]
+    assert all(f.status == "done" for f in t.files)
+    # 页流顺序 = 自然排序（doc.pdf 3 页在前、vol.tiff 2 页在后），count 全部来自快照
+    assert page_calls == []
 
