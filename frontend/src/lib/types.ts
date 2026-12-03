@@ -192,8 +192,11 @@ export interface ScanFile {
   path: string
   name: string
   rel: string
-  pages: number
+  /** PDF/TIFF 在 defer_pages 模式下为 null（页数由后端 scan_progress 补齐） */
+  pages: number | null
   size: number
+  /** 文件修改时间（浮点秒，server stat 带回）；随 snapshot 回传供服务端复核 */
+  mtime: number
   kind: string
 }
 
@@ -211,6 +214,18 @@ export interface ScanResult {
   files: ScanFile[]
   total_pages: number
   folders: ScanFolder[]
+  /** defer_pages 模式：PDF/TIFF 页数还在后台统计 */
+  pages_pending?: boolean
+  /** defer_pages 模式：待统计页数的文件数 */
+  pending_count?: number
+}
+
+/** 前端快照（提交/预览时随请求回传）：服务端按 size+mtime 复核后复用页数 */
+export interface SnapshotFile {
+  path: string
+  size: number
+  mtime: number
+  pages: number
 }
 
 /** POST /api/tasks/preview 的分组（dry-run，不写盘） */

@@ -32,7 +32,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { api } from '@/lib/api'
+import { api, buildSnapshot } from '@/lib/api'
 import { loadTab, saveTab } from '@/lib/tabState'
 import type { OutputFormat, PreviewGroup, PreviewResult, ScanResult, TaskSummary } from '@/lib/types'
 import { OUTPUT_FORMAT_LABELS, STATUS_LABELS } from '@/lib/types'
@@ -319,7 +319,8 @@ export function ConvertPage({
         rel: f.rel || f.name,
         kind: f.kind || extOf(f.name),
         size: f.size,
-        pages: f.pages,
+        // ConvertPage 的扫描不使用 defer_pages，pages 恒为数字；null 只在类型上可能
+        pages: f.pages ?? 1,
         outPath: '',
         status: 'pending',
         issues: [],
@@ -538,10 +539,15 @@ export function ConvertPage({
     }
     setPreviewing(true)
     try {
+      // 扫描快照：服务端按 size+mtime 复核后复用页数，预览不再整目录重扫
+      // （路径已改未重扫时快照是旧目录的，不传 → 服务端自己数页）
       const r = await api.previewTask({
         target,
         source_folder: folder.trim(),
         options: buildOptions(),
+        snapshot: scan && scan.folder === folder.trim()
+          ? buildSnapshot(scan.files)
+          : undefined,
       })
       setPreview(r)
       toast.success(
@@ -576,7 +582,14 @@ export function ConvertPage({
     setBusy(true)
     try {
       const options = buildOptions()
-      const r = await api.submitFolder(folder.trim(), target, options)
+      // 扫描快照：服务端按 size+mtime 复核后复用页数，提交不再整目录重扫
+      const r = await api.submitFolder(
+        folder.trim(),
+        target,
+        options,
+        true,
+        scan && scan.folder === folder.trim() ? buildSnapshot(scan.files) : undefined,
+      )
       setTaskId(r.task_id)
       // 不再弹「本次结果」面板：待转换清单本身就是逐行状态视图（任务进度实时回填到每行）
       if (r.deduped) {

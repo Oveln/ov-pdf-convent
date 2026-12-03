@@ -109,9 +109,12 @@ export function filesForRange(files: ScanFile[], start: number, end: number): Sc
   let cursor = 0
   for (const f of files) {
     const s = cursor + 1
-    const e = cursor + f.pages
+    // defer_pages 扫描里页数未知（null）的文件按 1 页占位推进游标；补完由
+    // scan_progress 回填后 recalcRows/sheetRows 会整表重算
+    const pages = f.pages ?? 0
+    const e = cursor + pages
     cursor = e
-    if (f.pages > 0 && e >= start && s <= end) out.push(f)
+    if (pages > 0 && e >= start && s <= end) out.push(f)
   }
   return out
 }

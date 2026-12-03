@@ -52,7 +52,7 @@ import { FirstRunGuide } from '@/components/shell/FirstRunGuide'
 import { PageToolbar } from '@/components/shell/PageToolbar'
 import { Section } from '@/components/shell/Section'
 import { Button, buttonVariants } from '@/components/ui/button'
-import { api } from '@/lib/api'
+import { api, buildSnapshot } from '@/lib/api'
 import { loadTab, saveTab } from '@/lib/tabState'
 import type {
   MergeOptions,
@@ -264,7 +264,13 @@ export function SplitPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const totalPages = scan?.total_pages ?? 0
+  /** defer_pages 扫描：PDF/TIFF 页数还在后台统计（scan_progress 事件逐批回填）。
+   *  期间 totalPages 未知 → 「开始」禁用（fail-closed），分件表照常可编辑。 */
+  const pagesPending = !!scan?.pages_pending
+  const pendingCount =
+    scan?.pending_count ?? scan?.files.filter((f) => f.pages == null).length ?? 0
+
+  const totalPages = pagesPending ? 0 : (scan?.total_pages ?? 0)
   const fileCount = scan?.files.length ?? 0
   /** 案卷目录页数表：按 rel 一级目录聚合（「根 / 案卷目录 / 图片」树才有；null = 全局页流语义） */
   const volumePages = useMemo<VolumePages[] | null>(() => scanVolumes(scan), [scan])
@@ -274,9 +280,52 @@ export function SplitPage({
   /** 路径框已改但还没重新扫描（回车/点「扫描」才提交）：清单/校验/页数还是旧目录的，不能开始 */
   const sourceStale = !!scan && scan.folder !== srcFolder.trim()
 
+  /* ---------------- 后台补页进度（WS scan_progress → App.tsx 转发的 CustomEvent） ---------------- */
+  useEffect(() => {
+    const handler = (
+      e: Event,
+    ) => {
+      const d = (
+        e as CustomEvent<{ folder?: string; files?: { path: string; pages: number }[] }>
+      ).detail
+      // 先把数组摘到局部变量：setScan 闭包里 TS 的 Array.isArray 窄化会失效
+      const evFiles = d?.files
+      if (!d || typeof d.folder !== 'string' || !evFiles) return
+      setScan((cur) => {
+        if (!cur || cur.folder !== d.folder) return cur
+        if (evFiles.length === 0) {
+          // 终态事件（files 为空）：补页完成 → 重算总页数，触发分件表重算与校验
+          return {
+            ...cur,
+            pages_pending: false,
+            pending_count: 0,
+            total_pages: cur.files.reduce((s, f) => s + (f.pages ?? 0), 0),
+          }
+        }
+        const patch = new Map(evFiles.map((x) => [x.path, x.pages]))
+        const files = cur.files.map((f) => {
+          const p = patch.get(f.path)
+          return p === undefined ? f : { ...f, pages: p }
+        })
+        return {
+          ...cur,
+          files,
+          pending_count: files.reduce((s, f) => s + (f.pages == null ? 1 : 0), 0),
+        }
+      })
+    }
+    window.addEventListener('ov-scan-progress', handler)
+    return () => window.removeEventListener('ov-scan-progress', handler)
+  }, [])
+
   /* ---------------- 分件表校验 ---------------- */
   const runValidate = useCallback(
     (next: EditableRow[]) => {
+      // 补页期间页数不全：校验会误报「卷页数不足」，不校验；补完自动重跑（见下）
+      if (pagesPending) {
+        setValidation(null)
+        return
+      }
       if (next.length === 0) {
         setValidation(null)
         setValidating(false)
@@ -313,8 +362,20 @@ export function SplitPage({
           if (seq === validateSeq.current) setValidating(false)
         })
     },
-    [totalPages, volumePages],
+    [totalPages, volumePages, pagesPending],
   )
+
+  // 补页完成（pagesPending true→false）：自动重算后的分件表重新校验一次
+  const wasPending = useRef(false)
+  useEffect(() => {
+    if (pagesPending) {
+      wasPending.current = true
+      return
+    }
+    if (!wasPending.current) return
+    wasPending.current = false
+    if (rowsRef.current.length) runValidate(rowsRef.current)
+  }, [pagesPending, runValidate])
 
   const scheduleValidate = useCallback(() => {
     if (validateTimer.current) clearTimeout(validateTimer.current)
@@ -350,11 +411,16 @@ export function SplitPage({
     if (!f) return
     setScanning(true)
     try {
-      const r = await api.scanFolder(f, true)
+      // defer_pages：目录枚举零开文件立即可用，PDF/TIFF 页数后台补（scan_progress 回填）
+      const r = await api.scanFolder(f, true, true)
       setScan(r)
       setPreview(null)
       if (r.files.length === 0) {
         toast.warning('没找到可处理的图像/PDF：支持 TIF/TIFF、PDF、PNG、JPG、BMP、WebP，请确认目录选对')
+      } else if (r.pages_pending) {
+        toast.success(
+          `扫描完成：${r.files.length} 个文件 / ${r.folders.length} 个目录（正在后台统计 ${r.pending_count ?? 0} 个 PDF/TIFF 页数…）`,
+        )
       } else {
         toast.success(
           `扫描完成：${r.files.length} 个文件 / ${r.total_pages} 页 / ${r.folders.length} 个目录`,
@@ -561,10 +627,13 @@ export function SplitPage({
     }
     setPreviewing(true)
     try {
+      // 扫描快照：服务端按 size+mtime 复核后复用页数，预览不再整目录重扫
+      // （路径已改未重扫时快照是旧目录的，不传 → 服务端自己数页）
       const r = await api.previewTask({
         target: mode === 'direct' ? 'direct_merge' : 'split_merge',
         source_folder: srcFolder.trim(),
         options: buildOptions(),
+        snapshot: sourceStale ? undefined : buildSnapshot(scan?.files ?? []),
       })
       setPreview(r)
       toast.success(
@@ -584,7 +653,8 @@ export function SplitPage({
   const splitInvalid = mode === 'split' && validation?.ok === false
   // 任务在排队/运行中不允许再点「开始」：再点会原样重跑整批（重复 OCR、重复产物），
   // 而且页面转跟新任务后，本页「停止」就取消不到旧任务了；
-  // 路径改了没重扫同样不能开始：提交的目录与清单校验的数据不是同一份，会静默产出错页序的档案
+  // 路径改了没重扫同样不能开始：提交的目录与清单校验的数据不是同一份，会静默产出错页序的档案；
+  // PDF/TIFF 页数还在后台统计时同样不能开始：分件表页号按未知总页数算的，会切错
   const canStart =
     hasSource &&
     !!scan &&
@@ -592,7 +662,8 @@ export function SplitPage({
     (mode === 'direct' || rows.length > 0) &&
     !splitInvalid &&
     !running &&
-    !sourceStale
+    !sourceStale &&
+    !pagesPending
 
   /** 主按钮禁用原因（hover 提示） */
   const startHint = running
@@ -603,11 +674,13 @@ export function SplitPage({
         ? '路径已修改但还没重新扫描：先点「扫描」或按回车刷新清单，再开始'
         : !scan || scan.files.length === 0
           ? '先扫描原图像存储文件夹（没有扫描结果不能开始）'
-          : splitInvalid
-        ? '分件表校验未通过：请处理汇总条里的问题（卷页数不足 / 超出本卷页数 / 重叠等）'
-        : mode === 'split' && rows.length === 0
-          ? '先导入分件表'
-          : undefined
+          : pagesPending
+            ? `正在统计 ${pendingCount} 个 PDF/TIFF 页数…`
+            : splitInvalid
+          ? '分件表校验未通过：请处理汇总条里的问题（卷页数不足 / 超出本卷页数 / 重叠等）'
+          : mode === 'split' && rows.length === 0
+            ? '先导入分件表'
+            : undefined
 
   const submit = async () => {
     if (submitLock.current) return
@@ -638,7 +711,14 @@ export function SplitPage({
     try {
       const target = mode === 'direct' ? 'direct_merge' : 'split_merge'
       const options = buildOptions()
-      const r = await api.submitFolder(srcFolder.trim(), target, options)
+      // 扫描快照：服务端按 size+mtime 复核后复用页数，提交不再整目录重扫
+      const r = await api.submitFolder(
+        srcFolder.trim(),
+        target,
+        options,
+        true,
+        sourceStale ? undefined : buildSnapshot(scan?.files ?? []),
+      )
       setTaskId(r.task_id)
       // 不再弹「本次结果」面板：合并清单本身就是逐行状态视图（任务进度实时回填到每行）
       if (r.deduped) {

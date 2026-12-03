@@ -6,6 +6,7 @@ import type {
   ScanResult,
   SheetRow,
   SheetValidation,
+  SnapshotFile,
   SystemInfo,
   TaskSummary,
 } from './types'
@@ -14,6 +15,22 @@ import type {
   EngineInstallStatus,
   EngineMirrorRow,
 } from './engineTypes'
+
+/**
+ * 从扫描结果构建服务端复核快照（`[{path,size,mtime,pages}]`）。
+ *
+ * defer_pages 扫描里页数未知的 PDF/TIFF 条目跳过——服务端复核会因缺页数把
+ * 该文件现场重数（快照缺项 = 单文件重数，语义正确）；纯图像恒 1 页原样带上。
+ */
+export function buildSnapshot(files: ScanFile[]): SnapshotFile[] {
+  const out: SnapshotFile[] = []
+  for (const f of files) {
+    if (typeof f.pages === 'number' && f.pages >= 1) {
+      out.push({ path: f.path, size: f.size, mtime: f.mtime, pages: f.pages })
+    }
+  }
+  return out
+}
 
 /**
  * 统一错误文案：FastAPI 的失败响应体是 `{"detail":"目录不存在：D:\\x"}`，
@@ -235,19 +252,28 @@ export const api = {
 
   /* ---------------- 批量合并（路径式，docs/对标与对齐/操作流对齐-云鼎兰台.md §3） ---------------- */
 
-  /** 扫本机目录成页流（不上传），返回逐文件页数与目录聚合 */
-  scanFolder: (folder: string, recursive = true): Promise<ScanResult> =>
+  /** 扫本机目录成页流（不上传），返回逐文件页数与目录聚合。
+   *
+   * `deferPages=true`（分件合并页秒开）：PDF/TIFF 页数返回 null + pages_pending，
+   * 后端后台补齐并以 WS 事件 scan_progress 逐批推送；缺省行为不变。
+   */
+  scanFolder: (folder: string, recursive = true, deferPages = false): Promise<ScanResult> =>
     fetch('/api/scan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ folder, recursive }),
+      body: JSON.stringify({ folder, recursive, defer_pages: deferPages }),
     }).then(j),
 
-  /** dry-run 预览：不写盘、不做 OCR，只算将产出什么 */
+  /** dry-run 预览：不写盘、不做 OCR，只算将产出什么。
+   *
+   * `snapshot`（可选，来自上次扫描的 [{path,size,mtime,pages}]）：服务端按
+   * size+mtime 复核，一致的文件复用页数不再打开文件（选目录 → 预览不重扫）。
+   */
   previewTask: (payload: {
     target: string
     source_folder: string
     options: object
+    snapshot?: SnapshotFile[]
   }): Promise<PreviewResult> =>
     fetch('/api/tasks/preview', {
       method: 'POST',
@@ -262,18 +288,24 @@ export const api = {
     return r.text()
   },
 
-  /** 路径源提交：服务端直接读盘，不复制扫描件；deduped 同上 */
+  /** 路径源提交：服务端直接读盘，不复制扫描件；deduped 同上。
+   *
+   * `snapshot`（可选）：同 previewTask —— 服务端 size+mtime 复核后复用页数，
+   * 提交不再整目录重扫；不带快照则行为不变。
+   */
   submitFolder: (
     folder: string,
     target: string,
     options: object,
     recursive = true,
+    snapshot?: SnapshotFile[],
   ): Promise<{ task_id: string; deduped?: boolean }> => {
     const fd = new FormData()
     fd.append('source_folder', folder)
     fd.append('recursive', recursive ? '1' : '0')
     fd.append('target', target)
     fd.append('options', JSON.stringify(options))
+    if (snapshot && snapshot.length) fd.append('snapshot', JSON.stringify(snapshot))
     return fetch('/api/tasks', { method: 'POST', body: fd }).then(j)
   },
 
