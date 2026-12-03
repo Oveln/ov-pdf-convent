@@ -15,7 +15,7 @@ interface Props {
   /** 是否已拿到服务端校验结果（否则为本地兜底统计） */
   serverBacked: boolean
   validating: boolean
-  /** 有问题的行数（页号非法 / 档号重复 / 题名空） */
+  /** 有阻塞问题的行数（页号非法 / 档号重复等；题名为空不算，见 BLOCKING_ISSUE_CODES） */
   problemRows: number
   /** 页号模式（服务端返回；按案卷目录分卷 = 卷内页码，否则全局页码） */
   pageMode?: 'global' | 'volume'

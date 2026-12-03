@@ -268,6 +268,36 @@ def test_issue_empty_title():
     assert ISSUE_EMPTY_TITLE in res["rows"][0]["issues"]
 
 
+# ---------------------------------------------------------------- ok 只由阻塞项决定
+
+
+def test_ok_ignores_empty_title_all_rows_large_table():
+    """真实规模回归：6854 行题名全空、页号自洽 → ok=True，empty_title 只进 advisories。"""
+    n = 6854
+    rows = [sheet_row(file_no=f"F{i}", page_spec=str(i), title="") for i in range(1, n + 1)]
+    res = resolve_rows(rows, n)
+    assert res["ok"] is True
+    assert res["blocking_issues"] == []
+    assert res["advisories"] == [ISSUE_EMPTY_TITLE]
+    for r in res["rows"]:
+        assert ISSUE_EMPTY_TITLE in r["issues"]  # 行级语义不变，前端仍显示「题名为空」
+
+
+def test_ok_false_on_real_overlap_and_blocking_fields():
+    """存在真重叠 → ok=False；blocking_issues / advisories 正确区分。"""
+    rows = sheet_rows(("F1", "1-3", "一"), ("F2", "3-5", ""), ("F3", "6", "三"))
+    res = resolve_rows(rows, 6)
+    assert res["overlaps"] == [[3, 3]]
+    assert res["ok"] is False
+    assert res["blocking_issues"] == [ISSUE_OVERLAP]
+    assert res["advisories"] == [ISSUE_EMPTY_TITLE]
+
+
+def test_ok_false_when_no_rows_or_zero_total():
+    assert resolve_rows([], 5)["ok"] is False
+    assert resolve_rows([sheet_row(file_no="F1", page_spec="1", title="一")], 0)["ok"] is False
+
+
 def test_issue_page_spec_unparsed_zeroes_numbers():
     res = resolve_rows([sheet_row(file_no="F1", page_spec="abc", title="一")], 5)
     row = res["rows"][0]
