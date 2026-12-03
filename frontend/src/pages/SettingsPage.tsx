@@ -14,6 +14,7 @@ import {
 import { PageToolbar } from '@/components/shell/PageToolbar'
 import { EnginePanel } from '@/components/engine/EnginePanel'
 import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/confirm'
 import { Input } from '@/components/ui/input'
 function applyTheme(dark: boolean): void {
   if (typeof document === 'undefined') return
@@ -23,12 +24,64 @@ function applyTheme(dark: boolean): void {
 // Electron 在恢复偏好后动态导入 App，本模块求值时应用已恢复的主题。
 applyTheme(readPref(PREF.theme, 'light') === 'dark')
 
+type SaveState = 'idle' | 'saving' | 'saved' | 'error'
+
+/** 单项保存状态（设计 §6：失焦自动保存 + 每项保存状态，不靠 toast 确认一切） */
+function SaveDot({ state, onRetry }: { state: SaveState; onRetry?: () => void }) {
+  if (state === 'idle') return null
+  if (state === 'saving') return <span className="text-muted-foreground text-[11px]">保存中…</span>
+  if (state === 'error')
+    return (
+      <span className="text-destructive text-[11px]">
+        保存失败{onRetry && (
+          <>
+            {' · '}
+            <button className="underline" onClick={onRetry}>
+              重试
+            </button>
+          </>
+        )}
+      </span>
+    )
+  return <span className="text-muted-foreground text-[11px]">已保存</span>
+}
+
 /** 默认值行：标签和说明在左，操作在右；窄窗口允许说明换行。 */
 function Row({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
   return <div className="wb-setting-row" data-setting-label={label} role="group" aria-label={label}>
     <div className="wb-setting-description"><span>{label}</span>{hint && <p>{hint}</p>}</div>
     <div className="wb-setting-control">{children}</div>
   </div>
+}
+
+/** 可展开设置组（设计 §6 三组）；组摘要外显关键状态，展开才见到全部字段 */
+function Group({
+  title,
+  summary,
+  defaultOpen,
+  children,
+  testid,
+}: {
+  title: string
+  summary?: ReactNode
+  defaultOpen?: boolean
+  children: ReactNode
+  testid?: string
+}) {
+  return (
+    <details data-testid={testid} open={defaultOpen} className="group border-b">
+      <summary className="bg-secondary/60 flex h-7 cursor-pointer items-center border-y px-3 text-[12px] font-medium">
+        <ChevronRight aria-hidden="true" className="text-muted-foreground mr-1 size-3.5 shrink-0 transition-transform group-open:rotate-90" />
+        <span>{title}</span>
+        {summary && (
+          <span className="text-muted-foreground ml-2 truncate text-[11px]" title={typeof summary === 'string' ? summary : undefined}>
+            {summary}
+          </span>
+        )}
+      </summary>
+      <div className="py-1">{children}</div>
+    </details>
+  )
 }
 
 export interface SettingsPageProps {
@@ -38,21 +91,27 @@ export interface SettingsPageProps {
 }
 
 /**
- * 设置：算力引擎、输出清晰度、压缩质量与主题；作业组织选项只在作业页调整。
+ * 设置（设计 §6）：三组可展开，无常驻主按钮——「恢复输出默认值」在「日常默认值」组内，
+ * 范围只有 DPI 300 / JPEG 质量 80，不动引擎、线程、主题、输出目录与已有作业。
  * 输出目录在「批量合并」和「通用转换」页的路径行里直接选并即时保存，不再放这里。
  */
 export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
   const [dpi, setDpi] = useState(() => String(readNumPref(PREF.dpi, 300)))
   const [quality, setQuality] = useState(() => String(readNumPref(PREF.quality, 80)))
   const [dark, setDark] = useState(() => readPref(PREF.theme, 'light') === 'dark')
-  // 并行线程数是服务端设置（config.json），随引擎面板一起从 /api/config 读。
-  // saved 记住「服务端已知值」：保存失败或输入非法时回退到它，避免界面显示
-  // 一个看似已保存、其实没存进去的数字。
+  // 并行线程数是服务端设置（config.json）。saved 记住「服务端已知值」：保存失败或
+  // 输入非法时回退到它，避免界面显示一个看似已保存、其实没存进去的数字。
+  // 读取未成功（含失败）一律显示「读取中」，不冒充默认值（设计 §6）。
   const [workers, setWorkers] = useState('4')
-  const [savedWorkers, setSavedWorkers] = useState('4')
+  const [savedWorkers, setSavedWorkers] = useState<string | null>(null)
   const [workersLoading, setWorkersLoading] = useState(true)
   const [workersLoadError, setWorkersLoadError] = useState(false)
   const [workersLoadAttempt, setWorkersLoadAttempt] = useState(0)
+  const [restoreConfirm, setRestoreConfirm] = useState(false)
+  // 每项保存状态（dpi / quality 写本地偏好，落盘即「已保存」；失败只会来自写入异常）
+  const [dpiState, setDpiState] = useState<SaveState>('idle')
+  const [qualityState, setQualityState] = useState<SaveState>('idle')
+  const [workersState, setWorkersState] = useState<SaveState>('idle')
 
   useEffect(() => {
     let alive = true
@@ -78,154 +137,222 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
     }
   }, [workersLoadAttempt])
 
+  const applyDpi = (raw: string) => {
+    const n = Number(raw)
+    if (!Number.isFinite(n) || n <= 0) {
+      setDpi(String(readNumPref(PREF.dpi, 300)))
+      return
+    }
+    const clamped = Math.min(600, Math.max(72, Math.round(n)))
+    setDpi(String(clamped))
+    if (clamped !== Math.round(n)) toast.info('DPI 已按 72–600 的范围调整为 ' + clamped)
+    try {
+      writePref(PREF.dpi, String(clamped))
+      setDpiState('saved')
+    } catch {
+      setDpiState('error')
+    }
+  }
+
+  const applyQuality = (raw: string) => {
+    const n = Number(raw)
+    if (!Number.isFinite(n) || n <= 0) {
+      setQuality(String(readNumPref(PREF.quality, 80)))
+      return
+    }
+    const clamped = Math.min(95, Math.max(50, Math.round(n)))
+    setQuality(String(clamped))
+    if (clamped !== Math.round(n)) toast.info('质量已按 50–95 的范围调整为 ' + clamped)
+    try {
+      writePref(PREF.quality, String(clamped))
+      setQualityState('saved')
+    } catch {
+      setQualityState('error')
+    }
+  }
+
+  /** 恢复输出默认值：只动 DPI / JPEG 质量；引擎、线程、主题、输出目录、已有作业不受影响 */
   const resetDefaults = () => {
+    setRestoreConfirm(false)
     writePref(PREF.dpi, '300')
     writePref(PREF.quality, '80')
     setDpi('300')
     setQuality('80')
-    toast.success('默认值已恢复')
+    setDpiState('saved')
+    setQualityState('saved')
+    toast.success('已恢复输出默认值：DPI 300 · JPEG 质量 80（其余设置未变）')
   }
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <PageToolbar
-        title="设置"
-        summary="配置算力引擎与常用输出参数"
-        actions={
-          <Button size="xs" variant="ghost" className="h-7" onClick={resetDefaults}>
-            <RotateCcw className="size-3.5" />
-            恢复默认
-          </Button>
-        }
-      />
+      <PageToolbar title="设置" summary="三组可展开：日常默认值 / 引擎与设备 / 性能与诊断" />
 
       <div className="wb-settings-scroll">
-        <section className="wb-settings-block"><EnginePanel tasksRunning={tasksRunning} /></section>
-        <section className="wb-settings-block"><div className="wb-block-heading"><h2>输出默认值</h2><p>新建任务时使用，当前任务的选项仍可单独调整。</p></div>
-        <Row label="默认 DPI" hint="扫描件建议 300，识别更准、耗时也更长">
-          <Input
-            type="number"
-            min={72}
-            max={600}
-            aria-label="默认 DPI"
-            value={dpi}
-            onChange={(e) => setDpi(e.target.value)}
-            onBlur={() => {
-              // 越界钳到合法区间再保存（不拦的话要到提交任务时才报 400，离根因太远）；
-              // 非法输入（空/非数字）恢复为已保存值，避免界面与实际生效值不一致
-              const n = Number(dpi)
-              if (Number.isFinite(n) && n > 0) {
-                const clamped = Math.min(600, Math.max(72, Math.round(n)))
-                setDpi(String(clamped))
-                if (clamped !== Math.round(n)) toast.info('DPI 已按 72–600 的范围调整为 ' + clamped)
-                writePref(PREF.dpi, String(clamped))
-              } else {
-                setDpi(String(readNumPref(PREF.dpi, 300)))
-              }
-            }}
-            className="h-6 w-24 rounded-[3px] px-1.5 py-0 text-[12px] md:text-[12px]"
-          />
-        </Row>
-
-        <Row label="默认 JPEG 质量" hint="50–95，作用于全部页面模式（含黑白转灰度）；TIFF 输出的黑白页仍为 CCITT G4">
-          <Input
-            type="number"
-            min={50}
-            max={95}
-            aria-label="默认 JPEG 质量"
-            value={quality}
-            onChange={(e) => setQuality(e.target.value)}
-            onBlur={() => {
-              const n = Number(quality)
-              if (Number.isFinite(n) && n > 0) {
-                const clamped = Math.min(95, Math.max(50, Math.round(n)))
-                setQuality(String(clamped))
-                if (clamped !== Math.round(n)) toast.info('质量已按 50–95 的范围调整为 ' + clamped)
-                writePref(PREF.quality, String(clamped))
-              } else {
-                setQuality(String(readNumPref(PREF.quality, 80)))
-              }
-            }}
-            className="h-6 w-24 rounded-[3px] px-1.5 py-0 text-[12px] md:text-[12px]"
-          />
-        </Row>
-
-        </section>
-        <section className="wb-settings-block"><div className="wb-block-heading"><h2>外观</h2></div>
-        <Row label="暗色主题" hint="立即生效，记录在本机桌面偏好">
-          <input
-            type="checkbox"
-            aria-label="暗色主题"
-            checked={dark}
-            onChange={(e) => {
-              const on = e.target.checked
-              setDark(on)
-              writePref(PREF.theme, on ? 'dark' : 'light')
-              applyTheme(on)
-            }}
-            className="size-3.5 accent-[var(--primary)]"
-          />
-        </Row>
-
-        </section>
-        <section className="wb-settings-block"><div className="wb-block-heading"><h2>高级设置</h2></div>
-        {workersLoadError && <div className="wb-engine-notice flex items-center gap-3" role="status">
-          <span className="min-w-0 flex-1">并行线程数读取失败，重试后可继续设置。</span>
-          <Button size="xs" variant="outline" aria-label="重试读取并行线程数" onClick={() => setWorkersLoadAttempt(value => value + 1)}>重试读取</Button>
-        </div>}
-        <details data-testid="advanced-settings" className="group border-b">
-          <summary className="bg-secondary/60 flex h-7 cursor-pointer items-center border-y px-3 text-[12px] font-medium">
-            <ChevronRight aria-hidden="true" data-testid="disclosure-chevron" className="text-muted-foreground mr-1 size-3.5 shrink-0 transition-transform group-open:rotate-90" />
-            <span>高级设置</span>
-            <span className="text-muted-foreground ml-2 text-[11px]">
-              并行线程数 {workersLoading ? '读取中…' : workersLoadError ? '尚未确认' : workers}
-            </span>
-          </summary>
-          <Row
-            label="并行线程数"
-            hint="按件或文件并行；每线程独占一个引擎实例。增加线程会提高内存和显存需求，下一个空闲任务生效。"
+        {/* 组 1：日常默认值（设计 §6：DPI / JPEG 质量 / 主题；恢复输出默认值也在这里） */}
+        <section className="wb-settings-block">
+          <Group
+            title="日常默认值"
+            defaultOpen
+            testid="daily-defaults"
+            summary={`新建任务时使用 · DPI ${dpi} · 质量 ${quality}`}
           >
-            <Input
-              type="number"
-              min={1}
-              max={16}
-              aria-label="并行线程数"
-              value={workers}
-              disabled={workersLoading || workersLoadError || tasksRunning}
-              onChange={(e) => setWorkers(e.target.value)}
-              onBlur={() => {
-                if (workersLoading) return
-                const n = Math.round(Number(workers))
-                if (!Number.isFinite(n) || n < 1 || n > 16) {
-                  setWorkers(savedWorkers) // 非法值不留在框里，回退到已知值
-                  toast.error('并行线程数应在 1–16 之间，已恢复原值')
-                  return
-                }
-                if (String(n) === savedWorkers) return // 没变化不重复提交
-                api
-                  .saveWorkers(n)
-                  .then((c) => {
-                    setWorkers(String(c.workers))
-                    setSavedWorkers(String(c.workers))
-                    setWorkersLoadError(false)
-                    toast.success(`并行线程数已设为 ${c.workers}（下一个任务生效）`)
-                  })
-                  .catch((e) => {
-                    setWorkers(savedWorkers) // 保存失败也要回退，别显示「看似已保存」
-                    toast.error(`保存失败：${e instanceof Error ? e.message : '未知错误'}`)
-                  })
-              }}
-              className="h-6 w-24 rounded-[3px] px-1.5 py-0 text-[12px] md:text-[12px]"
-            />
-          </Row>
-        </details>
+            <Row label="默认 DPI" hint="扫描件建议 300，识别更准、耗时也更长">
+              <div className="flex items-center gap-2">
+                <Input
+                  type="number"
+                  min={72}
+                  max={600}
+                  aria-label="默认 DPI"
+                  value={dpi}
+                  onChange={(e) => setDpi(e.target.value)}
+                  onBlur={() => applyDpi(dpi)}
+                  className="h-6 w-24 rounded-[3px] px-1.5 py-0 text-[12px] md:text-[12px]"
+                />
+                <SaveDot state={dpiState} />
+              </div>
+            </Row>
 
+            <Row label="默认 JPEG 质量" hint="50–95，作用于全部页面模式（含黑白转灰度）；TIFF 输出的黑白页仍为 CCITT G4">
+              <div className="flex items-center gap-2">
+                <Input
+                  type="number"
+                  min={50}
+                  max={95}
+                  aria-label="默认 JPEG 质量"
+                  value={quality}
+                  onChange={(e) => setQuality(e.target.value)}
+                  onBlur={() => applyQuality(quality)}
+                  className="h-6 w-24 rounded-[3px] px-1.5 py-0 text-[12px] md:text-[12px]"
+                />
+                <SaveDot state={qualityState} />
+              </div>
+            </Row>
+
+            <Row label="暗色主题" hint="立即生效，记录在本机桌面偏好">
+              <input
+                type="checkbox"
+                aria-label="暗色主题"
+                checked={dark}
+                onChange={(e) => {
+                  const on = e.target.checked
+                  setDark(on)
+                  writePref(PREF.theme, on ? 'dark' : 'light')
+                  applyTheme(on)
+                }}
+                className="size-3.5 accent-[var(--primary)]"
+              />
+            </Row>
+
+            <Row
+              label="恢复输出默认值"
+              hint="只恢复 DPI 300 与 JPEG 质量 80；不影响引擎、并行线程数、主题、输出目录与已有作业"
+            >
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => setRestoreConfirm(true)}
+                disabled={dpi === '300' && quality === '80'}
+                title={dpi === '300' && quality === '80' ? '已经是默认值' : undefined}
+              >
+                <RotateCcw className="size-3.5" />
+                恢复输出默认值
+              </Button>
+            </Row>
+          </Group>
+        </section>
+
+        {/* 组 2：引擎与设备（摘要外显运行状态；展开后见 EnginePanel：更改配置 / 管理运行库） */}
+        <section className="wb-settings-block">
+          <Group
+            title="引擎与设备"
+            testid="engine-settings"
+            summary={
+              tasksRunning
+                ? '有任务运行中：引擎改动在下一个空闲任务生效'
+                : '当前空闲：改动立即对下一个任务生效'
+            }
+          >
+            <EnginePanel tasksRunning={tasksRunning} />
+          </Group>
+        </section>
+
+        {/* 组 3：性能与诊断（读取未成功一律显示「读取中」，不冒充默认值） */}
+        <section className="wb-settings-block">
+          <Group
+            title="性能与诊断"
+            testid="advanced-settings"
+            summary={`并行线程数 ${
+              workersLoading || !savedWorkers
+                ? '读取中…'
+                : workersLoadError
+                  ? '读取中…（上次读取失败，可重试）'
+                  : workers
+            }`}
+          >
+            {workersLoadError && <div className="wb-engine-notice flex items-center gap-3" role="status">
+              <span className="min-w-0 flex-1">并行线程数读取失败，重试后可继续设置。</span>
+              <Button size="xs" variant="outline" aria-label="重试读取并行线程数" onClick={() => setWorkersLoadAttempt(value => value + 1)}>重试读取</Button>
+            </div>}
+            <Row
+              label="并行线程数"
+              hint="按件或文件并行；每线程独占一个引擎实例。增加线程会提高内存和显存需求，下一个空闲任务生效。"
+            >
+              <div className="flex items-center gap-2">
+                <Input
+                  type="number"
+                  min={1}
+                  max={16}
+                  aria-label="并行线程数"
+                  value={workers}
+                  disabled={workersLoading || workersLoadError || tasksRunning}
+                  onChange={(e) => setWorkers(e.target.value)}
+                  onBlur={() => {
+                    if (workersLoading || workersLoadError) return
+                    const n = Math.round(Number(workers))
+                    if (!Number.isFinite(n) || n < 1 || n > 16) {
+                      setWorkers(savedWorkers ?? '') // 非法值不留在框里，回退到已知值
+                      toast.error('并行线程数应在 1–16 之间，已恢复原值')
+                      return
+                    }
+                    if (String(n) === savedWorkers) return // 没变化不重复提交
+                    setWorkersState('saving')
+                    api
+                      .saveWorkers(n)
+                      .then((c) => {
+                        setWorkers(String(c.workers))
+                        setSavedWorkers(String(c.workers))
+                        setWorkersLoadError(false)
+                        setWorkersState('saved')
+                        toast.success(`并行线程数已设为 ${c.workers}（下一个任务生效）`)
+                      })
+                      .catch((e) => {
+                        setWorkers(savedWorkers ?? '') // 保存失败也要回退，别显示「看似已保存」
+                        setWorkersState('error')
+                        toast.error(`保存失败：${e instanceof Error ? e.message : '未知错误'}`)
+                      })
+                  }}
+                  className="h-6 w-24 rounded-[3px] px-1.5 py-0 text-[12px] md:text-[12px]"
+                />
+                <SaveDot state={workersState} />
+              </div>
+            </Row>
+          </Group>
         </section>
       </div>
 
       <div className="bg-card text-muted-foreground flex h-7 shrink-0 items-center border-t px-3 text-[11px]">
         输出目录在合并 / 转换页的路径行中设置。
       </div>
+
+      <ConfirmDialog
+        open={restoreConfirm}
+        title="恢复输出默认值？"
+        message={'将把默认 DPI 恢复为 300、默认 JPEG 质量恢复为 80。\n引擎、并行线程数、主题、输出目录与已有作业不受影响。'}
+        confirmLabel="恢复"
+        destructive
+        onConfirm={resetDefaults}
+        onClose={() => setRestoreConfirm(false)}
+      />
     </div>
   )
 }
