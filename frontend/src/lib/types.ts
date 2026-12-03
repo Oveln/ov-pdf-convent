@@ -135,6 +135,10 @@ export interface SheetValidation {
   uncovered: number[][]
   overlaps: number[][]
   ok: boolean
+  /** 阻塞项问题码（去重，影响 ok）；纯元数据提示在 advisories */
+  blocking_issues?: string[]
+  /** 提示项问题码（去重，如 empty_title，不影响 ok） */
+  advisories?: string[]
   /** 页号模式：volume=卷内页码（按案卷目录分卷），global=全局页码 */
   mode?: 'global' | 'volume'
   /** 逐卷对账明细（按案卷目录分卷时给出） */
@@ -164,6 +168,11 @@ export const ISSUE_LABELS: Record<string, string> = {
   page_spec_unparsed: '页号无法解析',
   volume_page_out: '超出本卷页数',
 }
+
+/** 阻塞项问题码（与后端 BLOCKING_CODES 一致）：影响校验 ok；其余（empty_title）只提示 */
+export const BLOCKING_ISSUE_CODES: ReadonlySet<string> = new Set(
+  Object.keys(ISSUE_LABELS).filter((code) => code !== 'empty_title'),
+)
 
 export const TARGET_LABELS: Record<string, string> = {
   split_merge: '分件合并',

@@ -62,7 +62,7 @@ import type {
   SplitMergeOptions,
   TaskSummary,
 } from '@/lib/types'
-import { OUTPUT_FORMAT_LABELS, STATUS_LABELS, outputExt } from '@/lib/types'
+import { BLOCKING_ISSUE_CODES, OUTPUT_FORMAT_LABELS, STATUS_LABELS, outputExt } from '@/lib/types'
 import { cn } from 'cn'
 
 /** 批量合并面板：直接合并 / 分件合并（对齐云鼎兰台操作顺序，见 docs/对标与对齐/操作流对齐-云鼎兰台.md §4） */
@@ -1190,7 +1190,7 @@ export function SplitPage({
             overlaps={stat.overlaps}
             serverBacked={validation !== null}
             validating={validating}
-            problemRows={rows.filter((r) => r.issues.length > 0).length}
+            problemRows={rows.filter((r) => r.issues.some((c) => BLOCKING_ISSUE_CODES.has(c))).length}
             pageMode={validation?.mode}
             volumeChecks={validation?.volumes}
             serverOk={validation?.ok}

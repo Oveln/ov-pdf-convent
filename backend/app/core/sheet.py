@@ -56,6 +56,21 @@ ISSUE_CODES: tuple[str, ...] = (
     ISSUE_VOLUME_PAGE_OUT,
 )
 
+#: 阻塞项：影响页号对齐 / 唯一性 / 可解析性的问题，任一出现则 ``ok=False``。
+BLOCKING_CODES: frozenset[str] = frozenset({
+    ISSUE_START_LT_1,
+    ISSUE_START_GT_TOTAL,
+    ISSUE_END_LT_START,
+    ISSUE_END_GT_TOTAL,
+    ISSUE_OVERLAP,
+    ISSUE_DUP_FILE_NO,
+    ISSUE_PAGE_SPEC_UNPARSED,
+    ISSUE_VOLUME_PAGE_OUT,
+})
+
+#: 提示项：纯元数据问题（如 ``empty_title``），不影响 ``ok``，只在行内提示。
+ADVISORY_CODES: frozenset[str] = frozenset(ISSUE_CODES) - BLOCKING_CODES
+
 #: 分件表列顺序（xlsx 无表头时按 A–E 位置映射）
 POSITIONAL_FIELDS: tuple[str, ...] = ("volume_no", "file_no", "page_spec", "title", "extra")
 
@@ -540,7 +555,12 @@ def resolve_rows(
 ) -> dict[str, Any]:
     """回填 ``start`` / ``end`` / ``pages`` / ``g_start`` / ``g_end`` / ``issues`` 并统计覆盖。
 
-    返回 ``{rows, total_pages, mode, covered_pages, uncovered, overlaps, volumes, ok}``。
+    返回 ``{rows, total_pages, mode, covered_pages, uncovered, overlaps, volumes,
+    warnings, ok, blocking_issues, advisories}``。
+
+    - ``ok`` 只由阻塞项（``blocking_issues``：页号越界 / 空洞 / 重叠 / 卷页越界 /
+      重复档号 / 页号无法解析等）决定；``advisories`` 是纯元数据提示（如
+      ``empty_title``），出现在行级 ``issues`` 里但不影响 ``ok``。
 
     - ``mode="auto"``：起始页出现回退 → ``volume``，否则 ``global``。
     - ``mode="global"``：全表页号连续，单值 end = 下一条 start − 1，末条 = total_pages。
@@ -698,10 +718,15 @@ def resolve_rows(
 
     # 没加载页流（total=0）时「校验通过」是假绿：分件表页号无从核对。
     # 归档场景宁可提示不可用，也不能让用户以为已经对齐。
+    all_codes = {code for row in rows for code in row.issues}
+    blocking_issues = sorted(all_codes & BLOCKING_CODES)
+    advisories = sorted(all_codes & ADVISORY_CODES)
+    # ``ok`` 只由阻塞项决定；``empty_title`` 等纯元数据提示不阻塞校验
+    # （题名为空不影响页号对齐，不应让用户在归档界面上无法点「开始」）。
     ok = (
         bool(rows)
         and total > 0
-        and not any(row.issues for row in rows)
+        and not blocking_issues
         and not uncovered
         and not overlaps
         and all(v.get("ok", True) for v in volumes_out if v.get("used"))
@@ -729,6 +754,10 @@ def resolve_rows(
         "volumes": volumes_out,
         "warnings": warnings,
         "ok": ok,
+        # 阻塞项 / 提示项代码列表（去重排序）：行级 ``issues`` 语义不变，这两个
+        # 字段只用于区分「校验不通过的阻塞项」与「仅提示的元数据问题」。
+        "blocking_issues": blocking_issues,
+        "advisories": advisories,
     }
 
 
