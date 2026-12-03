@@ -3,7 +3,6 @@ import type { ChangeEvent } from 'react'
 import {
   Ban,
   Download,
-  Eye,
   FileSpreadsheet,
   FolderOpen,
   ListChecks,
@@ -14,16 +13,21 @@ import {
   Scissors,
   SlidersHorizontal,
   Trash,
+  TriangleAlert,
   Upload,
 } from 'lucide-react'
 import { toast } from 'sonner'
 
+import { FileDetailDialog } from '@/components/archive/FileDetailDialog'
+import { FileTable } from '@/components/archive/FileTable'
 import { FolderBar } from '@/components/archive/FolderBar'
 import { GroupTable } from '@/components/archive/GroupTable'
 import { MergeParamsDialog } from '@/components/archive/MergeParamsDialog'
 import type { SplitExtra } from '@/components/archive/MergeParamsDialog'
-import { SheetSummary } from '@/components/archive/SheetSummary'
-import { SheetTable } from '@/components/archive/SheetTable'
+import { ReviewDialog } from '@/components/archive/ReviewDialog'
+import type { ReviewBlocker, ReviewRow } from '@/components/archive/ReviewDialog'
+import { VolumeIndex } from '@/components/archive/VolumeIndex'
+import type { VolumeEntry } from '@/components/archive/VolumeIndex'
 import {
   orientationFrom,
   orientationLabel,
@@ -45,6 +49,8 @@ import {
 import type { PanelRow, RowOpts } from '@/components/archive/panel'
 import { directRows, overlayPreview, sheetRows } from '@/components/archive/panel'
 import { errText, toRanges } from '@/components/archive/format'
+import { MoreMenu } from '@/components/shell/more-menu'
+import type { MenuGroup } from '@/components/shell/more-menu'
 import {
   migrateLegacyNamePatternPref,
   migrateNamePattern,
@@ -53,11 +59,9 @@ import {
   PREF,
   readNumPref,
 } from '@/components/dense/prefs'
-import { FileActions } from '@/components/shell/FileActions'
-import { FirstRunGuide } from '@/components/shell/FirstRunGuide'
 import { PageToolbar } from '@/components/shell/PageToolbar'
-import { Section } from '@/components/shell/Section'
-import { Button, buttonVariants } from '@/components/ui/button'
+import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/confirm'
 import { api, buildSnapshot } from '@/lib/api'
 import { loadTab, saveTab } from '@/lib/tabState'
 import type {
@@ -121,10 +125,8 @@ function defaultExtra(): SplitExtra {
   }
 }
 
-/** 「停止」的二次确认窗口：4 秒内再点一次才真的取消任务 */
-const STOP_CONFIRM_MS = 4000
-
-/** 来源表渲染上限（task-4）：上万行全画进 DOM 会卡数十秒，只渲染前 500 行；纯计算保持全量 */
+/** 来源表渲染上限（task-4）：上万行全画进 DOM 会卡数十秒，只渲染前 500 行；纯计算保持全量。
+ *  分件模式已改用 FileTable（100/页分页），此上限只作用于直接合并的分组表。 */
 const RENDER_CAP = 500
 
 export function SplitPage({
@@ -132,8 +134,6 @@ export function SplitPage({
   outputDir,
   onOutputDirChange,
   onSubmitted,
-  onOpenResults,
-  onOpenHelp,
 }: SplitPageProps) {
   /* ---------------- 面板（切页签后从 lib/tabState 复原） ---------------- */
   // 只读一次：loadTab 会摸 localStorage，别在每次渲染里都读
@@ -141,7 +141,8 @@ export function SplitPage({
   if (initRef.current === undefined) initRef.current = loadTab('split')
   const cached = initRef.current
   const modeLabelId = useId()
-  const [mode, setMode] = useState<Mode>(() => (cached?.mode === 'split' ? 'split' : 'direct'))
+  // 默认「分件合并」（设计 §2/§3）：主视图是件表；只有缓存里明确是 direct 才回直接合并
+  const [mode, setMode] = useState<Mode>(() => (cached?.mode === 'direct' ? 'direct' : 'split'))
   const [srcFolder, setSrcFolder] = useState(() =>
     typeof cached?.srcFolder === 'string' ? cached.srcFolder : '',
   )
@@ -184,14 +185,16 @@ export function SplitPage({
     ? (cached.rows as EditableRow[])
     : []
   const [rows, setRows] = useState<EditableRow[]>(initialRows)
-  /** 分件表可收起：默认「有数据就展开，没数据收起」，用户手动切换后记住选择 */
-  const [sheetOpen, setSheetOpen] = useState<boolean>(() =>
-    typeof cached?.sheetOpen === 'boolean' ? cached.sheetOpen : initialRows.length > 0,
-  )
   const [selected, setSelected] = useState<Set<number>>(new Set())
   const [focus, setFocus] = useState<FocusCell | null>(null)
   const [validation, setValidation] = useState<SheetValidation | null>(null)
   const [validating, setValidating] = useState(false)
+  /** 主从视图筛选：卷索引选中项（'all' = 全部卷）/ 只看问题行 / 搜索词 */
+  const [volFilter, setVolFilter] = useState('all')
+  const [issueOnly, setIssueOnly] = useState(false)
+  const [search, setSearch] = useState('')
+  /** 「选中件详情」对话框 */
+  const [detailUid, setDetailUid] = useState<number | null>(null)
 
   /* ---------------- 任务 ---------------- */
   const [taskId, setTaskId] = useState(() =>
@@ -202,7 +205,13 @@ export function SplitPage({
   const [previewing, setPreviewing] = useState(false)
   /** 合并参数对话框：所有合并选项收进对话框，页面常驻区只留摘要与「参数」入口 */
   const [paramsOpen, setParamsOpen] = useState(false)
+  /** 「核对输出」对话框（试算计划在对话框里看，开始仍在底部执行区） */
+  const [reviewOpen, setReviewOpen] = useState(false)
+  /** 破坏性确认对话框（设计 §8：停止/删除/覆盖/清空都进对话框，不做页面双击确认） */
   const [confirmStop, setConfirmStop] = useState(false)
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [confirmAutoSplit, setConfirmAutoSplit] = useState(false)
+  const [confirmClear, setConfirmClear] = useState(false)
 
   /* ---------------- refs ---------------- */
   const sheetInputRef = useRef<HTMLInputElement>(null)
@@ -213,7 +222,12 @@ export function SplitPage({
   const deleteRef = useRef<() => void>(() => {})
   // in-flight 锁：setSubmitting 之后按钮才禁用，同一帧双击会建两个任务
   const submitLock = useRef(false)
-  const stopTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  /** 迟到扫描守卫：慢扫描晚返回会覆盖新目录的清单，序号对不上就丢弃 */
+  const scanSeq = useRef(0)
+  /** 「上次核对已失效」版本号：任何输入变化 inputRev+1，试算时记下当时的 rev */
+  const inputRevRef = useRef(0)
+  const [inputRev, setInputRev] = useState(0)
+  const [previewRev, setPreviewRev] = useState(-1)
 
   useEffect(() => {
     setOutFolder(outputDir)
@@ -223,6 +237,12 @@ export function SplitPage({
     rowsRef.current = rows
     selectedRef.current = selected
   }, [rows, selected])
+
+  // 来源 / 表 / 参数 / 输出任一变化 → 试算结果过期（设计 §3.5「上次核对已失效」）
+  useEffect(() => {
+    inputRevRef.current += 1
+    setInputRev(inputRevRef.current)
+  }, [srcFolder, scan, rows, opt, extra, outFolder])
 
   // 切页签会把本页卸载：状态写回 tabState（File 之类的只留在内存里）
   // namePatternMigrationRev 记录模板迁移版本，使历史默认只升级一次（不因切页签/刷新反复改写）
@@ -237,7 +257,6 @@ export function SplitPage({
         extra,
         opt,
         taskId,
-        sheetOpen,
         namePatternMigrationRev: NAME_PATTERN_MIGRATION_REV,
       },
       [
@@ -246,11 +265,11 @@ export function SplitPage({
         'rows',
         'extra',
         'opt',
-        'sheetOpen',
+        'taskId',
         'namePatternMigrationRev',
       ],
     )
-  }, [mode, srcFolder, scan, rows, extra, opt, taskId, sheetOpen])
+  }, [mode, srcFolder, scan, rows, extra, opt, taskId])
 
   // 旧全局键 ov.name_pattern 的存量值一次性升级。B 方案下该键仍不参与新作业默认值，
   // 这里只做迁移（不 bump 偏好版本，避免用户的行表 / 自定义模板缓存整页失效）。
@@ -288,6 +307,8 @@ export function SplitPage({
   const hasSource = srcFolder.trim().length > 0
   const task = useMemo(() => tasks.find((t) => t.id === taskId) ?? null, [tasks, taskId])
   const running = !!task && (task.status === 'running' || task.status === 'queued')
+  const finished = !!task && (task.status === 'done' || task.status === 'error' || task.status === 'cancelled')
+  const failedCount = task?.files.filter((f) => f.status === 'error').length ?? 0
   /** 路径框已改但还没重新扫描（回车/点「扫描」才提交）：清单/校验/页数还是旧目录的，不能开始 */
   const sourceStale = !!scan && scan.folder !== srcFolder.trim()
 
@@ -420,7 +441,6 @@ export function SplitPage({
   useEffect(() => {
     return () => {
       if (validateTimer.current) clearTimeout(validateTimer.current)
-      if (stopTimer.current) clearTimeout(stopTimer.current)
     }
   }, [])
 
@@ -444,10 +464,13 @@ export function SplitPage({
   const scanFolder = useCallback(async (folder: string) => {
     const f = folder.trim()
     if (!f) return
+    // 迟到扫描守卫：用户已改选 B 目录、A 目录的慢扫描才返回时，序号对不上直接丢弃
+    const seq = ++scanSeq.current
     setScanning(true)
     try {
       // defer_pages：目录枚举零开文件立即可用，PDF/TIFF 页数后台补（scan_progress 回填）
       const r = await api.scanFolder(f, true, true)
+      if (seq !== scanSeq.current) return
       setScan(r)
       setPreview(null)
       if (r.files.length === 0) {
@@ -462,12 +485,13 @@ export function SplitPage({
         )
       }
     } catch (e) {
+      if (seq !== scanSeq.current) return
       // 扫描失败就是失败：清单清空、开始按钮禁用，绝不拿假数据顶上
       setScan(null)
       setPreview(null)
       toast.error('扫描失败：' + errText(e))
     } finally {
-      setScanning(false)
+      if (seq === scanSeq.current) setScanning(false)
     }
   }, [])
 
@@ -550,27 +574,41 @@ export function SplitPage({
     })
   }
 
-  const toggleAll = () => {
-    setSelected((prev) =>
-      prev.size === rowsRef.current.length ? new Set() : new Set(rowsRef.current.map((r) => r.uid)),
-    )
+  /** 全选/取消本页（FileTable 表头勾选框）：已全选本页则清除，否则追加 */
+  const togglePage = (uids: number[]) => {
+    setSelected((prev) => {
+      const all = uids.length > 0 && uids.every((u) => prev.has(u))
+      const next = new Set(prev)
+      for (const u of uids) {
+        if (all) next.delete(u)
+        else next.add(u)
+      }
+      return next
+    })
   }
 
-  const reorderRows = (from: number, to: number) => {
-    if (from === to) return
+  const selectAllFiltered = () => {
+    setSelected(new Set(filteredRows.map((r) => r.uid)))
+  }
+
+  /** 拖拽排序：FileTable 传的是「过滤后视图」里的下标，换算回全表 uid 再移动 */
+  const reorderByUid = (a?: number, b?: number) => {
+    if (a === undefined || b === undefined || a === b) return
     const list = [...rowsRef.current]
-    const [item] = list.splice(from, 1)
+    const i = list.findIndex((r) => r.uid === a)
+    const j = list.findIndex((r) => r.uid === b)
+    if (i < 0 || j < 0) return
+    const [item] = list.splice(i, 1)
     if (!item) return
-    list.splice(to, 0, item)
+    list.splice(j, 0, item)
     applyRows(list)
-    setFocus({ r: to, c: focus?.c ?? 0 })
+    setFocus(null)
   }
 
   const addRow = () => {
     const list = rowsRef.current
     const next = [...list, blankRow(list[list.length - 1])]
     applyRows(next)
-    setSheetOpen(true)
     setFocus({ r: next.length - 1, c: 2 })
   }
 
@@ -581,8 +619,11 @@ export function SplitPage({
     setSelected(new Set())
   }
 
+  /** Delete 键 = 打开删除确认（设计 §8：删除进确认对话框） */
   useEffect(() => {
-    deleteRef.current = deleteSelected
+    deleteRef.current = () => {
+      if (selectedRef.current.size > 0) setConfirmDelete(true)
+    }
   })
 
   useEffect(() => {
@@ -604,8 +645,19 @@ export function SplitPage({
     }
     applyRows(autoRows(totalPages))
     setSelected(new Set())
-    setSheetOpen(true)
+    setVolFilter('all')
+    setIssueOnly(false)
     toast.success(`已按页流生成 ${totalPages} 件（每页一件，档号待补）`)
+  }
+
+  /** 「按页流生成：每页一件」入口：覆盖已有表时先确认（设计 §8） */
+  const onAutoSplitClick = () => {
+    if (totalPages <= 0) {
+      toast.error('先扫描原图像存储文件夹')
+      return
+    }
+    if (rowsRef.current.length > 0) setConfirmAutoSplit(true)
+    else autoSplit()
   }
 
   const importSheetFile = async (file: File) => {
@@ -614,7 +666,11 @@ export function SplitPage({
       const next = importRows(res.rows ?? [])
       applyRows(next)
       setSelected(new Set())
-      setSheetOpen(true)
+      // 导入成功 → 自动切分件模式 + 回「全部卷」（设计 §3：先选 A 后选 B 互不覆盖）
+      setMode('split')
+      setVolFilter('all')
+      setIssueOnly(false)
+      setSearch('')
       toast.success(`已导入 ${next.length} 行分件表`)
     } catch (e) {
       toast.error(`导入失败：${errText(e)}`)
@@ -639,6 +695,22 @@ export function SplitPage({
     }
   }
 
+  /** 清空面板（更多 → 维护）：只清本页工作状态，不动已产出的文件 */
+  const clearPanel = () => {
+    setRows([])
+    rowsRef.current = []
+    setSelected(new Set())
+    setFocus(null)
+    setScan(null)
+    setSrcFolder('')
+    setPreview(null)
+    setTaskId('')
+    setValidation(null)
+    setVolFilter('all')
+    setIssueOnly(false)
+    setSearch('')
+  }
+
   /* ---------------- 预览 / 执行 ---------------- */
   const buildOptions = useCallback((): MergeOptions | SplitMergeOptions => {
     if (mode === 'direct') return { ...opt }
@@ -660,6 +732,7 @@ export function SplitPage({
       toast.error('请先选择原图像存储文件夹')
       return
     }
+    const rev = inputRevRef.current
     setPreviewing(true)
     try {
       // 扫描快照：服务端按 size+mtime 复核后复用页数，预览不再整目录重扫
@@ -671,15 +744,19 @@ export function SplitPage({
         snapshot: sourceStale ? undefined : buildSnapshot(scan?.files ?? []),
       })
       setPreview(r)
-      toast.success(
-        `预览：${r.total_groups} 组 / ${r.total_pages} 页${r.skipped ? ` / 跳过 ${r.skipped}` : ''}`,
-      )
+      setPreviewRev(rev)
       if (r.warnings?.length) toast.warning(r.warnings.slice(0, 3).join('；'))
     } catch (e) {
-      toast.error('预览失败：' + errText(e))
+      toast.error('核对失败：' + errText(e))
     } finally {
       setPreviewing(false)
     }
+  }
+
+  /** 「核对输出」：打开对话框，没有有效试算就现场算一份 */
+  const openReview = () => {
+    setReviewOpen(true)
+    if (!preview || previewStale) void runPreview()
   }
 
   // 必须有真实扫描结果才允许开始：宁可禁用，也不拿空/假清单跑任务
@@ -700,9 +777,9 @@ export function SplitPage({
     !sourceStale &&
     !pagesPending
 
-  /** 主按钮禁用原因（hover 提示） */
+  /** 主按钮禁用原因（按钮旁直接写出来，不靠 hover 提示） */
   const startHint = running
-    ? '当前批次正在运行：等它结束或先「停止」，再开始新一批（重复开始会重复整批任务）'
+    ? undefined
     : !hasSource
       ? '先选择原图像存储文件夹'
       : sourceStale
@@ -712,10 +789,10 @@ export function SplitPage({
           : pagesPending
             ? `正在统计 ${pendingCount} 个 PDF/TIFF 页数…`
             : splitInvalid
-          ? '分件表校验未通过：请处理汇总条里的问题（卷页数不足 / 超出本卷页数 / 重叠等）'
-          : mode === 'split' && rows.length === 0
-            ? '先导入分件表'
-            : undefined
+              ? '分件表校验未通过：修正问题行后才能开始'
+              : mode === 'split' && rows.length === 0
+                ? '先导入分件表'
+                : undefined
 
   const submit = async () => {
     if (submitLock.current) return
@@ -738,7 +815,7 @@ export function SplitPage({
       return
     }
     if (!canStart) {
-      toast.error('分件表为空：请导入 Excel 或点「按页流自动分件」')
+      toast.error(startHint ?? '当前状态不能开始')
       return
     }
     submitLock.current = true
@@ -755,7 +832,6 @@ export function SplitPage({
         sourceStale ? undefined : buildSnapshot(scan?.files ?? []),
       )
       setTaskId(r.task_id)
-      // 不再弹「本次结果」面板：合并清单本身就是逐行状态视图（任务进度实时回填到每行）
       if (r.deduped) {
         // 后端幂等去重命中：同指纹批次已在排队/运行，直接转跟既有任务
         toast.info(`该批次已在运行（${r.task_id}），未重复提交`, {
@@ -776,34 +852,16 @@ export function SplitPage({
     }
   }
 
-  /** 真正取消任务（停止 = 当前批次结束，已产出文件保留，不可续跑） */
+  /** 真正取消任务（停止 = 当前批次结束，已产出文件保留，不可续跑）。
+   *  先提示已提交请求，最终状态以服务端实际结束状态为准（toast 不抢答成功）。 */
   const stopTask = async () => {
     if (!taskId) return
+    toast.info('停止请求已提交：以服务端实际结束状态为准')
     try {
       await api.cancel(taskId)
-      toast.success('已停止：当前批次结束，已产出文件保留，不可续跑')
     } catch (e) {
       toast.error(`停止失败：${errText(e)}`)
     }
-  }
-
-  /** 「停止」按钮：4 秒内再点一次才真的取消，避免误点把整批作废 */
-  const onStopClick = () => {
-    if (!taskId) return
-    if (stopTimer.current) {
-      clearTimeout(stopTimer.current)
-      stopTimer.current = null
-    }
-    if (!confirmStop) {
-      setConfirmStop(true)
-      stopTimer.current = setTimeout(() => {
-        setConfirmStop(false)
-        stopTimer.current = null
-      }, STOP_CONFIRM_MS)
-      return
-    }
-    setConfirmStop(false)
-    void stopTask()
   }
 
   const exportLog = async () => {
@@ -858,6 +916,14 @@ export function SplitPage({
     }
   }
 
+  /** 「下载模板」收进更多菜单后用临时锚点触发下载 */
+  const downloadTemplate = () => {
+    const a = document.createElement('a')
+    a.href = api.sheetTemplateUrl
+    a.download = ''
+    a.click()
+  }
+
   /* ---------------- 合并清单行 ---------------- */
   const ext = outputExt(opt.output_format)
   const rowsView = useMemo<PanelRow[]>(() => {
@@ -893,7 +959,6 @@ export function SplitPage({
 
   // 来源表只画前 RENDER_CAP 行（task-4：12202 行 ≈ 8.5 万 DOM 节点会卡数十秒）；
   // 校验 / 预览 / 导出 / 任务仍按全量 rows 执行，不受渲染截断影响
-  const rowsShown = rows.length > RENDER_CAP ? rows.slice(0, RENDER_CAP) : rows
   const rowsViewShown = rowsView.length > RENDER_CAP ? rowsView.slice(0, RENDER_CAP) : rowsView
 
   const localStats = useMemo(() => coverStats(rows, totalPages, volumePages), [rows, totalPages, volumePages])
@@ -925,18 +990,239 @@ export function SplitPage({
     return parts.join(' · ')
   }, [mode, opt, extra])
 
-  /** 分件表段头摘要：收起时校验结论也要一眼可见（详细数字在展开后的汇总条里） */
-  const sheetStat = useMemo(() => {
-    const base = `${rows.length} 件 · ${volumeCount(rows)} 卷`
-    if (rows.length === 0) return base
-    if (validating) return `${base} · 校验中`
-    if (validation?.ok === true) return `${base} · 校验通过`
-    if (validation?.ok === false) {
-      const bad = rows.filter((r) => r.issues.length > 0).length
-      return `${base} · 校验未通过${bad > 0 ? `（${bad} 行待处理）` : ''}`
+  /* ---------------- 主从视图（卷索引 + 件表） ---------------- */
+  /** 校验问题行数（筛选入口 / 反馈行 / 阻塞摘要共用） */
+  const problemRowCount = rows.filter((r) => r.issues.length > 0).length
+
+  /** 左侧卷索引：按行的案卷级档号分组；逐卷对账结果按 name 匹配回填 */
+  const volumeEntries = useMemo<VolumeEntry[]>(() => {
+    const checks = validation?.volumes ?? preview?.volumes ?? []
+    const byName = new Map(checks.map((v) => [v.name, v]))
+    const all: VolumeEntry = { value: 'all', count: rows.length }
+    const list: VolumeEntry[] = [all]
+    const byCode = new Map<string, VolumeEntry>()
+    for (const r of rows) {
+      const code = r.volume_no.trim()
+      const key = code || '（未分卷）'
+      let e = byCode.get(key)
+      if (!e) {
+        e = { value: key, code: code || undefined, count: 0, pages: 0, bad: 0 }
+        byCode.set(key, e)
+        list.push(e)
+      }
+      e.count++
+      if (r.pages > 0) e.pages = (e.pages ?? 0) + r.pages
+      if (r.issues.length > 0) e.bad = (e.bad ?? 0) + 1
     }
-    return `${base} · 本地预统计`
-  }, [rows, validation, validating])
+    for (const e of byCode.values()) {
+      const c = e.code ? byName.get(e.code) : undefined
+      if (c) e.checked = c.ok
+    }
+    return list
+  }, [rows, validation, preview])
+
+  /** 右侧件表的过滤视图：卷 × 问题 × 搜索（全部基于全量数据，不改行序） */
+  const filteredRows = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return rows.filter((r) => {
+      if (issueOnly && r.issues.length === 0) return false
+      if (volFilter !== 'all') {
+        const key = r.volume_no.trim() || '（未分卷）'
+        if (key !== volFilter) return false
+      }
+      if (q && ![r.volume_no, r.file_no, r.title, r.extra].some((v) => v.toLowerCase().includes(q)))
+        return false
+      return true
+    })
+  }, [rows, volFilter, issueOnly, search])
+
+  /** 只有在「全部卷 + 无筛选」视图下才允许拖拽改全表顺序 */
+  const canReorder = volFilter === 'all' && !issueOnly && search.trim() === ''
+
+  /** 待核对：有行但还没有服务端校验结论（校验中 / 补页中 / 尚未触发） */
+  const pagePending = validation === null && (validating || pagesPending || scanning)
+
+  /** 校验结论 / 当前状态的一行反馈（设计 §3.4：反馈区，不用弹窗） */
+  const stateText = useMemo(() => {
+    if (scanning) return '正在读取目录并统计 PDF/TIFF 页数…'
+    if (sourceStale) return '来源已更换：按回车或重新扫描后继续'
+    if (pagesPending) return `正在后台统计 ${pendingCount} 个 PDF/TIFF 页数…（期间不能开始合并）`
+    if (running) return '正在合并：进度见每行状态，可随时停止本批'
+    if (task?.status === 'done')
+      return failedCount > 0 ? `本批完成，部分失败：${failedCount} 件未产出，详见任务详情` : '本批已完成，产物在输出目录'
+    if (task?.status === 'error') return '本批失败：详见任务详情（已产出文件保留）'
+    if (task?.status === 'cancelled') return '本批已停止：已产出文件保留，不可续跑'
+    if (mode === 'direct') return scan ? `共 ${fileCount} 个文件 · ${totalPages} 页，按末层目录合并` : ''
+    if (rows.length === 0) return scan ? '已扫描来源：导入分件表（Excel）或按页流生成每页一件' : ''
+    if (validating) return '正在核对分件表…'
+    if (validation === null) return '待核对：分件表已就绪，等页数与校验完成后给出结论'
+    if (validation.ok === true) return '校验通过：可以开始合并（建议先核对输出）'
+    return `校验未通过：${problemRowCount} 行有问题，修正后才能开始`
+  }, [
+    scanning,
+    sourceStale,
+    pagesPending,
+    pendingCount,
+    running,
+    task,
+    failedCount,
+    mode,
+    scan,
+    fileCount,
+    totalPages,
+    rows.length,
+    validating,
+    validation,
+    problemRowCount,
+  ])
+
+  /** 校验未通过的持久阻塞摘要（核对输出对话框 + 反馈区共用） */
+  const blockers = useMemo<ReviewBlocker[]>(() => {
+    if (mode !== 'split' || validation?.ok !== false) return []
+    const list: ReviewBlocker[] = (validation.warnings ?? []).map((w) => ({ message: w }))
+    list.push({ message: `分件表校验未通过：${problemRowCount} 行有问题，修正后才能开始合并` })
+    return list
+  }, [mode, validation, problemRowCount])
+
+  /** 试算结果是否还有效（来源/表/参数/输出任一变更即失效） */
+  const previewStale = !!preview && previewRev !== inputRev
+
+  /** 核对输出对话框的试算行 */
+  const reviewRows = useMemo<ReviewRow[]>(() => {
+    if (!preview) return []
+    return preview.groups.map((g) => ({
+      group: g.volume_no || g.name,
+      code: g.file_no || g.name,
+      pageLabel:
+        g.g_start !== undefined && g.g_end !== undefined && g.g_start >= 1
+          ? `${g.g_start}-${g.g_end}`
+          : g.pages > 0
+            ? `1-${g.pages}`
+            : '—',
+      outPath: g.out_path,
+      status: g.status === 'skip' ? 'skip' : g.status === 'overwrite' ? 'overwrite' : 'new',
+      issues: g.issues ?? [],
+    }))
+  }, [preview])
+
+  const reviewReady =
+    !!preview &&
+    !previewStale &&
+    blockers.length === 0 &&
+    (mode === 'direct' || validation?.ok === true)
+
+  /** 详情对话框的行与试算输出路径 */
+  const detailRow = detailUid === null ? null : (rows.find((r) => r.uid === detailUid) ?? null)
+  const detailOutPath = detailRow
+    ? (preview?.groups.find((g) => g.file_no && g.file_no === detailRow.file_no)?.out_path ??
+      rowsView.find((p) => p.code === detailRow.file_no)?.outPath)
+    : undefined
+
+  /* ---------------- 更多菜单 ---------------- */
+  const moreGroups = useMemo<MenuGroup[]>(() => {
+    const exportGroup = {
+      title: '导出',
+      actions: [
+        {
+          label: '导出扫描清单',
+          icon: FileSpreadsheet,
+          disabled: !scan?.files.length,
+          title: '导出「文件名 → 页数」Excel 清单',
+          onSelect: () => void exportList(),
+        },
+        {
+          label: '导出本批任务清单',
+          icon: FileSpreadsheet,
+          disabled: !taskId,
+          title: '导出本批任务的文件清单（以服务端记录为准）',
+          onSelect: () => void exportList(),
+        },
+        {
+          label: '导出元数据',
+          icon: FileSpreadsheet,
+          disabled: !scan || scan.files.length === 0,
+          title: '导出元数据 Excel（案卷分组卷内起止页；已导入分件表时附「分件表」工作表，不必等转换）',
+          onSelect: () => void exportMeta(),
+        },
+        {
+          label: '导出本批日志',
+          icon: Download,
+          disabled: !taskId,
+          title: '下载本批任务的运行日志（.log）',
+          onSelect: () => void exportLog(),
+        },
+      ],
+    }
+    const sheetGroup = {
+      title: '分件表',
+      actions: [
+        {
+          label: '导出分件表',
+          icon: Download,
+          disabled: rows.length === 0,
+          title: '把当前分件表导出为 Excel（可再导入）',
+          onSelect: () => void exportSheet(),
+        },
+        {
+          label: '下载模板',
+          icon: FileSpreadsheet,
+          title: '下载空白分件表模板（xlsx）',
+          onSelect: downloadTemplate,
+        },
+        {
+          label: '按页流生成：每页一件',
+          icon: Scissors,
+          disabled: totalPages <= 0,
+          title: '覆盖当前分件表：每页生成一件（档号待补）',
+          onSelect: onAutoSplitClick,
+        },
+        {
+          label: '新增行',
+          icon: Plus,
+          title: '在表尾追加一行空白件',
+          onSelect: addRow,
+        },
+        {
+          label: selected.size > 0 ? `删除选中（${selected.size}）` : '删除选中',
+          icon: Trash,
+          disabled: selected.size === 0,
+          title: '删除选中的件行（确认后执行；不动原文件）',
+          onSelect: () => setConfirmDelete(true),
+        },
+      ],
+    }
+    const maintainGroup = {
+      title: '维护',
+      actions: [
+        {
+          label: '重新扫描来源',
+          icon: RefreshCw,
+          disabled: !srcFolder.trim() || scanning,
+          title: '强制重扫当前目录（含同目录），刷新文件与页数统计',
+          onSelect: () => void scanFolder(srcFolder),
+        },
+        {
+          label: '打开输出根目录',
+          icon: FolderOpen,
+          disabled: !taskId,
+          title: taskId ? '在文件管理器里打开本批输出的文件夹' : '开始一次合并后可用',
+          onSelect: () => {
+            if (taskId) api.openFolder(taskId).catch(() => toast.error('打开文件夹失败'))
+          },
+        },
+        {
+          label: '清空本页',
+          icon: Trash,
+          title: '清空来源、分件表与任务转跟（不动已产出的文件）',
+          onSelect: () => setConfirmClear(true),
+        },
+      ],
+    }
+    return mode === 'split'
+      ? [exportGroup, sheetGroup, maintainGroup]
+      : [exportGroup, maintainGroup]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, scan, taskId, rows.length, selected.size, totalPages, srcFolder, scanning])
 
   const sourceHint = scan
     ? `${fileCount} 个文件 · ${totalPages} 页 · ${scan.folders.length} 个目录`
@@ -945,7 +1231,13 @@ export function SplitPage({
   const emptyHint =
     mode === 'direct'
       ? '选择原图像存储文件夹后自动扫描：每个末层目录合并成一份 PDF'
-      : '导入分件表或点「按页流自动分件」；下方表格可逐行编辑'
+      : '导入分件表（Excel），或在「更多 → 分件表」里按页流生成每页一件'
+
+  const detailOpen = detailUid !== null
+  const closeDetail = () => setDetailUid(null)
+
+  /** 完成态有失败 → 主按钮旁标「部分失败」（设计 §3.6：完成态任务详情） */
+  const showPartialFail = finished && failedCount > 0
 
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
@@ -958,77 +1250,31 @@ export function SplitPage({
       />
 
       <PageToolbar
-        title="批量合并"
+        title="分件合并"
         summary={mode === 'direct' ? '按末层目录合并为独立文件' : '按分件表的页号范围合并'}
         actions={
           <>
+            {mode === 'split' && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => sheetInputRef.current?.click()}
+                title="导入 Excel 分件表；已有分件表时整表替换，两个目录的表互不覆盖"
+              >
+                <Upload className="size-4" />
+                导入/替换分件表
+              </Button>
+            )}
             <Button
               size="sm"
               variant="outline"
-              disabled={!hasSource || previewing}
-              onClick={() => void runPreview()}
-              title="不写盘、不做 OCR，只算出将产出什么"
+              onClick={() => setParamsOpen(true)}
+              title="输出格式、命名、页面方向、同名处理、附加产物等全部合并参数"
             >
-              {previewing ? (
-                <LoaderCircle className="size-4 animate-spin" />
-              ) : (
-                <Eye className="size-4" />
-              )}
-              预览
+              <SlidersHorizontal className="size-4" />
+              参数
             </Button>
-            <span className="inline-flex" title={startHint}>
-              <Button
-                size="sm"
-                variant="default"
-                disabled={!canStart || submitting}
-                onClick={() => void submit()}
-              >
-                {submitting ? (
-                  <LoaderCircle className="size-4 animate-spin" />
-                ) : (
-                  <Play className="size-4" />
-                )}
-                开始
-              </Button>
-            </span>
-            <Button
-              size="sm"
-              variant={confirmStop ? 'destructive' : 'outline'}
-              disabled={!running && !confirmStop}
-              title={
-                confirmStop
-                  ? '再点一次确认停止：当前批次结束，已产出文件保留，不可续跑'
-                  : '停止：当前批次结束，已产出文件保留（不可续跑），需二次确认'
-              }
-              onClick={onStopClick}
-            >
-              <Ban className="size-4" />
-              {confirmStop ? '确认停止' : '停止'}
-            </Button>
-            <FileActions
-              actions={[
-                {
-                  label: '导出清单',
-                  icon: FileSpreadsheet,
-                  disabled: !taskId && !scan?.files.length,
-                  title: '导出「文件名 → 页数」Excel 清单',
-                  onSelect: () => void exportList(),
-                },
-                {
-                  label: '导出元数据',
-                  icon: FileSpreadsheet,
-                  disabled: !scan || scan.files.length === 0,
-                  title: '导出元数据 Excel（案卷分组的卷内起止页；已导入分件表时附「分件表」工作表，不必等转换）',
-                  onSelect: () => void exportMeta(),
-                },
-                {
-                  label: '导出日志',
-                  icon: Download,
-                  disabled: !taskId,
-                  onSelect: () => void exportLog(),
-                },
-              ]}
-            />
+            <MoreMenu groups={moreGroups} />
           </>
         }
       >
@@ -1061,8 +1307,6 @@ export function SplitPage({
         </div>
       </PageToolbar>
 
-      <FirstRunGuide onOpenHelp={onOpenHelp} />
-
       <FolderBar
         source={srcFolder}
         sourceHint={sourceHint}
@@ -1081,129 +1325,192 @@ export function SplitPage({
         onPickOutput={() => void pickOutput()}
       />
 
-      {/* 参数摘要行：所有合并选项收进「参数」对话框（设计 §3.6），常驻区只留摘要与入口 */}
-      <div className="flex shrink-0 items-center gap-2 border-b bg-card px-2 py-1 text-[12px]">
-        <span className="sec-title shrink-0">参数</span>
-        <span className="text-muted-foreground min-w-0 flex-1 truncate">{optSummary}</span>
-        <Button
-          size="xs"
-          variant="ghost"
-          onClick={() => setParamsOpen(true)}
-          title="输出格式、命名、页面方向、同名处理、附加产物等全部合并参数"
-        >
-          <SlidersHorizontal className="size-4" />
-          参数
-        </Button>
+      {/* 工作信息行：搜索 / 问题筛选（分件模式）+ 参数摘要（设计 §3.4：信息不靠弹窗） */}
+      <div className="flex h-7 shrink-0 items-center gap-2 border-b bg-card px-2 text-[12px]">
+        {mode === 'split' && (
+          <>
+            <input
+              className="h-6 w-44 shrink-0 rounded-[4px] border bg-background px-1.5 text-[12px] outline-none focus:border-primary"
+              placeholder="搜索档号 / 题名…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              aria-label="搜索件行"
+            />
+            <Button
+              size="xs"
+              variant={issueOnly ? 'default' : 'ghost'}
+              className="h-5 px-1.5"
+              onClick={() => setIssueOnly((v) => !v)}
+              title="只显示有问题的件行"
+            >
+              <TriangleAlert className="size-4" />
+              问题{problemRowCount > 0 ? ` ${problemRowCount}` : ''}
+            </Button>
+            <span className="text-border">·</span>
+          </>
+        )}
+        <span className="text-muted-foreground min-w-0 flex-1 truncate" title={optSummary}>
+          参数 {optSummary}
+        </span>
       </div>
 
-      <Section
-        title="合并清单"
-        summary={`分组 ${rowsView.length} 个${preview ? ' · 已预览' : ''}`}
-        actions={
-          <Button
-            size="xs"
-            variant="ghost"
-            disabled={!scan || scanning}
-            onClick={() => void scanFolder(srcFolder)}
-          >
-            <RefreshCw className="size-4" />
-            重新扫描
-          </Button>
-        }
-        className="min-h-0 flex-1 border-b"
-      >
-        <GroupTable
-          rows={rowsViewShown}
-          empty={emptyHint}
-          busy={scanning}
-          hiddenCount={rowsView.length - rowsViewShown.length}
-        />
-      </Section>
-
-      {mode === 'split' && (
-        <Section
-          title="分件表"
-          /* 汇总细节由下方 SheetSummary 承担，段头只留短摘要；收起时校验结论也要可见（sheetStat） */
-          summary={sheetStat}
-          collapsible
-          open={sheetOpen}
-          onOpenChange={setSheetOpen}
-          actions={
-            <>
-              <Button size="xs" variant="ghost" onClick={() => sheetInputRef.current?.click()}>
-                <Upload className="size-4" />
-                导入分件表
-              </Button>
-              <Button
-                size="xs"
-                variant="ghost"
-                disabled={rows.length === 0}
-                onClick={() => void exportSheet()}
-              >
-                <Download className="size-4" />
-                导出分件表
-              </Button>
-              <a
-                className={cn(buttonVariants({ variant: 'ghost', size: 'xs' }), 'h-6 px-2 text-xs')}
-                href={api.sheetTemplateUrl}
-                download
-                title="下载空白分件表模板（xlsx）"
-              >
-                <FileSpreadsheet className="size-4" />
-                下载模板
-              </a>
-              <span className="bg-border mx-0.5 h-4 w-px" />
-              <Button size="xs" variant="ghost" disabled={totalPages <= 0} onClick={autoSplit}>
-                <Scissors className="size-4" />
-                按页流自动分件
-              </Button>
-              <Button size="xs" variant="ghost" onClick={addRow}>
-                <Plus className="size-4" />
-                新增行
-              </Button>
-              <Button
-                size="xs"
-                variant="ghost"
-                className="text-destructive hover:text-destructive"
-                disabled={selected.size === 0}
-                onClick={deleteSelected}
-              >
-                <Trash className="size-4" />
-                删除选中{selected.size > 0 ? `（${selected.size}）` : ''}
-              </Button>
-            </>
-          }
-          className={cn('shrink-0 border-b', sheetOpen && 'h-[30%] min-h-[150px]')}
-        >
-          <SheetSummary
-            totalPages={totalPages}
-            covered={stat.covered}
-            items={rows.length}
-            volumes={volumeCount(rows)}
-            uncovered={stat.uncovered}
-            overlaps={stat.overlaps}
-            serverBacked={validation !== null}
-            validating={validating}
-            problemRows={rows.filter((r) => r.issues.length > 0).length}
-            pageMode={validation?.mode}
-            volumeChecks={validation?.volumes}
-            serverOk={validation?.ok}
+      {/* 主区：左卷索引 + 右主表（设计 §3.1 主从视图） */}
+      <div className="flex min-h-0 flex-1">
+        {mode === 'split' && (
+          <VolumeIndex
+            entries={volumeEntries}
+            value={volFilter}
+            onChange={setVolFilter}
+            waiting={!scan}
           />
-          <SheetTable
-            rows={rowsShown}
-            totalRows={rows.length}
+        )}
+        {mode === 'split' ? (
+          <FileTable
+            rows={filteredRows}
             selected={selected}
             focus={focus}
             onFocusChange={setFocus}
             onEdit={editCell}
             onBlurCell={scheduleValidate}
             onToggleRow={toggleRow}
-            onToggleAll={toggleAll}
-            onReorder={reorderRows}
+            onTogglePage={togglePage}
+            onSelectAllFiltered={selectAllFiltered}
+            onReorder={
+              canReorder
+                ? (from, to) => reorderByUid(filteredRows[from]?.uid, filteredRows[to]?.uid)
+                : undefined
+            }
+            onOpenDetail={setDetailUid}
+            pageMode={validation?.mode ?? preview?.mode}
+            pending={pagePending}
+            emptyHint={emptyHint}
+            filteredEmptyHint="当前筛选没有匹配的件：调整卷 / 问题 / 搜索条件"
           />
-        </Section>
-      )}
+        ) : (
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            <GroupTable
+              rows={rowsViewShown}
+              empty={emptyHint}
+              busy={scanning}
+              hiddenCount={rowsView.length - rowsViewShown.length}
+            />
+          </div>
+        )}
+      </div>
 
+      {/* 底部执行区（设计 §3.6）：状态反馈 + 核对输出 / 开始合并（打开本批输出）/ 停止本批 */}
+      <div
+        data-slot="page-footer"
+        className="flex min-h-[44px] shrink-0 items-center gap-2 border-t bg-card px-2 text-[12px]"
+      >
+        <div className="flex min-w-0 flex-1 flex-col leading-tight">
+          <span className={cn('truncate', blockers.length > 0 && 'text-red-600')} title={stateText}>
+            {stateText || '准备就绪'}
+          </span>
+          <span className="text-muted-foreground flex items-center gap-1 truncate text-[11px]">
+            <span className="num">共 {fileCount} 个文件</span>
+            <span className="text-border">·</span>
+            <span className="num">{pagesPending ? '页数统计中' : `${totalPages} 页`}</span>
+            {mode === 'split' && (
+              <>
+                <span className="text-border">·</span>
+                <span className="num">
+                  {rows.length} 件 · {volumeCount(rows)} 卷
+                </span>
+              </>
+            )}
+            <span className="text-border">·</span>
+            <span className="truncate font-mono" title={outFolder}>
+              输出 {outFolder || '—'}
+            </span>
+            {task && (
+              <>
+                <span className="text-border">·</span>
+                <span className="num truncate">
+                  任务 {task.id} · {STATUS_LABELS[task.status] ?? task.status}
+                </span>
+              </>
+            )}
+            {showPartialFail && <span className="text-amber-600">部分失败（{failedCount} 件）</span>}
+          </span>
+        </div>
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          {startHint && !running && !finished && (
+            <span className="text-muted-foreground hidden max-w-72 truncate text-[11px] lg:inline" title={startHint}>
+              {startHint}
+            </span>
+          )}
+          {running ? (
+            /* 运行态：核对输出原位改「查看任务」（设计 §3.6） */
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => onSubmitted(taskId)}
+              title="跳到「任务中心」查看本批进度"
+            >
+              <ListChecks className="size-4" />
+              查看任务
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!hasSource || previewing}
+              onClick={openReview}
+              title="不写盘、不做 OCR，只算出将产出什么；核对通过后再开始合并"
+            >
+              {previewing ? (
+                <LoaderCircle className="size-4 animate-spin" />
+              ) : (
+                <ListChecks className="size-4" />
+              )}
+              核对输出
+            </Button>
+          )}
+          {finished ? (
+            /* 完成态：主按钮原位变「打开本批输出」 */
+            <Button
+              size="sm"
+              variant="default"
+              onClick={() => {
+                if (task) api.openFolder(task.id).catch(() => toast.error('打开文件夹失败'))
+              }}
+            >
+              <FolderOpen className="size-4" />
+              打开本批输出
+            </Button>
+          ) : (
+            <span className="inline-flex" title={startHint}>
+              <Button
+                size="sm"
+                variant="default"
+                disabled={!canStart || submitting || running}
+                onClick={() => void submit()}
+              >
+                {submitting ? (
+                  <LoaderCircle className="size-4 animate-spin" />
+                ) : (
+                  <Play className="size-4" />
+                )}
+                {'开始合并'}
+              </Button>
+            </span>
+          )}
+          {running && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setConfirmStop(true)}
+              title="停止：当前批次结束，已产出文件保留（不可续跑），需确认"
+            >
+              <Ban className="size-4" />
+              停止本批
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* ---------------- 对话框 ---------------- */}
       {paramsOpen && (
         <MergeParamsDialog
           mode={mode}
@@ -1219,51 +1526,70 @@ export function SplitPage({
         />
       )}
 
-      <div
-        data-slot="page-footer"
-        className="flex h-6 shrink-0 items-center gap-2 border-t bg-card px-2 text-[11px]"
-      >
-        <span className="num">共 {fileCount} 个文件</span>
-        <span className="text-border">·</span>
-        <span className="num">{totalPages} 页</span>
-        <span className="text-border">·</span>
-        <span className="num">分组 {rowsView.length} 个</span>
-        <span className="text-border">·</span>
-        <span className="min-w-0 truncate" title={outFolder}>
-          输出 <span className="font-mono">{outFolder || '—'}</span>
-        </span>
-        {scanning && <span className="text-blue-600 shrink-0">扫描中…</span>}
-        <div className="ml-auto flex shrink-0 items-center gap-2">
-          {task && (
-            <span className="text-muted-foreground">
-              任务 {task.id} · {STATUS_LABELS[task.status] ?? task.status}
-            </span>
-          )}
-          {task && (
-            <Button
-              size="xs"
-              variant="ghost"
-              className="h-5 px-1.5"
-              title="打开本次任务的输出文件夹"
-              onClick={() => api.openFolder(task.id).catch(() => toast.error('打开文件夹失败'))}
-            >
-              <FolderOpen className="size-4" />
-              打开文件夹
-            </Button>
-          )}
-          <Button
-            size="xs"
-            variant="ghost"
-            className="h-5 px-1.5"
-            disabled={!task}
-            title="在「结果与预览」页查看本次任务的产物"
-            onClick={() => onOpenResults(taskId || undefined)}
-          >
-            <ListChecks className="size-4" />
-            结果
-          </Button>
-        </div>
-      </div>
+      <ReviewDialog
+        open={reviewOpen}
+        onClose={() => setReviewOpen(false)}
+        titles={`来源 ${srcFolder.trim() || '—'} · ${mode === 'split' ? `表 ${rows.length} 行` : '按末层目录分组'} · ${optSummary}`}
+        stats={{
+          items: preview?.total_groups ?? 0,
+          pages: preview?.total_pages ?? 0,
+          skipped: preview?.skipped ?? 0,
+          overwrite: preview?.groups.filter((g) => g.status === 'overwrite').length ?? 0,
+        }}
+        groups={reviewRows}
+        ready={reviewReady}
+        invalid={previewStale}
+        blockers={blockers}
+        pending={previewing}
+        onRecheck={() => void runPreview()}
+      />
+
+      <FileDetailDialog
+        open={detailOpen}
+        onClose={closeDetail}
+        row={detailRow}
+        outPath={detailOutPath}
+      />
+
+      <ConfirmDialog
+        open={confirmStop}
+        title="停止本批合并？"
+        message={`任务 ${taskId} 将停止：\n· 已生成的文件保留\n· 本批停止后不能续跑\n· 重新开始会创建新批次（已跳过/已完成的件不会自动续接）`}
+        confirmLabel="停止本批"
+        destructive
+        onConfirm={() => void stopTask()}
+        onClose={() => setConfirmStop(false)}
+      />
+
+      <ConfirmDialog
+        open={confirmDelete}
+        title="删除选中的件行？"
+        message={`将从分件表删除选中的 ${selected.size} 件。\n删除只改分件表，不动原文件，删除后需重新核对。`}
+        confirmLabel="删除"
+        destructive
+        onConfirm={deleteSelected}
+        onClose={() => setConfirmDelete(false)}
+      />
+
+      <ConfirmDialog
+        open={confirmAutoSplit}
+        title="替换当前分件表？"
+        message={`已有一份分件表（${rows.length} 行）。\n继续将整表替换为「每页一件」的新表（${totalPages} 件），原表不保留。`}
+        confirmLabel="替换"
+        destructive
+        onConfirm={autoSplit}
+        onClose={() => setConfirmAutoSplit(false)}
+      />
+
+      <ConfirmDialog
+        open={confirmClear}
+        title="清空本页？"
+        message="将清空来源目录、分件表与任务转跟。\n只清本页工作状态，不动已产出的文件与任务记录。"
+        confirmLabel="清空"
+        destructive
+        onConfirm={clearPanel}
+        onClose={() => setConfirmClear(false)}
+      />
     </div>
   )
 }
