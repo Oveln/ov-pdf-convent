@@ -7,6 +7,7 @@ import { cn } from 'cn'
 
 import { issueText } from './format'
 import type { EditableRow, FocusCell, SheetField } from './model'
+import { BLOCKING_ISSUE_CODES } from '@/lib/types'
 import { SHEET_FIELDS } from './model'
 
 /** 每页件数（设计 §3.3：固定 100 件分页，切卷/筛选/搜索基于全量数据） */
@@ -207,7 +208,9 @@ export function FileTable({
               </tr>
             )}
             {shown.map((row, i) => {
-              const bad = row.issues.length > 0
+              const bad = row.issues.some((code) => BLOCKING_ISSUE_CODES.has(code))
+              // 题名为空这类只提示：不算问题、不标红、不阻塞开始（与后端 ok 口径一致）
+              const advisory = !bad && row.issues.length > 0
               return (
                 <tr
                   key={row.uid}
@@ -299,6 +302,11 @@ export function FileTable({
                         title={row.issues.join(' / ')}
                       >
                         <TriangleAlert className="size-4 shrink-0" />
+                        <span className="truncate text-[11px]">{issueText(row.issues)}</span>
+                      </span>
+                    ) : advisory ? (
+                      <span className="text-muted-foreground inline-flex w-full items-center gap-1" title={row.issues.join(' / ')}>
+                        <Info className="size-4 shrink-0" />
                         <span className="truncate text-[11px]">{issueText(row.issues)}</span>
                       </span>
                     ) : pending ? (
