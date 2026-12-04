@@ -78,7 +78,8 @@ def test_g1(app: L.App) -> None:
 
 @L.case('G2', '扫描不存在目录：只报错、不伪造数据',
        steps='分件页把源目录填成 Z:\\不存在的盘\\扫描件 并回车',
-       expect='扫描失败并明确提示「扫描失败：目录不存在：<路径>」；状态栏保持 0 文件；「开始合并」保持禁用；'
+       expect='扫描失败并明确提示「目录不存在：<路径>；本次没有扫描，清单未更新。请…」；'
+              '状态栏保持 0 文件；「开始合并」保持禁用；'
               '页面上不出现「演示数据」（期望已按修复后行为更新：原先塞 12 文件 / 36 页假数据且允许提交）')
 def test_g2(app: L.App) -> None:
     page = app.page
@@ -87,7 +88,7 @@ def test_g2(app: L.App) -> None:
     try:
         src.fill('Z:\\不存在的盘\\扫描件')
         src.press('Enter')
-        text = L.toast(page, '扫描失败', timeout=20_000)
+        text = L.toast(page, '目录不存在', timeout=20_000)
         page.wait_for_timeout(600)
         main = page.inner_text('main')
         footer = _footer(page).inner_text()
@@ -326,7 +327,7 @@ def test_g8(app: L.App) -> None:
 
 @L.case('G10', '坏路径时「核对输出」不可用：错误在扫描阶段说清',
        steps='分件页把源目录填成 Z:\\不存在的盘\\扫描件 并回车 → 看「核对输出」「开始合并」与状态栏',
-       expect='扫描失败 toast 指向真实原因（目录不存在），「核对输出」「开始合并」都禁用——'
+       expect='扫描失败 toast 直接给出真实原因（目录不存在）与影响/下一步，「核对输出」「开始合并」都禁用——'
               '试算入口在没有有效来源时不可用（原「预览」按钮已并入核对输出对话框）')
 def test_g10(app: L.App) -> None:
     page = app.page
@@ -340,7 +341,7 @@ def test_g10(app: L.App) -> None:
     try:
         src.fill('Z:\\不存在的盘\\扫描件')
         src.press('Enter')
-        text = L.toast(page, '扫描失败', timeout=15_000)
+        text = L.toast(page, '目录不存在', timeout=15_000)
         app.shot('g10-preview-error')
         problems = []
         if '接口未就绪' in text:
@@ -349,7 +350,7 @@ def test_g10(app: L.App) -> None:
             problems.append(f'提示里没有任何「路径/不存在」信息：{text!r}')
         # 分件页「核对输出」在底部执行区：来源路径非空即可打开对话框，试算失败后把真实原因讲清楚
         L.button(page, '核对输出').click()
-        text2 = L.toast(page, '核对失败', timeout=15_000)
+        text2 = L.toast(page, '源目录不存在', timeout=15_000)
         if '不存在' not in text2 and '路径' not in text2:
             problems.append(f'核对失败提示没有指向真实原因：{text2!r}')
         page.keyboard.press('Escape')  # 关掉核对对话框，别挡住后续用例导航

@@ -4,7 +4,7 @@ import { ChevronRight, RotateCcw } from 'lucide-react'
 import { toast } from 'sonner'
 
 import { api } from '@/lib/api'
-import { friendlyError } from '@/lib/errors'
+import { failureText } from '@/lib/errors'
 
 import {
   PREF,
@@ -150,7 +150,10 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
       .catch((e) => {
         if (!alive) return
         setWorkersLoadError(true)
-        toast.error(`并行线程数：读取没有完成，本次显示的是默认值。${friendlyError(e)}可在本页重试读取。`)
+        toast.error(failureText(
+          '并行线程数：读取没有完成，本次显示的是默认值。可在本页重试读取。',
+          e,
+        ))
       })
       .finally(() => {
         if (alive) setWorkersLoading(false)
@@ -230,7 +233,10 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
       })
       .catch((e) => {
         setWorkersState('error')
-        toast.error(`并行线程数：保存没有完成，输入已保留。${friendlyError(e)}请修改后失焦重试，或点「重试」。`)
+        toast.error(failureText(
+          '并行线程数：保存没有完成，输入已保留。请修改后失焦重试，或点「重试」。',
+          e,
+        ))
       })
   }
 

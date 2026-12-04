@@ -10,7 +10,7 @@ import { ConvertParamsDialog } from '@/components/convert/ConvertParamsDialog'
 import type { ConvertOpt } from '@/components/convert/ConvertParamsDialog'
 import { MoreMenu } from '@/components/shell/more-menu'
 import { PageToolbar } from '@/components/shell/PageToolbar'
-import { stepFailed, friendlyError } from '@/lib/errors'
+import { failureText, stepFailed } from '@/lib/errors'
 import { PREF, readNumPref } from '@/components/dense/prefs'
 import { orientationFrom, orientationLabel, orientationPatch } from '@/lib/orientation'
 import { Button } from '@/components/ui/button'
@@ -314,7 +314,7 @@ export function ConvertPage({
     } catch (e) {
       if (seq !== scanSeq.current) return
       setScan(null)
-      setScanError(friendlyError(e))
+      setScanError(failureText('扫描失败', e))
     } finally {
       if (seq === scanSeq.current) setScanning(false)
     }
@@ -488,7 +488,7 @@ export function ConvertPage({
       setPreview(r)
       if (r.warnings?.length) toast.warning(r.warnings.slice(0, 3).join('；'))
     } catch (e) {
-      toast.error(`核对输出：试算没有完成，计划清单没有更新。${friendlyError(e)}`)
+      toast.error(failureText('核对输出：试算没有完成，计划清单没有更新。', e))
     } finally {
       setPreviewing(false)
     }
@@ -661,7 +661,7 @@ export function ConvertPage({
 
   const blockers = useMemo<ReviewBlocker[]>(() => {
     const out: ReviewBlocker[] = []
-    if (scanError) out.push({ message: `扫描来源目录失败：${scanError}` })
+    if (scanError) out.push({ message: scanError })
     const bad = reviewRows.filter((r) => r.issues.length > 0).length
     if (bad > 0) out.push({ message: `${bad} 个文件有问题，处理后才能开始转换` })
     return out
@@ -838,7 +838,7 @@ export function ConvertPage({
         {scanning && <span className="shrink-0 text-muted-foreground">正在读取目录并统计文件页数…</span>}
         {scanError && (
           <span className="shrink-0 text-destructive" title={scanError}>
-            扫描失败：{scanError}
+            {scanError}
           </span>
         )}
       </div>
@@ -849,7 +849,7 @@ export function ConvertPage({
         {!hasSource ? (
           <div className="m-auto max-w-md text-center text-muted-foreground">
             {scanError
-              ? `扫描失败：${scanError}`
+              ? scanError
               : '选择来源目录后自动扫描；这里会显示批次摘要，完整明细在「更多 → 查看文件」。'}
           </div>
         ) : (
@@ -907,7 +907,7 @@ export function ConvertPage({
             {hasSource
               ? `${batchStat} · 输出：${previewOutRoot}`
               : scanError
-                ? `扫描失败：${scanError}`
+                ? scanError
                 : '尚未选择来源目录'}
           </span>
           <span className="truncate text-muted-foreground">
