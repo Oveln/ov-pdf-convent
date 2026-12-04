@@ -90,7 +90,7 @@ def test_preview_rejects_non_object_options(api, live, archive_dir):
     r = api.post(f"{live}/api/tasks/preview",
                  json={"target": "image2pdf", "options": ["not-an-object"],
                        "source_folder": str(archive_dir)}, timeout=20)
-    assert r.status_code == 400 and "必须是对象" in r.json()["detail"]
+    assert r.status_code == 400 and "任务选项必须是 JSON 对象" in r.json()["detail"]
 
 
 def test_preview_requires_source(api, live):

@@ -37,6 +37,13 @@ _SAFE = re.compile(r"[^A-Za-z0-9_\-\u4e00-\u9fff.() ]")
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
+def _task_options_error_detail(error: ValueError) -> str:
+    """把选项校验错误包装成面向用户的提交提示。"""
+    reason = str(error).split("，收到：", 1)[0]
+    reason = re.sub(r"\b(?:None|null)\b", "空值", reason)
+    return f"任务选项不正确：{reason}；本次没有创建任务；请修改对应选项后重试。"
+
+
 def _safe_name(name: str) -> str:
     return _SAFE.sub("_", Path(name).name) or "file.bin"
 
@@ -747,14 +754,7 @@ def _create_task_sync(form: FormData) -> dict:
     try:
         validate_options(target, opts)
     except ValueError as e:
-        # 原始值可能是空值或程序字段名；用户只需知道哪项不合法及如何重试。
-        reason = str(e).split("，收到：", 1)[0]
-        for old, new in (("by_volume（按案卷）", "按案卷"), ("flat（平铺）", "平铺"),
-                         ("rows", "行列表"), ("columns", "设置"), ("options", "任务选项"),
-                         ('（如 {"volume_no": 1}）', ""), ("{file_no}_{title}", "件号加题名")):
-            reason = reason.replace(old, new)
-        reason = re.sub(r"\b(?:None|null)\b", "空值", reason)
-        raise HTTPException(400, f"任务选项不正确：{reason}；本次没有创建任务；请修改对应选项后重试。") from e
+        raise HTTPException(400, _task_options_error_detail(e)) from e
 
     # 分件表为空在建任务前拦下。excel 路径不存在时**不**在这里拦：让任务跑起来失败
     # 并把错误写进 Task.logs。
@@ -793,7 +793,7 @@ def preview_task(payload: dict):
         raise HTTPException(400, f"未知 target: {target}")
     opts = body.get("options") or {}
     if not isinstance(opts, dict):
-        raise HTTPException(400, "options 必须是对象")
+        raise HTTPException(400, "任务选项必须是 JSON 对象")
 
     src_folder = str(body.get("source_folder") or "").strip()
     if not src_folder:
