@@ -368,7 +368,7 @@ def test_scan_endpoint_defer_batches_scan_progress(src_dir, page_calls, monkeypa
     _make_pdf(src_dir / "extra.pdf", 1)              # 第 3 个待数页文件
     monkeypatch.setattr(routes, "_PAGE_FILL_BATCH", 1)   # 每文件一批
     resp = routes.scan_folder_endpoint(
-        {"folder": str(src_dir), "recursive": True, "defer_pages": True})
+        {"folder": str(src_dir), "recursive": True, "defer_pages": True, "page_policy": "legacy"})
     assert resp["pages_pending"] is True and resp["pending_count"] == 3
     by_name = {f["name"]: f for f in resp["files"]}
     assert (by_name[_PDF]["pages"], by_name[_TIFF]["pages"],
@@ -602,7 +602,7 @@ def _post_defer_scan(folder):
 
     app = FastAPI()
     app.include_router(routes.router)
-    body = json.dumps({"folder": str(folder), "defer_pages": True}).encode()
+    body = json.dumps({"folder": str(folder), "defer_pages": True, "page_policy": "legacy"}).encode()
     sent = []
     scope = {
         "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",

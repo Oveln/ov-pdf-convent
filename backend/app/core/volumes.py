@@ -59,6 +59,7 @@ def build_volume_streams(
     entries: Sequence[tuple[str, Path]],
     source_root: str | Path | None,
     counts: Mapping[str, int] | None = None,
+    *, count_missing: bool = True,
 ) -> list[VolumeStream] | None:
     """扫描条目 → 逐卷页流（按目录自然顺序）。
 
@@ -101,7 +102,7 @@ def build_volume_streams(
         pages = 0
         for _n, p in stream.entries:
             v = counts.get(str(p)) if counts is not None else None
-            pages += v if v is not None else archive.page_count(p)
+            pages += v if v is not None else (archive.page_count(p) if count_missing else 0)
         stream.pages = pages
     return list(streams.values())
 

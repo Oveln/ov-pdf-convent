@@ -552,6 +552,8 @@ def resolve_rows(
     total_pages: int,
     mode: str = MODE_AUTO,
     volumes: Sequence[Mapping[str, Any]] | None = None,
+    declared: Mapping[str, Any] | None = None,
+    page_basis: str = "measured",
 ) -> dict[str, Any]:
     """回填 ``start`` / ``end`` / ``pages`` / ``g_start`` / ``g_end`` / ``issues`` 并统计覆盖。
 
@@ -573,6 +575,27 @@ def resolve_rows(
       分件表的页不算空洞）。返回的 ``volumes`` 是逐卷对账明细。
     - ``covered_pages`` / ``uncovered`` / ``overlaps`` 一律用全局页号统计。
     """
+    from .declared import enabled
+    if enabled() and declared is not None:
+        declared_volumes = declared.get("volumes", [])
+        spans = [{"name": v["name"], "pages": v.get("declared_pages") or 0}
+                 for v in declared_volumes]
+        result = resolve_rows(raw_rows, sum(v["pages"] for v in spans),
+                              mode="volume", volumes=spans)
+        result["page_basis"] = "declared"
+        result["declared_pages"] = sum(v["pages"] for v in spans)
+        result["declared_total_pages"] = result["declared_pages"]
+        result["total_pages"] = None
+        result["volumes"] = list(declared_volumes)
+        result["blocked"] = list(declared.get("blocked", []))
+        result["warnings"].extend(result["blocked"])
+        result["ok"] = result["ok"] and bool(declared.get("ok"))
+        result.update(provisional=True, verified=False, validation_basis="declared",
+                      can_submit=result["ok"], advisory="待实测")
+        for row in result["rows"]:
+            row.update(page_basis="declared", advisory="待实测")
+        return result
+    pending_basis = enabled() and page_basis == "pending"
     rows = [_as_row(r) for r in (raw_rows or [])]
     total = max(0, _as_int(total_pages))
     for i, row in enumerate(rows):
@@ -610,19 +633,19 @@ def resolve_rows(
             if start < 1:
                 issues.append(ISSUE_START_LT_1)
             if resolved_mode == MODE_GLOBAL:
-                if total >= 1 and start > total:
+                if not pending_basis and total >= 1 and start > total:
                     issues.append(ISSUE_START_GT_TOTAL)
-            elif overflow[i] or (total >= 1 and row.g_start > total):
+            elif not pending_basis and (overflow[i] or (total >= 1 and row.g_start > total)):
                 # 该卷页数被压缩到最小需求，或整行落到页流之外
                 issues.append(ISSUE_START_GT_TOTAL)
             if (given_end is not None and given_end < start) or row.end < row.start:
                 issues.append(ISSUE_END_LT_START)
-            if total >= 1:
+            if not pending_basis and total >= 1:
                 # 终止页超出页流：global 看卷内 end，volume 看换算后的全局 g_end
                 end_limit = row.end if resolved_mode == MODE_GLOBAL else row.g_end
                 if end_limit > total:
                     issues.append(ISSUE_END_GT_TOTAL)
-            if vol_out[i]:
+            if not pending_basis and vol_out[i]:
                 # 按案卷目录分卷：卷内页码超过本卷目录的实际页数
                 issues.append(ISSUE_VOLUME_PAGE_OUT)
         if row.file_no and dup.get(row.file_no, 0) > 1:
@@ -745,7 +768,10 @@ def resolve_rows(
                 f"分件表引用到第 {v['required_pages']} 页"
             )
     return {
-        "rows": [row.to_dict() for row in rows],
+        "rows": [{**row.to_dict(), **({"advisory": "待实测"} if pending_basis else {})} for row in rows],
+        "page_basis": page_basis if enabled() else "measured",
+        "declared_pages": None,
+        "advisory": "待实测" if pending_basis else "",
         "total_pages": total,
         "mode": resolved_mode,
         "covered_pages": covered_pages,

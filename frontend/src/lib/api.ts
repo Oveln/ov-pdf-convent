@@ -105,6 +105,7 @@ export const api = {
     rows: SheetRow[],
     totalPages: number,
     volumes?: { name: string; pages: number }[],
+    declared?: { name: string; declared_pages: number | null }[],
   ): Promise<SheetValidation> =>
     fetch('/api/sheet/validate', {
       method: 'POST',
@@ -112,6 +113,7 @@ export const api = {
       body: JSON.stringify({
         rows,
         total_pages: totalPages,
+        ...(declared ? { declared, page_basis: "pending" } : {}),
         ...(volumes && volumes.length > 0 ? { volumes } : {}),
       }),
     }).then(j),
@@ -257,11 +259,11 @@ export const api = {
    * `deferPages=true`（分件合并页秒开）：PDF/TIFF 页数返回 null + pages_pending，
    * 后端后台补齐并以 WS 事件 scan_progress 逐批推送；缺省行为不变。
    */
-  scanFolder: (folder: string, recursive = true, deferPages = false): Promise<ScanResult> =>
+  scanFolder: (folder: string, recursive = true, deferPages = false, pagePolicy = "legacy"): Promise<ScanResult> =>
     fetch('/api/scan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ folder, recursive, defer_pages: deferPages }),
+      body: JSON.stringify({ folder, recursive, defer_pages: deferPages, page_policy: pagePolicy }),
     }).then(j),
 
   scanPages: (folder: string): Promise<{ pages: Record<string, number>; complete: boolean }> =>

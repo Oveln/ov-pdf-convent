@@ -81,6 +81,7 @@ def _walk_entries(
     root: Path,
     recursive: bool,
     progress: Callable[[int, int], None] | None = None,
+    diagnostics: dict | None = None,
 ) -> list[tuple[str, str, str, int, float]]:
     """单遍扫描：``os.scandir`` 遍历，一次枚举拿全 类型/大小/相对路径/mtime。
 
@@ -91,8 +92,8 @@ def _walk_entries(
       （旧实现如此），符号链接目录不下钻（``Path.walk(follow_symlinks=False)`` 默认）；
     - 目录访问顺序与 ``rglob("*")`` 完全一致（见 :func:`_iterate_dirs`），因此
       ``MAX_FILES`` 截断保留的文件集合与旧实现相同；
-    - 递归模式下任一目录 scandir 失败（含 ``PermissionError``）静默跳过——同
-      ``rglob`` 的容错；非递归模式沿用旧 ``iterdir()`` 语义、错误直抛。
+    - 递归目录 scandir 失败（含 ``PermissionError``）记入 diagnostics.skipped_dirs；
+      非递归模式沿用旧 ``iterdir()`` 语义、错误直抛。
       条目 ``is_file`` 出错跳过、``stat`` 出错大小记 0（同旧行为）。
     """
     found: list[tuple[str, str, str, int, float]] = []
@@ -105,10 +106,10 @@ def _walk_entries(
         _collect_files(entries, "", found)
         return found
 
-    for dirpath, rel_dir in _iterate_dirs(root, True, cache):
+    for dirpath, rel_dir in _iterate_dirs(root, True, cache, diagnostics):
         entries = cache.get(dirpath, _MISS)
         if entries is _MISS:
-            entries = cache[dirpath] = _scandir_entries(dirpath)
+            entries = cache[dirpath] = _scandir_entries(dirpath, diagnostics)
         if _collect_files(entries, rel_dir, found):
             break
         dirs_done += 1
@@ -121,12 +122,14 @@ def _walk_entries(
 _MISS = object()
 
 
-def _scandir_entries(dirpath: str) -> list[os.DirEntry]:
-    """scandir 一次并物化条目；目录不可读等 OSError 静默返回空（同 rglob 的容错）。"""
+def _scandir_entries(dirpath: str, diagnostics: dict | None = None) -> list[os.DirEntry]:
+    """scandir 一次；无法枚举的目录写入 diagnostics，清单保持不完整。"""
     try:
         with os.scandir(dirpath) as it:
             return list(it)
-    except OSError:
+    except OSError as exc:
+        if diagnostics is not None:
+            diagnostics["skipped_dirs"].append({"path": dirpath, "reason": str(exc)})
         return []
 
 
@@ -134,6 +137,7 @@ def _iterate_dirs(
     root: Path,
     recursive: bool,
     cache: dict[str, list[os.DirEntry]],
+    diagnostics: dict | None = None,
 ):
     """按 ``rglob("*")`` 的目录展开顺序交出 ``(目录绝对路径, 相对目录名)``。
 
@@ -152,7 +156,7 @@ def _iterate_dirs(
         dirpath, rel_dir = stack.pop()
         entries = cache.get(dirpath, _MISS)
         if entries is _MISS:
-            entries = cache[dirpath] = _scandir_entries(dirpath)
+            entries = cache[dirpath] = _scandir_entries(dirpath, diagnostics)
         children: list[tuple[str, str]] = []
         for entry in entries:
             try:
@@ -177,7 +181,7 @@ def _collect_files(
     零额外系统调用；前端把它随 snapshot 回传，服务端用 size+mtime 复核
     「文件没变 → 页数可直接复用，不再打开文件」。
 
-    返回是否已达 :data:`MAX_FILES`（调用方据此停止遍历，同旧实现的截断点）。
+    多收一项才确认超过 MAX_FILES，避免恰好达到上限也误报截断。
     """
     sep = os.sep
     for entry in entries:
@@ -198,12 +202,24 @@ def _collect_files(
             mtime = 0.0
         rel = f"{rel_dir}{sep}{name}" if rel_dir else name
         found.append((rel, entry.path, name, size, mtime))
-        if len(found) >= MAX_FILES:
+        if len(found) > MAX_FILES:
             return True
     return False
 
 
-def _count_pages(paths: Sequence[Path]) -> list[int]:
+def _safe_count(path: Path) -> int | None:
+    try:
+        return archive.page_count(path)
+    except archive.ArchiveError:
+        return None
+
+
+def signature(path: str | Path) -> tuple[int, int, int, int]:
+    st = Path(path).stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _count_pages(paths: Sequence[Path]) -> list[int | None]:
     """数页：先串行探测，慢 IO 时把剩余部分交给有界线程池（≤ :data:`_PAGE_WORKERS`）。
 
     纯图像后缀不会走到这里（在 :func:`scan_folder` 内联为 1，不开文件）。
@@ -212,22 +228,22 @@ def _count_pages(paths: Sequence[Path]) -> list[int]:
     可重叠）——因此不预设并发，用前 :data:`_PAGE_PROBE_N` 个文件的**实测平均
     耗时**（≥ :data:`_PAGE_PROBE_SLOW_S` 视为慢盘）决定剩余部分走不走池。
 
-    ``archive.page_count`` 自带 try/except：单文件任何异常都按 1 页记；
+    单文件无法可靠计页时返回 None，不把损坏文件当作一页；
     ``executor.map`` 按输入顺序返回，串行/并发两条路径的**结果完全一致**。
     """
     if not paths:
         return []
     probe_n = min(_PAGE_PROBE_N, len(paths))
     t0 = time.perf_counter()
-    head = [archive.page_count(p) for p in paths[:probe_n]]
+    head = [_safe_count(p) for p in paths[:probe_n]]
     per_file = (time.perf_counter() - t0) / probe_n
     rest = paths[probe_n:]
     if rest and per_file >= _PAGE_PROBE_SLOW_S:
         workers = max(1, min(_PAGE_WORKERS, len(rest)))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="scan-pagecount") as pool:
-            tail = list(pool.map(archive.page_count, rest))
+            tail = list(pool.map(_safe_count, rest))
     else:
-        tail = [archive.page_count(p) for p in rest]
+        tail = [_safe_count(p) for p in rest]
     return head + tail
 
 
@@ -237,6 +253,7 @@ def scan_folder(
     *,
     progress: Callable[[int, int], None] | None = None,
     defer_pages: bool = False,
+    page_policy: str = "legacy",
 ) -> dict:
     """扫描目录 → 页流描述（见契约 §3.1）。
 
@@ -262,13 +279,21 @@ def scan_folder(
         raise NotADirectoryError(f"不是目录：{root}")
     root = root.resolve()
 
-    found = _walk_entries(root, recursive, progress)
+    from .declared import enabled
+    if not enabled():
+        page_policy = "legacy"
+    if page_policy not in ("legacy", "volume_lazy"):
+        raise ValueError("未知页数策略")
+    diagnostics = {"skipped_dirs": []}
+    found = _walk_entries(root, recursive, progress, diagnostics)
+    truncated = len(found) > MAX_FILES
+    found = found[:MAX_FILES]
     found.sort(key=lambda item: _sort_key(item[0]))
 
     # 数页：只有 PDF/TIFF 需要打开文件（旧实现同样走 archive.page_count，语义不变）；
     # 纯图像后缀的 page_count 恒返回 1（不开文件），直接内联，1 万+ 图片不白进线程池。
     # defer_pages：跳过数页（pages=None），页数由后台线程补齐。
-    if defer_pages:
+    if defer_pages or page_policy == "volume_lazy":
         page_iter = iter(repeat(None))  # 无穷 None 流：跳过数页，由后台线程补齐
     else:
         page_iter = iter(_count_pages([Path(p) for _, p, name, _s, _m in found
@@ -281,6 +306,7 @@ def scan_folder(
             "name": name,
             "rel": rel,
             "pages": pages,
+            "page_basis": "measured" if pages is not None else ("pending" if defer_pages or page_policy == "volume_lazy" else "error"),
             "size": size,
             "mtime": mtime,
             "kind": _suffix(name).lstrip(".") or "bin",
@@ -289,8 +315,13 @@ def scan_folder(
     pending = sum(1 for f in files if f["pages"] is None)
     return {
         "folder": str(root),
+        "page_policy": page_policy,
+        "page_basis": "pending" if pending else "measured",
+        "truncated": truncated,
+        "skipped_dirs": diagnostics["skipped_dirs"],
+        "complete": not truncated and not diagnostics["skipped_dirs"],
         "files": files,
-        "total_pages": sum(int(f["pages"]) for f in files if f["pages"] is not None),
+        "total_pages": None if pending and page_policy == "volume_lazy" else sum(int(f["pages"]) for f in files if f["pages"] is not None),
         "folders": group_by_dir(files, root),
         "pages_pending": bool(pending),
         "pending_count": pending,
@@ -332,6 +363,7 @@ def fill_pages_from_snapshot(
         s = snap.get(str(f["path"]))
         if s is not None and _snapshot_matches(s, f):
             f["pages"] = int(s["pages"])
+            f["page_basis"] = "measured"
         else:
             counted.append(f)
     _fill(counted)
@@ -360,9 +392,23 @@ def _fill(files: list[dict[str, Any]]) -> None:
     """对给定文件现场数页（保持输入顺序，无并发饥饿）。"""
     if not files:
         return
-    counts = iter(_count_pages([Path(f["path"]) for f in files]))
+    before = []
     for f in files:
-        f["pages"] = next(counts)
+        try:
+            before.append(signature(f["path"]))
+        except OSError:
+            before.append(None)
+    counts = _count_pages([Path(f["path"]) for f in files])
+    for f, sig, pages in zip(files, before, counts):
+        try:
+            stable = sig is not None and sig == signature(f["path"])
+        except OSError:
+            stable = False
+        f.pop("count_signature", None)
+        f["pages"] = pages if stable else None
+        f["page_basis"] = "unstable" if not stable else ("measured" if pages is not None else "error")
+        if stable and pages is not None:
+            f["count_signature"] = sig
 
 
 def group_by_dir(

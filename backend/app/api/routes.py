@@ -259,7 +259,8 @@ def scan_folder_endpoint(payload: dict):
     ``defer_pages=true``（分件合并页的「秒开」）：返回的 PDF/TIFF ``pages`` 为
     ``null`` 并带 ``pages_pending/pending_count``，页数由后台线程补齐，逐批以
     WebSocket 事件 ``scan_progress``（``{folder, files:[{path,pages}]}``）推送，
-    直到补完。缺省行为不变（当场数完页再返回）。
+    直到补完。默认 volume_lazy 仅枚举，既不读页数缓存也不启动补页；
+    显式 legacy（或关闭 OV_DECLARED_PLAN）保留原补页协议。
 
     不能在线程启动前复制响应：小目录的补页事件可能先于 HTTP 响应到达，
     前端尚无该目录快照而丢弃事件，随后旧副本会让 pending 永远为真。
@@ -274,12 +275,14 @@ def scan_folder_endpoint(payload: dict):
     folder = str(folder or "").strip()
     if not folder:
         raise HTTPException(400, "folder 不能为空")
+    from ..core.declared import enabled
+    policy = str(body.get("page_policy") or "volume_lazy") if enabled() else "legacy"
     defer = bool(body.get("defer_pages", False))
     try:
         # Enumerate without counting first so cached, unchanged files can be reused
         # for both deferred and synchronous scans.
         scan = fsmod.scan_folder(folder, bool(body.get("recursive", True)),
-                                 defer_pages=True)
+                                 defer_pages=True, page_policy=policy)
     except FileNotFoundError as e:
         raise HTTPException(400, str(e)) from e
     except NotADirectoryError as e:
@@ -288,20 +291,21 @@ def scan_folder_endpoint(payload: dict):
         raise HTTPException(400, f"目录不可读：{humanize(e)}") from e
     folder = str(Path(scan["folder"]).resolve())
     scan["generation"] = _next_scan_generation(folder)
+    if policy == "volume_lazy":
+        scan["count_scheduled"] = False
+        return scan
     _prefill_scan_from_cache(scan)
     if not defer and scan.get("pages_pending"):
-        from pathlib import Path as _Path
         pending = [f for f in scan["files"] if f["pages"] is None]
-        counts = fsmod._count_pages([_Path(f["path"]) for f in pending])
-        for f, pages in zip(pending, counts):
-            f["pages"] = pages
+        fsmod.fill_pages_from_snapshot(pending, None)
         _cache_batch(folder, pending)
-        scan["pending_count"] = 0
-        scan["pages_pending"] = False
-        scan["total_pages"] = sum(int(f["pages"]) for f in scan["files"])
+        scan["pending_count"] = sum(f["pages"] is None for f in scan["files"])
+        scan["pages_pending"] = bool(scan["pending_count"])
+        scan["page_basis"] = "pending" if scan["pages_pending"] else "measured"
+        scan["total_pages"] = sum(int(f["pages"]) for f in scan["files"] if f["pages"] is not None)
         # Preserve folder aggregates for callers of the non-deferred endpoint.
         scan["folders"] = fsmod.group_by_dir(scan["files"], Path(folder).resolve())
-    if scan.get("pages_pending"):
+    if scan.get("pages_pending") and not any(f.get("page_basis") in ("error", "unstable") for f in scan["files"]):
         thread = _spawn_page_fill(scan, fsmod)
         if thread is not None:
             thread.join(_PAGE_FILL_JOIN_S)
@@ -319,7 +323,7 @@ _page_fill_latest_scan: dict[str, dict] = {}
 _page_fill_inflight: dict[str, set[str]] = {}
 _PAGE_CACHE_DIRS = 8
 _PAGE_CACHE_TOTAL = 200_000
-_page_cache: dict[str, dict[str, tuple[int, int, int]]] = {}
+_page_cache: dict[str, dict[str, tuple[int, int, int, int, int]]] = {}
 _page_cache_lock = threading.RLock()
 _scan_generation: dict[str, int] = {}
 _latest_scan_generation: dict[str, int] = {}
@@ -333,20 +337,21 @@ def _next_scan_generation(folder: str) -> int:
         return value
 
 
-def _file_signature(f: dict) -> tuple[int, int]:
-    st = Path(f["path"]).stat()
-    return int(st.st_size), int(st.st_mtime_ns)
+def _file_signature(f: dict) -> tuple[int, int, int, int]:
+    from ..core.fs import signature
+    return signature(f["path"])
 
 
 def _cache_batch(folder: str, files: list[dict]) -> None:
     with _page_cache_lock:
         entries = _page_cache.setdefault(folder, {})
         for f in files:
-            try:
-                size, mtime_ns = _file_signature(f)
-            except OSError:
+            sig = f.get("count_signature")
+            if f.get("pages") is None:
+                entries.pop(str(Path(f["path"])), None)
                 continue
-            entries[str(Path(f["path"]))] = (size, mtime_ns, int(f["pages"]))
+            if sig is not None:
+                entries[str(Path(f["path"]))] = (*sig, int(f["pages"]))
         while len(_page_cache) > _PAGE_CACHE_DIRS:
             _page_cache.pop(next(iter(_page_cache)))
         while sum(map(len, _page_cache.values())) > _PAGE_CACHE_TOTAL:
@@ -364,20 +369,23 @@ def _prefill_scan_from_cache(scan: dict) -> None:
             cached = entries.get(str(Path(f["path"])))
             if cached and f.get("pages") is None:
                 try:
-                    size, mtime_ns = _file_signature(f)
+                    signature = _file_signature(f)
                 except OSError:
                     continue
-                if cached[:2] == (size, mtime_ns):
-                    f["pages"] = cached[2]
+                if cached[:4] == signature:
+                    f["pages"] = cached[4]
+                    f["page_basis"] = "measured"
     missing = sum(f.get("pages") is None for f in scan["files"])
     scan["pending_count"] = missing
     scan["pages_pending"] = bool(missing)
+    scan["page_basis"] = "pending" if missing else "measured"
     scan["total_pages"] = sum(int(f["pages"]) for f in scan["files"]
                               if f.get("pages") is not None)
 
 
 @router.get("/scan/pages")
-def scan_pages_endpoint(folder: str):
+def scan_pages_endpoint(folder: str, page_policy: str = "legacy"):
+    from ..core.declared import enabled
     root = str(Path(folder).expanduser().resolve())
     known: dict[str, int] = {}
     complete = True
@@ -390,6 +398,8 @@ def scan_pages_endpoint(folder: str):
         raise HTTPException(400, str(e)) from e
     except OSError as e:
         raise HTTPException(400, f"目录不可读：{humanize(e)}") from e
+    if enabled() and page_policy == "volume_lazy":
+        return {"folder": root, "pages": {}, "complete": current["complete"], "scheduled": False}
     with _page_cache_lock:
         entries = _page_cache.get(root, {})
         for f in current["files"]:
@@ -401,8 +411,8 @@ def scan_pages_endpoint(folder: str):
             except OSError:
                 complete = False
                 continue
-            if cached and cached[:2] == signature:
-                known[str(Path(f["path"]))] = cached[2]
+            if cached and cached[:4] == signature:
+                known[str(Path(f["path"]))] = cached[4]
             else:
                 complete = False
     return {"folder": root, "pages": known, "complete": complete}
@@ -448,11 +458,6 @@ def _spawn_page_fill(scan: dict, fsmod) -> threading.Thread | None:
         _page_fill_inflight[folder] = set()
 
     def _run() -> None:
-        from pathlib import Path as _Path
-
-        def _counts(chunk):
-            return fsmod._count_pages([_Path(f["path"]) for f in chunk])
-
         try:
             batch = _PAGE_FILL_BATCH
             while True:
@@ -465,7 +470,8 @@ def _spawn_page_fill(scan: dict, fsmod) -> threading.Thread | None:
                     del queue[:batch]
                     _page_fill_inflight[folder].update(f["path"] for f in chunk)
                 if chunk:
-                    counts = _counts(chunk)
+                    fsmod.fill_pages_from_snapshot(chunk, None)
+                    counts = [f["pages"] for f in chunk]
                     done = []
                     for f, n in zip(chunk, counts):
                         f["pages"] = n
@@ -477,11 +483,17 @@ def _spawn_page_fill(scan: dict, fsmod) -> threading.Thread | None:
                             done_by_path = {f["path"]: f["pages"] for f in chunk}
                             for target in latest["files"]:
                                 if target["path"] in done_by_path:
-                                    target["pages"] = done_by_path[target["path"]]
+                                    source = next(f for f in chunk if f["path"] == target["path"])
+                                    try:
+                                        stable = source.get("count_signature") == _file_signature(target)
+                                    except OSError:
+                                        stable = False
+                                    target["pages"] = done_by_path[target["path"]] if stable else None
+                                    target["page_basis"] = source.get("page_basis") if stable else "unstable"
                         _page_fill_inflight.get(folder, set()).difference_update(
                             f["path"] for f in chunk)
                     if done:
-                        bus.publish("scan_progress", {"folder": folder, "files": done})
+                        bus.publish("scan_progress", {"folder": folder, "files": done, "generation": scan.get("generation", 0)})
                     continue
                 # 队列空了：弹出「还活着」标记必须与终态判定同一临界区，
                 # 否则并发并入的请求会接到濒死队列后直接 return，无人补页。
@@ -503,6 +515,7 @@ def _spawn_page_fill(scan: dict, fsmod) -> threading.Thread | None:
                         folder, len(missing), missing[:5])
                     return
                 terminal_scan["pages_pending"] = False
+                terminal_scan["page_basis"] = "measured"
                 terminal_scan["pending_count"] = 0
                 terminal_scan["total_pages"] = sum(int(f["pages"]) for f in terminal_scan["files"]
                                           if f["pages"] is not None)
@@ -622,6 +635,7 @@ def _scan_entries(
     folder: str,
     recursive: bool,
     snapshot: list[dict] | None = None,
+    page_policy: str = "legacy",
 ) -> tuple[list[tuple[str, Path]], str, dict[str, dict]]:
     """目录 → ``(任务内文件名, 绝对路径)`` 列表 + 逐文件元数据；同名文件自动加序号。
 
@@ -637,20 +651,28 @@ def _scan_entries(
     from ..core import fs as fsmod
 
     try:
-        scan = fsmod.scan_folder(folder, recursive, defer_pages=True)
+        scan = fsmod.scan_folder(folder, recursive, defer_pages=True, page_policy=page_policy)
     except FileNotFoundError as e:
         raise HTTPException(400, "源目录不存在：无法建立文件清单；本次没有创建任务；请确认磁盘已连接并重新选择目录。") from e
     except NotADirectoryError as e:
         raise HTTPException(400, "源路径不是目录：无法建立文件清单；本次没有创建任务；请选择包含图像或 PDF 的文件夹后重试。") from e
     except OSError as e:
         raise HTTPException(400, "源目录不可读：无法建立文件清单；本次没有创建任务；请确认目录访问权限和磁盘连接后重试。") from e
+    page_policy = scan.get("page_policy", page_policy)
+    if not scan.get("complete", True):
+        reason = "文件数量超过扫描上限" if scan.get("truncated") else "目录不可读：" + "；".join(d["path"] for d in scan["skipped_dirs"])
+        raise HTTPException(400, "扫描不完整：" + reason + "；本次没有创建任务，请调整目录或权限后重试。")
     files = scan["files"]
     if not files:
         raise HTTPException(
             400,
             "源目录里没有可处理的图像/PDF：本次没有创建任务；请放入 TIF/TIFF、PDF、PNG、JPG、BMP 或 WebP 文件后重试。",
         )
-    fsmod.fill_pages_from_snapshot(files, snapshot)
+    if page_policy != "volume_lazy":
+        fsmod.fill_pages_from_snapshot(files, snapshot)
+        failed = [f["name"] for f in files if f["pages"] is None]
+        if failed:
+            raise HTTPException(400, "文件损坏或计数期间发生变化，已隔离：" + "、".join(failed))
     seen: dict[str, int] = {}
     entries: list[tuple[str, Path]] = []
     meta: dict[str, dict] = {}
@@ -663,7 +685,8 @@ def _scan_entries(
             seen[name] = 1
         entries.append((name, Path(item["path"])))
         meta[name] = {
-            "pages": int(item["pages"] or 1),
+            "pages": int(item["pages"] or 0),
+            "page_basis": item.get("page_basis", "pending"),
             "size": int(item["size"] or 0),
             "rel": str(item.get("rel") or ""),
         }
@@ -775,10 +798,25 @@ def _create_task_sync(form: FormData) -> dict:
     if dup is not None:
         return {"task_id": dup.id, "deduped": True}
 
+    opts.pop("_declared_plan", None)  # 只接受服务端重算的声明与绑定
+    from ..core.declared import enabled
+    if enabled() and target == "split_merge" and opts.get("page_policy") == "volume_lazy":
+        opts["declared_plan_enabled"] = True
+    else:
+        opts.pop("page_policy", None)
     # 路径式输入：直接读盘，不复制文件（扫描件动辄几百 MB）。
     # 前端快照存在时：服务端复核 size+mtime，页数一致就不重开文件。
     saved, src_folder, file_meta = _scan_entries(
-        src_folder, recursive, _parse_snapshot(snapshot))
+        src_folder, recursive, _parse_snapshot(snapshot), opts.get("page_policy", "legacy"))
+    if opts.get("page_policy") == "volume_lazy":
+        from ..pipeline import plan_split
+        try:
+            planned = plan_split(saved, opts, Path(opts.get("output_dir") or "."), 0, Path(src_folder))
+            if not planned["resolved"]["ok"]:
+                raise ValueError("分件表校验阻塞：" + "；".join(planned["resolved"]["blocking_issues"]))
+            opts["_declared_plan"] = planned["declared"]
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
     task = pipeline.create_task(target, opts, saved, source_folder=src_folder,
                                 fingerprint=fingerprint, file_meta=file_meta)
     return {"task_id": task.id}
@@ -798,9 +836,12 @@ def preview_task(payload: dict):
     src_folder = str(body.get("source_folder") or "").strip()
     if not src_folder:
         raise HTTPException(400, "预览需要 source_folder（请先选择要处理的文件夹）")
+    opts = dict(opts)
+    opts.pop("_declared_plan", None)
     snapshot = _parse_snapshot(body.get("snapshot"))
     entries, src_folder, file_meta = _scan_entries(
-        src_folder, bool(body.get("recursive", True)), snapshot)
+        src_folder, bool(body.get("recursive", True)), snapshot,
+        opts.get("page_policy", "legacy") if os.environ.get("OV_DECLARED_PLAN", "1") != "0" else "legacy")
 
     # 任务快照里已有页数：预览直接复用，不再逐文件数页
     pages = {str(path): int(file_meta[name]["pages"]) for name, path in entries
@@ -869,8 +910,13 @@ def sheet_validate(payload: dict):
     volumes = body.get("volumes")
     if volumes is not None and not isinstance(volumes, list):
         raise HTTPException(400, "volumes 必须是数组（[{name, pages}]）")
+    from ..core.declared import enabled, derive_declared_volumes
+    declared = None
+    if enabled() and body.get("declared") is not None:
+        declared = derive_declared_volumes(_sheet_rows_of(body), volumes or [], "volume")
     return sheetmod.resolve_rows(
-        _sheet_rows_of(body), _sheet_total_of(body), volumes=volumes
+        _sheet_rows_of(body), _sheet_total_of(body), volumes=volumes,
+        declared=declared, page_basis=body.get("page_basis", "measured")
     )
 
 
