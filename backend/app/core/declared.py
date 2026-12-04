@@ -73,9 +73,9 @@ def derive_declared_volumes(rows, directories, mode) -> DeclaredPlan:
             binding = "inferred"
         directory = matches[0] if len(matches) == 1 else ""
         if mode != "volume":
-            reason = "声明规划需要显式卷模式"
+            reason = "当前不是按卷模式，无法按卷规划"
         elif not key or key in seen:
-            reason = "卷号为空或非连续重复"
+            reason = "卷号为空、重复或不连续"
         elif len(matches) != 1 or directory in used:
             reason = f"卷号 {name} 无法唯一绑定目录（目录名：{'、'.join(dirs)}）"
         seen.add(key)
@@ -85,23 +85,23 @@ def derive_declared_volumes(rows, directories, mode) -> DeclaredPlan:
         last_start, last_end = parsed[-1]
         pages = max((max(a or 0, b or 0) for a, b in parsed), default=0)
         if last_start is None or last_end is None:
-            reason = reason or "末件页号未写成闭区间"
+            reason = reason or "末件页号未写成闭区间（例：12-18）"
         spans = []
         for i, (start, end) in enumerate(parsed):
             if end is None and i + 1 < len(parsed):
                 nxt = parsed[i + 1][0]
                 end = nxt - 1 if nxt is not None else None
             if start is None or end is None or start < 1 or end < start:
-                reason = reason or "页号无效或顺序错误"
+                reason = reason or "页号无效或终止页小于起始页"
             else:
                 spans.append((start, end))
         cursor = 1
         for start, end in spans:
             if start != cursor:
-                reason = reason or "声明页号存在空洞、重叠或乱序"
+                reason = reason or "声明页号存在空洞、重叠或乱序（应从第 1 页连续排到尾页）"
             cursor = end + 1
         if cursor != pages + 1:
-            reason = reason or "声明页号未完整覆盖卷"
+            reason = reason or "声明页号未完整覆盖卷（末件应写到本卷最后一页）"
         item = {"name": name, "dir": directory, "declared_pages": pages if last_end is not None else None,
                 "pages_in_sheet": pages, "binding": binding if directory else "",
                 "page_basis": "declared", "actual_pages": None,

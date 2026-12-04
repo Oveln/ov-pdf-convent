@@ -98,15 +98,21 @@ def resolve(
             if p.id == target:
                 reason = p.reject_reason(facts)
                 if reason:
-                    raise UnknownEngine(f"引擎包 {p.id} 不可用：{reason}")
+                    raise UnknownEngine(
+                        f"引擎包 {p.id} 不可用：{reason}；本次没有切换引擎。"
+                        f"请按上面的原因处理后重新选择引擎。"
+                    )
                 return p, f"显式指定 {p.id}"
         raise UnknownEngine(
-            f"找不到引擎包 {target}；现有：{', '.join(sorted(p.id for p in packs)) or '无'}"
+            f"找不到引擎包 {target}；现有：{', '.join(sorted(p.id for p in packs)) or '无'}；"
+            f"本次没有切换引擎。请在引擎页重新选择引擎包。"
         )
 
     usable = [p for p in packs if not p.reject_reason(facts)]
     if not usable:
-        raise UnknownEngine("没有可用引擎包")
+        raise UnknownEngine(
+            "没有可用引擎包：本次没有切换引擎。请先在引擎页安装引擎包（至少保留内置 CPU 引擎）。"
+        )
     usable.sort(key=lambda p: (-p.score(facts), p.id))
     best = usable[0]
     return best, f"自动选择（rank={best.rank} score={best.score(facts)}）"

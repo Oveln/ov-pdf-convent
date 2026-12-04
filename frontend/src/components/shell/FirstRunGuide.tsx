@@ -4,7 +4,7 @@ import { toast } from 'sonner'
 
 import { Button } from '@/components/ui/button'
 import { api } from '@/lib/api'
-import { friendlyError } from '@/lib/errors'
+import { stepFailed } from '@/lib/errors'
 
 /** localStorage 键：点过「知道了」/关闭后不再出现（本机记住，换浏览器/清缓存会再出现） */
 const DONE_KEY = 'ov.first_run_guide_done'
@@ -60,7 +60,7 @@ export function FirstRunGuide({ onOpenHelp }: Props) {
           className="h-6 rounded-[4px] px-1.5"
           title="在资源管理器里打开当前输出根目录"
           onClick={() => {
-            api.openOutputDir().catch((e) => toast.error(`打开输出文件夹失败：${friendlyError(e)}`))
+            api.openOutputDir().catch((e) => toast.error(stepFailed('输出文件夹', '打开', e)))
           }}
         >
           <FolderOpen className="size-3.5" />

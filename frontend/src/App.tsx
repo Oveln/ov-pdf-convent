@@ -7,7 +7,7 @@ import { AppShell } from '@/components/shell/AppShell'
 import { TaskCenterTabs } from '@/components/shell/TaskCenterTabs'
 import type { NavKey } from '@/components/shell/nav'
 import { api } from '@/lib/api'
-import { friendlyError } from '@/lib/errors'
+import { stepFailed } from '@/lib/errors'
 import type { FileUpdateEvent, MetricsSnap, SystemInfo, TaskSummary } from '@/lib/types'
 import { ConvertPage } from '@/pages/ConvertPage'
 import { HelpPage } from '@/pages/HelpPage'
@@ -140,8 +140,8 @@ export default function App() {
               )
             } else if (prev && prev.status !== 'error' && d.status === 'error') {
               const reason = (d.error || '').trim()
-              toast.error(`任务失败：${reason || d.id}`, {
-                description: reason ? '完整日志可在任务队列导出；' : '详情见任务队列或导出日志；',
+              toast.error(`任务 ${d.id}：${reason || '处理没有完成，没有生成任何输出。'}`, {
+                description: d.hint || '按上面的原因修正后重新提交；完整日志可在任务队列导出。',
                 action: { label: '查看任务队列', onClick: () => setNav('tasks') },
                 duration: 12000,
               })
@@ -167,6 +167,7 @@ export default function App() {
                         outputs: d.outputs,
                         stage_ms: d.stage_ms,
                         error: d.error,
+                        hint: d.hint,
                       }
                     : f,
                 )
@@ -212,7 +213,7 @@ export default function App() {
     try {
       await api.openOutputDir()
     } catch (e) {
-      toast.error(`打开输出文件夹失败：${friendlyError(e)}`)
+      toast.error(stepFailed('输出文件夹', '打开', e))
     }
   }
 

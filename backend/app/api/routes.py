@@ -36,12 +36,21 @@ logger = logging.getLogger(__name__)
 _SAFE = re.compile(r"[^A-Za-z0-9_\-\u4e00-\u9fff.() ]")
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
+#: 任务被清理/刷新后的统一 404 文案（同因只说一次，四要素齐全）
+_TASK_GONE = "任务不存在：可能已被清理或列表已刷新，本次没有执行操作。请刷新任务列表后再试。"
+
 
 def _task_options_error_detail(error: ValueError) -> str:
     """把选项校验错误包装成面向用户的提交提示。"""
     reason = str(error).split("，收到：", 1)[0]
     reason = re.sub(r"\b(?:None|null)\b", "空值", reason)
     return f"任务选项不正确：{reason}；本次没有创建任务；请修改对应选项后重试。"
+
+
+def _short_path(value: str | Path, keep: int = 2) -> str:
+    """路径只给末两级：界面上长路径会把一屏文案挤爆（规范：路径只显示末两级）。"""
+    parts = [p for p in Path(str(value)).parts if p and p not in ("\\", "/")]
+    return str(Path(*parts[-keep:])) if parts else str(value)
 
 
 def _safe_name(name: str) -> str:
@@ -124,16 +133,16 @@ def set_active_engine(payload: dict):
     # 直接迭代活 dict 会撞 "dictionary changed size during iteration"
     active = sum(1 for t in list(pipeline.tasks.values()) if pipeline.is_active(t))
     if active:
-        raise HTTPException(409, f"有 {active} 个任务正在进行，请等任务结束再切换引擎")
+        raise HTTPException(409, f"当前有 {active} 个任务正在进行，引擎切换没有生效。请等这些任务结束（或先停止）后再切换引擎。")
     from ..core.ocr.engine_pack.host import EngineUnavailable, UnknownEngine
     from ..core.ocr.engine_pack.host import set_active as _set
 
     engine_id = str((payload or {}).get("engine") or "").strip()
     if not engine_id:
-        raise HTTPException(400, "engine 不能为空")
+        raise HTTPException(400, "没有选择识别引擎，本次没有切换引擎。请先在设置页选择一个引擎后再试。")
     gpu_device = payload.get("gpu_device")
     if "gpu_device" in payload and (not isinstance(gpu_device, str) or not gpu_device.strip()):
-        raise HTTPException(400, "gpu_device 必须为 auto 或有效 GPU 设备标识")
+        raise HTTPException(400, "显卡设备（gpu_device）只能是 auto 或有效的设备标识，本次没有切换引擎。请在设置页重新选择显卡设备。")
     try:
         return _set(engine_id, gpu_device.strip() if gpu_device is not None else None)
     except (UnknownEngine, EngineUnavailable) as e:
@@ -158,7 +167,7 @@ def install_engine(payload: dict):
     body = payload or {}
     pack_id = str(body.get("pack_id") or "").strip()
     if not pack_id:
-        raise HTTPException(400, "pack_id 不能为空")
+        raise HTTPException(400, "没有指定要安装的引擎包，本次没有开始安装。请在引擎页重新选择引擎包后重试。")
     try:
         job_id = installer.start(
             pack_id,
@@ -179,7 +188,7 @@ def engine_install_status(job_id: str):
     try:
         return installer.status(job_id)
     except KeyError as e:
-        raise HTTPException(404, f"没有安装任务 {job_id}") from e
+        raise HTTPException(404, f"找不到安装任务 {job_id}：可能已经结束或被清理，本次没有取到进度。请回引擎页重新查看安装状态。") from e
 
 
 @router.get("/engines/mirrors")
@@ -197,20 +206,20 @@ def set_config(payload: dict):
     if "output_dir" in body and body.get("output_dir") is not None:
         p = body.get("output_dir")
         if not isinstance(p, str):
-            raise HTTPException(400, "output_dir 必须是路径文本（例：D:\\OV输出）")
+            raise HTTPException(400, "输出文件夹（output_dir）必须是路径文本，本次没有保存。请重新选择文件夹（例：D:\\OV输出）后重试。")
         if not p or not str(p).strip():
-            raise HTTPException(400, "output_dir 不能为空")
+            raise HTTPException(400, "输出文件夹（output_dir）不能为空，本次没有保存。请选择一个用来存放输出的文件夹后重试。")
         try:
             settings.set_output_dir(str(p))
         except Exception as e:
-            raise HTTPException(400, f"输出目录不可用：{str(p).strip()}；{humanize(e)}") from e
+            raise HTTPException(400, f"输出目录不可用：{_short_path(p)}；本次没有保存。{humanize(e)}；请确认该文件夹存在且有写入权限后重试。") from e
     if "workers" in body and body.get("workers") is not None:
         try:
             settings.set_workers(body.get("workers"))
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
     if not any(k in body and body.get(k) is not None for k in ("output_dir", "workers")):
-        raise HTTPException(400, "没有可设置的项（output_dir / workers）")
+        raise HTTPException(400, "请求里没有可保存的设置（output_dir / workers），本次没有修改任何设置。请修改输出文件夹或并行线程数后重试。")
     return {"output_dir": str(settings.get_output_dir()), "workers": settings.get_workers()}
 
 
@@ -227,14 +236,14 @@ def _open_in_explorer(path: Path) -> None:
 def open_task_folder(tid: str):
     t = pipeline.tasks.get(tid)
     if not t or not t.out_dir:
-        raise HTTPException(404, "任务不存在或还没有输出目录")
+        raise HTTPException(404, "任务不存在或还没有输出目录：本次没有打开文件夹。请刷新任务列表后重试。")
     d = Path(t.out_dir)
     if not d.exists():
-        raise HTTPException(404, "输出目录不存在")
+        raise HTTPException(404, "输出文件夹已不存在：可能被移动或删除，本次没有打开。请重新设置输出文件夹或重新运行任务。")
     try:
         _open_in_explorer(d)
     except Exception as e:  # noqa: BLE001 - 打不开资源管理器不该是 500 堆栈
-        raise HTTPException(400, f"无法打开输出文件夹：{humanize(e)}") from e
+        raise HTTPException(400, f"无法打开输出文件夹：{humanize(e)}；本次没有打开资源管理器。请手动打开输出目录查看结果。") from e
     return {"ok": True, "path": str(d)}
 
 
@@ -244,11 +253,11 @@ def open_output_dir():
     try:
         d.mkdir(parents=True, exist_ok=True)
     except OSError as e:
-        raise HTTPException(400, f"输出目录不可用：{d}；{humanize(e)}") from e
+        raise HTTPException(400, f"输出目录不可用：{_short_path(d)}；本次没有打开。{humanize(e)}；请确认该文件夹存在且有写入权限后重试。") from e
     try:
         _open_in_explorer(d)
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(400, f"无法打开输出文件夹：{humanize(e)}") from e
+        raise HTTPException(400, f"无法打开输出文件夹：{humanize(e)}；本次没有打开资源管理器。请手动打开输出目录查看结果。") from e
     return {"ok": True, "path": str(d)}
 
 
@@ -560,18 +569,18 @@ def scan_export(payload: dict):
     body = payload or {}
     files = body.get("files") or []
     if not files:
-        raise HTTPException(400, "没有可导出的文件")
+        raise HTTPException(400, "没有可导出的文件：本次没有生成清单。请先扫描目录或导入分件表后再导出。")
     if not isinstance(files, list):
-        raise HTTPException(400, "files 必须是数组")
+        raise HTTPException(400, "文件清单（files）必须是数组，本次没有生成清单。请重新扫描目录后再导出。")
     mode = str(body.get("mode") or "flow").strip().lower()
     if mode not in ("flow", "meta"):
-        raise HTTPException(400, "mode 只能是 flow（页流清单）或 meta（元数据）")
+        raise HTTPException(400, "清单模式（mode）只能是 flow（页流清单）或 meta（元数据），本次没有生成清单。请重新选择导出内容。")
 
     def _as_int(value) -> int:
         try:
             return int(value or 0)
         except (TypeError, ValueError) as e:
-            raise HTTPException(400, f"页数/大小必须是整数，收到：{value!r}") from e
+            raise HTTPException(400, f"页数/大小必须是整数（收到：{value!r}），本次没有生成清单。请检查清单里的页数与大小后重新导出。") from e
 
     filename = _safe_name(str(body.get("filename") or "页流清单.xlsx"))
     if not filename.lower().endswith(".xlsx"):
@@ -581,7 +590,7 @@ def scan_export(payload: dict):
         out = _tmp_path(filename)
         rows = body.get("rows")
         if rows is not None and not isinstance(rows, list):
-            raise HTTPException(400, "rows 必须是数组（分件表行）")
+            raise HTTPException(400, "分件表行（rows）必须是数组，本次没有生成清单。请重新导入分件表后再导出。")
         report.write_meta_xlsx(files, out, rows=rows, title="元数据")
         return _xlsx_response(out, filename)
 
@@ -589,7 +598,7 @@ def scan_export(payload: dict):
     acc = 0
     for f in files:
         if not isinstance(f, dict):
-            raise HTTPException(400, "files 的每一项必须是对象")
+            raise HTTPException(400, "文件清单的每一项必须是对象，本次没有生成清单。请重新扫描目录后再导出。")
         pages = _as_int(f.get("pages"))
         start = f.get("start")
         end = f.get("end")
@@ -672,7 +681,7 @@ def _scan_entries(
         fsmod.fill_pages_from_snapshot(files, snapshot)
         failed = [f["name"] for f in files if f["pages"] is None]
         if failed:
-            raise HTTPException(400, "文件损坏或计数期间发生变化，已隔离：" + "、".join(failed))
+            raise HTTPException(400, "文件损坏或计数期间发生变化，已隔离：" + "、".join(failed) + "；本次没有创建任务。请修复或删除这些文件后重新提交。")
     seen: dict[str, int] = {}
     entries: list[tuple[str, Path]] = []
     meta: dict[str, dict] = {}
@@ -738,8 +747,8 @@ async def create_task(request: Request):
     except MultiPartException:
         raise HTTPException(
             400,
-            "提交的文件清单过大：请减少单次提交的文件数量"
-            f"（单个表单字段上限 {_MAX_FORM_PART_SIZE // (1024 * 1024)} MiB）",
+            "提交的文件清单过大：本次没有创建任务。请减少单次提交的文件数量"
+            f"（单个表单字段上限 {_MAX_FORM_PART_SIZE // (1024 * 1024)} MiB）后重试。",
         ) from None
 
     return await run_in_threadpool(_create_task_sync, form)
@@ -809,11 +818,16 @@ def _create_task_sync(form: FormData) -> dict:
     saved, src_folder, file_meta = _scan_entries(
         src_folder, recursive, _parse_snapshot(snapshot), opts.get("page_policy", "legacy"))
     if opts.get("page_policy") == "volume_lazy":
+        from ..core.sheet import issue_text
         from ..pipeline import plan_split
         try:
             planned = plan_split(saved, opts, Path(opts.get("output_dir") or "."), 0, Path(src_folder))
             if not planned["resolved"]["ok"]:
-                raise ValueError("分件表校验阻塞：" + "；".join(planned["resolved"]["blocking_issues"]))
+                problems = [issue_text(x) for x in planned["resolved"]["blocking_issues"]]
+                raise ValueError(
+                    "分件表校验未通过，本次没有创建任务："
+                    + "；".join(problems)
+                    + "。请在分件表里修正这些行后重新提交。")
             opts["_declared_plan"] = planned["declared"]
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -828,14 +842,14 @@ def preview_task(payload: dict):
     body = payload or {}
     target = str(body.get("target") or "")
     if target not in TARGETS:
-        raise HTTPException(400, f"未知 target: {target}")
+        raise HTTPException(400, f"转换方向无法识别（收到的值：{target}）：本次没有生成预览。请在界面重新选择转换方向后重试。")
     opts = body.get("options") or {}
     if not isinstance(opts, dict):
-        raise HTTPException(400, "任务选项必须是 JSON 对象")
+        raise HTTPException(400, "任务选项必须是 JSON 对象：本次没有生成预览。请重新设置转换选项后重试。")
 
     src_folder = str(body.get("source_folder") or "").strip()
     if not src_folder:
-        raise HTTPException(400, "预览需要 source_folder（请先选择要处理的文件夹）")
+        raise HTTPException(400, "预览需要源文件夹（source_folder）：本次没有生成预览。请先选择要处理的文件夹后重试。")
     opts = dict(opts)
     opts.pop("_declared_plan", None)
     snapshot = _parse_snapshot(body.get("snapshot"))
@@ -854,7 +868,7 @@ def preview_task(payload: dict):
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     except OSError as e:
-        raise HTTPException(400, f"预览失败：{humanize(e)}") from e
+        raise HTTPException(400, f"预览失败：{humanize(e)}；本次没有生成预览。请确认源目录可读后重试。") from e
 
 
 @router.get("/tasks/{tid}/log")
@@ -862,7 +876,7 @@ def task_log(tid: str):
     """导出任务运行日志（纯文本，每行 ``时间 级别 消息``）。§3.6"""
     t = pipeline.tasks.get(tid)
     if not t:
-        raise HTTPException(404, "任务不存在")
+        raise HTTPException(404, "任务不存在：可能已被清理或列表已刷新，本次没有导出日志。请刷新任务列表后再试。")
     text = "\n".join(t.logs) + ("\n" if t.logs else "")
     return Response(
         content=text,
@@ -879,10 +893,10 @@ def _sheet_rows_of(body: dict) -> list:
     if rows is None:
         return []
     if not isinstance(rows, list):
-        raise HTTPException(400, "rows 必须是数组（每行一个对象）")
+        raise HTTPException(400, "分件表行（rows）必须是数组，每行一个对象，本次没有校验分件表。请重新导入分件表后重试。")
     for i, row in enumerate(rows, 1):
         if not isinstance(row, dict):
-            raise HTTPException(400, f"分件表第 {i} 行不是对象，请重新导入或填写分件表")
+            raise HTTPException(400, f"分件表第 {i} 行不是对象，本次没有校验分件表。请重新导入或填写分件表后重试。")
     return rows
 
 
@@ -892,7 +906,7 @@ def _sheet_total_of(body: dict) -> int:
     try:
         total = int(raw or 0)
     except (TypeError, ValueError):
-        raise HTTPException(400, f"total_pages 必须是数字，收到：{raw!r}") from None
+        raise HTTPException(400, f"总页数（total_pages）必须是数字（收到：{raw!r}），本次没有校验分件表。请重新导入或填写分件表后重试。") from None
     return max(0, total)
 
 
@@ -909,7 +923,7 @@ def sheet_validate(payload: dict):
     body = payload or {}
     volumes = body.get("volumes")
     if volumes is not None and not isinstance(volumes, list):
-        raise HTTPException(400, "volumes 必须是数组（[{name, pages}]）")
+        raise HTTPException(400, "案卷列表（volumes）必须是数组（[{name, pages}]），本次没有校验分件表。请重新扫描目录后重试。")
     from ..core.declared import enabled, derive_declared_volumes
     declared = None
     if enabled() and body.get("declared") is not None:
@@ -965,7 +979,7 @@ def sheet_export(payload: dict):
         sheetmod.write_sheet_xlsx(rows, out, total_pages=total, columns=columns)
     except Exception as e:  # noqa: BLE001
         out.unlink(missing_ok=True)
-        raise HTTPException(400, f"导出分件表失败：{humanize(e)}") from e
+        raise HTTPException(400, f"导出分件表失败：{humanize(e)}；本次没有生成文件。请检查分件表内容后重试。") from e
     return _xlsx_response(out, filename)
 
 
@@ -996,7 +1010,7 @@ def list_tasks():
 def get_task(tid: str):
     t = pipeline.tasks.get(tid)
     if not t:
-        raise HTTPException(404, "任务不存在")
+        raise HTTPException(404, _TASK_GONE)
     return t.summary(include_failures=True)
 
 
@@ -1045,7 +1059,7 @@ def export_task(tid: str):
 
     t = pipeline.tasks.get(tid)
     if not t:
-        raise HTTPException(404, "任务不存在")
+        raise HTTPException(404, _TASK_GONE)
     rows = [
         {
             "name": fs.name,
@@ -1054,6 +1068,8 @@ def export_task(tid: str):
             "size": _file_size(t, fs),
             "status": _STATUS_CN.get(fs.status, fs.status),
             "outputs": [o["name"] for o in fs.outputs],
+            "error": fs.error,
+            "hint": fs.hint,
         }
         for fs in t.files
     ]
@@ -1070,9 +1086,9 @@ def export_volume_failures(tid: str):
 
     t = pipeline.tasks.get(tid)
     if not t:
-        raise HTTPException(404, "任务不存在")
+        raise HTTPException(404, _TASK_GONE)
     if not t.volume_failures:
-        raise HTTPException(400, "本任务没有失败卷，无需导出失败汇总")
+        raise HTTPException(400, "本任务没有失败卷，本次没有生成汇总文件。请直接查看任务详情里的逐件状态。")
     filename = _safe_name(f"{tid}_失败卷汇总.xlsx")
     out = _tmp_path(filename)
     report.write_volume_failures_xlsx(t.volume_failures, out)
@@ -1082,7 +1098,7 @@ def export_volume_failures(tid: str):
 @router.post("/tasks/{tid}/cancel")
 def cancel_task(tid: str):
     if not pipeline.cancel(tid):
-        raise HTTPException(404, "任务不存在")
+        raise HTTPException(404, _TASK_GONE)
     return {"ok": True}
 
 
@@ -1094,7 +1110,7 @@ def delete_task(tid: str, delete_files: bool = False):
     except ValueError as e:
         raise HTTPException(409, str(e)) from e
     if not ok:
-        raise HTTPException(404, "任务不存在")
+        raise HTTPException(404, _TASK_GONE)
     return {"ok": True, "removed": [tid], "delete_files": delete_files}
 
 
@@ -1110,12 +1126,12 @@ def purge_tasks(payload: dict | None = None):
 def _find_output(tid: str, name: str | None):
     t = pipeline.tasks.get(tid)
     if not t:
-        raise HTTPException(404, "任务不存在")
+        raise HTTPException(404, _TASK_GONE)
     for f in t.files:
         for o in f.outputs:
             if name is None or o["name"] == name:
                 return t, f, o
-    raise HTTPException(404, "未找到输出文件")
+    raise HTTPException(404, f"任务 {tid} 里没有这个输出文件（{name or '未指定文件名'}）：可能已被清理，本次没有取到文件。请在任务详情重新选择输出后重试。")
 
 
 def _gc_tmp_zips(max_age_seconds: float = 24 * 3600) -> None:
@@ -1145,10 +1161,10 @@ def download_all(tid: str):
 
     t = pipeline.tasks.get(tid)
     if not t:
-        raise HTTPException(404, "任务不存在")
+        raise HTTPException(404, _TASK_GONE)
     paths = [Path(o["path"]) for f in t.files for o in f.outputs if Path(o["path"]).exists()]
     if not paths:
-        raise HTTPException(404, "没有可下载的输出")
+        raise HTTPException(404, "这个任务还没有生成可下载的输出：本次没有打包。请等任务跑完或先查看任务详情的逐件状态。")
     # 分件合并按案卷分目录、逐页出图按源文件分文件夹：打包时保留相对路径，避免同名互相覆盖
     root = Path(t.out_dir) if t.out_dir else paths[0].parent
     _gc_tmp_zips()
@@ -1171,7 +1187,7 @@ def download(tid: str, name: str):
     _t, _f, o = _find_output(tid, name)
     p = Path(o["path"])
     if not p.exists():
-        raise HTTPException(404, "文件已被清理")
+        raise HTTPException(404, "文件已被清理：可能被手动删除或输出目录被移动，本次没有下载到文件。请重新运行任务生成该输出。")
     # 产物名可能带目录前缀（``<原名>/p001.png``）：下载文件名只取最后一段
     return FileResponse(p, filename=Path(o["path"]).name)
 
@@ -1180,7 +1196,7 @@ def download(tid: str, name: str):
 def boxes(tid: str, file: str, page: int = 0):
     t = pipeline.tasks.get(tid)
     if not t:
-        raise HTTPException(404, "任务不存在")
+        raise HTTPException(404, _TASK_GONE)
     items = [b for b in t.boxes.get(file, []) if b.get("page") == page]
     if not items:
         # 批量路径的高亮框已落盘为 <产物目录>/_boxes/<产物名>.json（不驻留内存），按需读回
@@ -1207,7 +1223,7 @@ def preview(tid: str, file: str | None = None, page: int = 0, dpi: int = 120):
     t, _f, o = _find_output(tid, file)
     p = Path(o["path"])
     if not p.exists():
-        raise HTTPException(404, "文件已被清理")
+        raise HTTPException(404, "文件已被清理：可能被手动删除或输出目录被移动，本次没有下载到文件。请重新运行任务生成该输出。")
     try:
         if o["kind"] == "pdf":
             doc = fitz.open(str(p))
@@ -1223,8 +1239,8 @@ def preview(tid: str, file: str | None = None, page: int = 0, dpi: int = 120):
             buf = io.BytesIO()
             img.save(buf, "PNG")
             return Response(buf.getvalue(), media_type="image/png")
-        raise HTTPException(400, f"该输出类型不支持预览：{o['kind']}（可下载后查看）")
+        raise HTTPException(400, f"该输出类型（{o['kind']}）不支持在软件内预览，本次没有显示图像。请下载后在系统中查看。")
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001 - 文件被占用/损坏：给中文可操作提示
-        raise HTTPException(500, f"预览失败：{humanize(e)}") from e
+        raise HTTPException(500, f"预览失败：{humanize(e)}；本次没有显示图像。请确认文件未被占用，或下载后用系统查看。") from e

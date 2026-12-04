@@ -135,7 +135,10 @@ def pick_wheel(
     if version:
         pool = [c for c in pool if c.version == version] or pool
     if not pool:
-        raise DownloadError("索引里没有可用 wheel")
+        raise DownloadError(
+            "镜像索引里没有适配本机的安装包（wheel）：本次没有开始下载。"
+            "请确认网络可用后重试，或在引擎页改用「从本地文件安装」。"
+        )
     pool.sort(key=lambda c: _vkey(c.version), reverse=True)
     return pool[0]
 
@@ -175,14 +178,20 @@ def download_file(
             break
         except Exception as exc:  # noqa: BLE001
             if attempt >= retries:
-                raise DownloadError(f"下载失败（{attempt} 次）：{url} → {exc}") from exc
+                raise DownloadError(
+                    f"安装包下载失败（已重试 {attempt} 次）：{url} → {exc}；本次没有装好。"
+                    f"请检查网络或换用其它镜像后重试。"
+                ) from exc
             time.sleep(1.2 * attempt)
 
     if sha256:
         got = sha256_file(part)
         if got.lower() != sha256.lower():
             part.unlink(missing_ok=True)
-            raise DownloadError(f"sha256 不匹配：{got[:12]}… != {sha256[:12]}…（已删除半包）")
+            raise DownloadError(
+                f"安装包校验失败（文件指纹不一致：{got[:12]}… ≠ {sha256[:12]}…）："
+                f"已删除下载到一半的文件，本次没有安装。请重试或换用其它镜像。"
+            )
     shutil.move(str(part), dest)
     return dest
 
@@ -216,7 +225,10 @@ def install(
     """下载（或使用本地 wheel）→ 解包 → 原子换装 → 刷新 manifest。返回安装摘要。"""
     pack_dir = Path(pack_dir)
     if not (pack_dir / "manifest.json").is_file():
-        raise DownloadError(f"{pack_dir} 不是引擎包（缺 manifest.json）")
+        raise DownloadError(
+            f"{pack_dir} 不是引擎包（缺 manifest.json）：本次没有安装。"
+            f"请重新安装软件以恢复内置引擎包。"
+        )
 
     order = mirrors or DEFAULT_ORDER
     env_mirror = os.environ.get("OV_PACK_MIRROR")
@@ -251,7 +263,10 @@ def install(
                 errors.append(f"{mirror}: {exc}")
                 continue
         if chosen is None:
-            raise DownloadError("所有镜像都拿不到索引：\n" + "\n".join(errors))
+            raise DownloadError(
+                f"所有镜像都拿不到索引（已试 {len(errors)} 个镜像，例如：{errors[0][:80]}）："
+                f"本次没有下载安装包。请检查网络后重试，或换用其它镜像。"
+            )
 
         dest = dl_dir / chosen.filename
         if dest.is_file() and chosen.sha256 and sha256_file(dest) == chosen.sha256.lower():

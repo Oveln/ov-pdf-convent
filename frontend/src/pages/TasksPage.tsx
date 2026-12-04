@@ -9,7 +9,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 
-import { errText } from '@/components/archive/format'
+import { stepFailed } from '@/lib/errors'
 import { DenseTable, type DenseCol } from '@/components/dense/DenseTable'
 import { EmptyHint } from '@/components/dense/EmptyHint'
 import { ProgressCell } from '@/components/dense/ProgressCell'
@@ -139,7 +139,7 @@ export function TasksPage({
     try {
       await api.cancel(id)
     } catch (e) {
-      toast.error(`停止失败：${errText(e)}`)
+      toast.error(stepFailed(`任务 ${id}`, '停止', e))
     }
   }
 
@@ -151,7 +151,7 @@ export function TasksPage({
       if (selectedId === id) setSelectedId(null)
       toast.success('已从列表移除（输出文件保留）')
     } catch (e) {
-      toast.error(`移除失败：${errText(e)}`)
+      toast.error(stepFailed(`任务 ${id}`, '从列表移除', e))
     }
   }
 
@@ -159,7 +159,7 @@ export function TasksPage({
     try {
       await api.openFolder(id)
     } catch {
-      toast.error('打开输出文件夹失败')
+      toast.error('没有打开输出文件夹：请确认输出目录仍存在（可能被移动或已清理）后重试。')
     }
   }
 
@@ -168,7 +168,7 @@ export function TasksPage({
       await api.exportTask(id)
       toast.success('已导出任务清单')
     } catch (e) {
-      toast.error(`导出失败：${errText(e)}`)
+      toast.error(stepFailed('任务清单', '导出', e))
     }
   }
 
@@ -184,7 +184,7 @@ export function TasksPage({
       URL.revokeObjectURL(url)
       toast.success('已导出运行日志')
     } catch (e) {
-      toast.error(`导出日志失败：${errText(e)}`)
+      toast.error(stepFailed('运行日志', '导出', e))
     }
   }
 
@@ -198,7 +198,7 @@ export function TasksPage({
       setSelectedId(null)
       toast.success(`已清理 ${r.count} 条已结束记录${purgeFiles ? '（含输出文件）' : ''}`)
     } catch (e) {
-      toast.error(`清理失败：${errText(e)}`)
+      toast.error(stepFailed('已结束的任务', '清理', e))
     } finally {
       setBusy(false)
     }
@@ -394,6 +394,16 @@ export function TasksPage({
                       原因：{t.error || t.files.find((f) => f.error)?.error}
                     </span>
                   )}
+                  {(() => {
+                    // 第二行小字：后端给的「下一步建议」（可选），没有就不占位
+                    const hint = t.hint || t.files.find((f) => f.error && f.hint)?.hint
+                    if (!hint) return null
+                    return (
+                      <span className="text-muted-foreground truncate text-[10px]" title={hint}>
+                        下一步：{hint}
+                      </span>
+                    )
+                  })()}
                 </div>
               </td>
               <td>

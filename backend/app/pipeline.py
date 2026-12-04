@@ -74,13 +74,19 @@ def _volume_failure(
     stage: str = "count",
     affected_item_ids: list[str] | None = None,
     files: list[str] | None = None,
+    hint: str | None = None,
 ) -> dict:
-    """一条失败卷记录：对外字段固定，前端/失败汇总/日志共用同一份结构。"""
+    """一条失败卷记录：对外字段固定，前端/失败汇总/日志共用同一份结构。
+
+    ``hint`` 是给用户看的「下一步」（可选）：前端有它就在原因下面显示一行小字，
+    失败汇总导出到「处理建议」列。``reason`` 保持「对象 + 发生了什么 + 影响」。
+    """
     ids = [str(x) for x in (affected_item_ids or [])]
     return {
         "volume_id": int(volume_id),
         "volume": str(volume or f"卷{volume_id}"),
         "reason": str(reason or "未知原因"),
+        "hint": str(hint if hint is not None else _VOLUME_KIND_ADVICE.get(kind, "")),
         "kind": kind,
         "declared_pages": declared_pages,
         "actual_pages": actual_pages,
@@ -107,6 +113,7 @@ def _file_evt(t: Task, fs: "FileState") -> dict:
         "outputs": [o["name"] for o in fs.outputs],
         "stage_ms": {k: round(v, 1) for k, v in fs.stage_ms.items()},
         "error": fs.error,
+        "hint": fs.hint,
     }
 
 
@@ -185,7 +192,11 @@ _FORMATS_BY_TARGET: dict[str, tuple[str, ...]] = {
 
 
 def _opt_int(options: dict, key: str, label: str, lo: int, hi: int) -> None:
-    """校验整型选项：非数字 / 超范围都转成中文 ValueError（路由层 → 400）。"""
+    """校验整型选项：非数字 / 超范围都转成中文 ValueError（路由层 → 400）。
+
+    文案只写「对象 + 收到什么 + 允许范围」；「本次没有创建任务 + 怎么改」由
+    路由层的 ``_task_options_error_detail`` 统一补，同一原因不重复说两遍。
+    """
     if key not in options or options[key] is None:
         return
     raw = options[key]
@@ -194,9 +205,9 @@ def _opt_int(options: dict, key: str, label: str, lo: int, hi: int) -> None:
     try:
         val = int(raw)
     except (TypeError, ValueError):
-        raise ValueError(f"{label} 必须是数字，收到：{raw!r}") from None
+        raise ValueError(f"{label} 必须是 {lo}–{hi} 之间的数字（收到：{raw!r}）") from None
     if val < lo or val > hi:
-        raise ValueError(f"{label} 应在 {lo}–{hi} 之间，收到：{val}")
+        raise ValueError(f"{label} 应在 {lo}–{hi} 之间（收到：{val}）")
 
 
 def validate_options(target: str, options: dict) -> dict:
@@ -227,11 +238,11 @@ def validate_options(target: str, options: dict) -> dict:
 
     if "layout" in opts and opts["layout"] is not None:
         if str(opts["layout"]) not in ("by_volume", "flat"):
-            raise ValueError("布局只能是按案卷或平铺")
+            raise ValueError(f"布局只能是按案卷或平铺（收到：{opts['layout']!r}）")
 
     if "page_sep" in opts and opts["page_sep"] is not None:
         if not isinstance(opts["page_sep"], str) or not opts["page_sep"].strip():
-            raise ValueError("终止页号分隔符不能为空（默认是 -）")
+            raise ValueError("终止页号分隔符不能为空（默认用 - 分隔起止页）")
 
     if "name_pattern" in opts and opts["name_pattern"] is not None:
         pattern = opts["name_pattern"]
@@ -246,7 +257,7 @@ def validate_options(target: str, options: dict) -> dict:
             raise ValueError("分件表的行列表必须是数组（每行一个对象）")
         for i, row in enumerate(rows, 1):
             if not isinstance(row, dict):
-                raise ValueError(f"分件表第 {i} 行不是对象，请重新导入或填写分件表")
+                raise ValueError(f"分件表第 {i} 行不是对象，应是一行分件记录")
 
     if "columns" in opts and opts["columns"] is not None:
         cols = opts["columns"]
@@ -262,7 +273,7 @@ def validate_options(target: str, options: dict) -> dict:
             if key not in cols or cols[key] is None:
                 continue
             if isinstance(cols[key], bool):
-                raise ValueError(f"分件表{label}必须是数字（0 表示自动识别）")
+                raise ValueError(f"分件表{label}必须是数字（0 表示自动识别），收到：{cols[key]!r}")
             try:
                 int(cols[key])
             except (TypeError, ValueError):
@@ -280,7 +291,7 @@ def validate_options(target: str, options: dict) -> dict:
         if not isinstance(out, str):
             raise ValueError("输出目录必须是路径文本")
         if out.strip() and any(ch in out for ch in "\x00"):
-            raise ValueError("输出目录包含非法字符，请重新选择")
+            raise ValueError("输出目录包含无法识别的字符（如 \\x00）")
 
     return opts
 
@@ -899,6 +910,7 @@ class FileState:
     stage_ms: dict = field(default_factory=_StageMs)
     outputs: list = field(default_factory=list)  # {name, path, kind}
     error: str = ""
+    hint: str = ""  # 失败时的「下一步」建议（可选；前端在 error 下显示第二行小字）
     size: int = 0  # 源文件字节数（create_task 由任务快照传入，规划/复核不再读盘）
     page_basis: str = "measured"
     rel: str = ""  # 源相对目录（与 Task.rel 同源，随文件状态走，便于逐文件呈现）
@@ -916,6 +928,7 @@ class Task:
     created: float = field(default_factory=time.time)
     finished: float = 0.0
     error: str = ""
+    hint: str = ""  # 任务级失败时的「下一步」建议（可选；error 仍是字符串，兼容旧前端）
     cancelled: bool = False
     boxes: dict = field(default_factory=dict)  # filename -> [{page,x0..y1,text,score}]
     stems: dict = field(default_factory=dict)  # filename -> 输出去重 stem
@@ -949,6 +962,7 @@ class Task:
                     "outputs": [o["name"] for o in f.outputs],
                     "stage_ms": {k: round(v, 1) for k, v in f.stage_ms.items()},
                     "error": f.error,
+                    "hint": f.hint,
                 }
                 for f in self.files
             ],
@@ -957,6 +971,7 @@ class Task:
             "created": self.created,
             "finished": self.finished,
             "error": self.error,
+            "hint": self.hint,
             "out_dir": self.out_dir,
             "archive": self.archive,
             "logs": len(self.logs),  # 只给条数，完整日志走 /api/tasks/{tid}/log
@@ -1178,6 +1193,8 @@ class Pipeline:
         except BaseException as e:  # noqa: BLE001 - CancelledError 等
             exc = e
         t.error = humanize(exc) if exc is not None else (t.error or "任务异常结束")
+        if exc is not None and not t.hint:
+            t.hint = "按上面的原因修正后重新提交任务；反复失败请在任务队列导出日志并发给技术支持。"
         _log(t, "error", f"任务异常：{t.error}")
         if t.status in _ACTIVE:
             t.status = "cancelled" if t.cancelled else "error"
@@ -1263,6 +1280,7 @@ class Pipeline:
                 t.status = "error"
         except Exception as e:  # noqa: BLE001 - 任何异常都必须落到任务状态里
             t.error = humanize(e)
+            t.hint = "按上面的原因修正后重新提交任务；反复失败请在任务队列导出日志并发给技术支持。"
             _log(t, "error", f"任务异常：{t.error}")
             t.status = "cancelled" if t.cancelled else "error"
         finally:
@@ -1300,10 +1318,12 @@ class Pipeline:
                 first = bad[0]
                 reason = first.error or "未知原因"
                 t.error = (
-                    f"{len(bad)} 个文件处理失败：{first.name} {reason}；详情见运行日志"
+                    f"{len(bad)} 个文件处理失败：{first.name} {reason}；详情见运行日志。"
                 )
+                t.hint = "按失败原因修复这些文件后重新提交任务；其余失败件见任务详情。"
             else:
-                t.error = "任务失败：没有生成任何输出文件；详情见运行日志"
+                t.error = "任务失败：没有生成任何输出文件；详情见运行日志。"
+                t.hint = "请检查源目录与输出目录后重试；详情见任务日志。"
         if t.volume_failures:
             if t.status == "done":
                 t.status = "error"  # 卷级失败不能被全部件的 done 掩盖
@@ -1311,8 +1331,10 @@ class Pipeline:
             vols = "、".join(str(v.get("volume") or v.get("volume_id")) for v in t.volume_failures[:5])
             if len(t.volume_failures) > 5:
                 vols += "…"
-            note = f"{len(t.volume_failures)} 卷失败：{vols}；失败卷未写任何产物，详见失败卷汇总"
+            note = f"{len(t.volume_failures)} 卷失败：{vols}；失败卷未写任何产物，详见失败卷汇总。"
             t.error = f"{t.error}；{note}" if t.error else note
+            if not t.hint:
+                t.hint = "打开失败卷汇总，按「处理建议」列修复后重做这些卷。"
             _log(t, "error", note)
             self._write_volume_failure_report(t)
         _log(t, "info", f"任务结束：{t.status}（完成 {done} 跳过 {skipped} 共 {len(t.files)}）")
@@ -1333,7 +1355,10 @@ class Pipeline:
         try:
             report.write_volume_failures_xlsx(t.volume_failures, out)
         except Exception as e:  # noqa: BLE001 - 汇总失败不能静默
-            msg = f"失败卷汇总写出失败：{humanize(e)}；失败卷明细仍可在任务详情查看"
+            msg = (
+                f"失败卷汇总写出失败：{humanize(e)}；本次没有生成汇总文件。"
+                f"失败卷明细仍可在任务详情查看。"
+            )
             _log(t, "error", msg)
             t.error = f"{t.error}；{msg}" if t.error else msg
         else:
@@ -1859,13 +1884,14 @@ class Pipeline:
 
         rows_raw = load_sheet_rows(opts)
         if not rows_raw:
-            raise ValueError("分件表为空：请先导入或填写分件表")
+            raise ValueError("分件表为空：本次没有合并任何案卷。请先导入或填写分件表后重新提交。")
         root = Path(t.source_folder).resolve() if t.source_folder else None
         if root is None:
-            raise ValueError("按卷执行需要源文件夹：请从扫描目录提交任务")
+            raise ValueError("任务缺少源文件夹：按卷合并需要从扫描目录提交，本次没有处理任何文件。"
+                             "请回分件页重新选择源目录后提交。")
         entries = [(f.name, Path(t.paths[f.name])) for f in t.files if f.name in t.paths]
         if not entries:
-            raise ValueError("任务没有可处理的扫描件")
+            raise ValueError("任务里没有可处理的扫描件：本次没有合并任何案卷。请重新扫描目录后提交。")
 
         # 介质探测：源和输出都探测，任一未知/机械盘都走保守单读者。
         from .core import storage as storage_mod
@@ -1899,19 +1925,27 @@ class Pipeline:
 
         declared = _declared_for(entries, root, opts)
         if declared is None:
-            raise ValueError("按卷执行需要有效的分件表声明页数：请重新扫描目录")
+            raise ValueError("分件表缺少可用的声明页数：本次没有合并任何案卷。请重新扫描目录、"
+                             "让分件表带上每卷页数后重新提交。")
         if not declared.get("ok"):
-            raise ValueError("分件表声明阻塞：" + "；".join(declared.get("blocked") or []))
+            raise ValueError("分件表声明有误，本次没有合并任何案卷："
+                             + "；".join(declared.get("blocked") or [])
+                             + "。请按上面的原因修正分件表后重新提交。")
 
         planned = plan_split(entries, opts, out_dir, 0, root, counts=None, declared=declared)
         if not planned["resolved"]["ok"]:
-            raise ValueError("分件表与案卷目录对不上：" + "；".join(
-                planned["resolved"].get("blocking_issues") or ["分件表校验未通过"]
-            ))
+            from .core.sheet import issue_text
+
+            raise ValueError("分件表与案卷目录对不上，本次没有合并任何案卷："
+                             + "；".join(issue_text(x) for x in
+                                        (planned["resolved"].get("blocking_issues")
+                                         or ["分件表校验未通过"]))
+                             + "。请核对目录与分件表后重新提交。")
         rows, groups = planned["rows"], planned["groups"]
         volume_plan = planned["volume_plan"]
         if volume_plan is None:
-            raise ValueError("按卷执行需要案卷目录结构")
+            raise ValueError("分件表里没有案卷目录结构：本次没有合并任何案卷。"
+                             "请选择按案卷布局、并在源目录下按卷建子目录后重新提交。")
 
         rows_by_volume: dict[str, list[tuple[int, object, dict]]] = {}
         for idx, (row, group) in enumerate(zip(rows, groups)):
@@ -1962,6 +1996,7 @@ class Pipeline:
                 if fs.status not in _SKIP_OK:
                     fs.status = "error"
                     fs.error = reason
+                    fs.hint = _VOLUME_KIND_ADVICE.get(kind, "")
             failure = _volume_failure(
                 entry["volume_id"], entry["volume"], reason, kind,
                 declared_pages=entry["declared_pages"], actual_pages=entry.get("actual_pages"),
@@ -1994,24 +2029,31 @@ class Pipeline:
             t.volumes.append(entry)
 
             if stream is None:
-                fail(entry, "binding", f"分件表案卷「{name}」在磁盘上没有对应目录",
+                fail(entry, "binding",
+                     f"案卷「{name}」：磁盘上没有对应目录，本卷没有合并。"
+                     f"请确认目录名与分件表案卷号一致后重做该卷。",
                      item_ids=item_ids)
                 continue
             files = [Path(p).name for _n, p in stream.entries]
             before, err = self._volume_source_state(stream)
             if err:
-                fail(entry, "corrupt", f"本卷源文件无法读取：{err}", item_ids=item_ids, files=files)
+                fail(entry, "corrupt",
+                     f"本卷源文件无法读取：{err}；本卷没有合并。"
+                     f"请检查这些文件能否正常打开后重做该卷。",
+                     item_ids=item_ids, files=files)
                 continue
             counts, actual, problem = self._count_volume_pages(stream, before)
             if problem:
                 kind, reason = problem
-                fail(entry, kind, f"本卷计数失败：{reason}", item_ids=item_ids, files=files)
+                fail(entry, kind, f"本卷计数失败：{reason}；本卷没有合并。请按上面的原因处理后重做该卷。",
+                     item_ids=item_ids, files=files)
                 continue
             entry["actual_pages"] = actual
             if actual != declared_pages:
                 kind = "short" if actual < declared_pages else "extra"
-                reason = (f"案卷「{name}」声明 {declared_pages} 页，实测 {actual} 页"
-                          f"（{'少' if actual < declared_pages else '多'} {abs(actual - declared_pages)} 页）")
+                reason = (f"案卷「{name}」：声明 {declared_pages} 页，实测 {actual} 页，"
+                          f"{'少' if actual < declared_pages else '多'} {abs(actual - declared_pages)} 页；"
+                          f"该卷没有生成卷 PDF。")
                 fail(entry, kind, reason, actual=actual, item_ids=item_ids, files=files)
                 continue
 
@@ -2022,7 +2064,8 @@ class Pipeline:
                 gs, ge = int(row.start or 0), int(row.end or 0)
                 if gs < 1 or ge < gs or ge > actual:
                     fail(entry, "binding",
-                         f"件「{fs.name}」页号 {gs}-{ge} 超出本卷实测 {actual} 页",
+                         f"件「{fs.name}」：页号 {gs}-{ge} 超出本卷实测 {actual} 页，本卷没有合并。"
+                         f"请核对分件表页号后重做该卷。",
                          actual=actual, stage="plan", item_ids=item_ids, files=files)
                     jobs = []
                     break
@@ -2072,7 +2115,9 @@ class Pipeline:
                                 reader=cursor,
                             ))
                 except Exception as e:  # noqa: BLE001 - 卷级执行异常不能拖垮其它卷
-                    fail(entry, "execution_error", f"本卷执行失败：{humanize(e)}",
+                    fail(entry, "execution_error",
+                         f"本卷执行失败：{humanize(e)}；本卷件级产物可能不完整。"
+                         f"请查看日志修正后重做该卷。",
                          actual=actual, stage="items", item_ids=item_ids, files=files)
                     continue
             else:
@@ -2091,7 +2136,9 @@ class Pipeline:
                     for fu in futures:
                         results.append(fu.result())
                 except Exception as e:  # noqa: BLE001 - 卷级执行异常不能拖垮其它卷
-                    fail(entry, "execution_error", f"本卷执行失败：{humanize(e)}",
+                    fail(entry, "execution_error",
+                         f"本卷执行失败：{humanize(e)}；本卷件级产物可能不完整。"
+                         f"请查看日志修正后重做该卷。",
                          actual=actual, stage="items", item_ids=item_ids, files=files)
                     continue
                 finally:
@@ -2107,7 +2154,8 @@ class Pipeline:
                 first = bad[0]
                 fs = t.files[int(first.get("idx", 0))]
                 fail(entry, "execution_error",
-                     f"本卷 {len(bad)} 件失败：{fs.name} {fs.error or '产出失败'}",
+                     f"本卷 {len(bad)} 件失败：{fs.name} {fs.error or '产出失败'}；"
+                     f"该卷没有生成卷 PDF。请先修复这些件后重做该卷。",
                      actual=actual, stage="items", item_ids=item_ids, files=files)
                 continue
 
@@ -2139,7 +2187,8 @@ class Pipeline:
                             _log(t, "info", f"案卷合并 {name}（{len(items)} 件）→ {target.name}")
                         except Exception as e:  # noqa: BLE001
                             fail(entry, "execution_error",
-                                 f"案卷合并失败：{humanize(e)}；本卷件级产物已保留",
+                                 f"案卷合并失败：{humanize(e)}；本卷件级 PDF 已保留，卷 PDF 没有生成。"
+                                 f"请检查输出盘空间与文件占用后重做该卷。",
                                  actual=actual, stage="merge", item_ids=item_ids, files=files)
                             continue
 
@@ -2157,7 +2206,8 @@ class Pipeline:
                     _log(t, "info", f"元数据 {name} → {sub.name}/_元数据.xlsx")
                 except Exception as e:  # noqa: BLE001
                     fail(entry, "execution_error",
-                         f"元数据导出失败：{humanize(e)}", actual=actual,
+                         f"元数据导出失败：{humanize(e)}；本卷件级产物已保留，_元数据.xlsx 没有生成。"
+                         f"请确认输出盘可写后重做该卷。", actual=actual,
                          stage="meta", item_ids=item_ids, files=files)
                     continue
 
@@ -2182,8 +2232,10 @@ class Pipeline:
                 )
                 _log(t, "info", "目录导出完成：_卷内目录.xlsx / _分件清单.xlsx")
             except Exception as e:  # noqa: BLE001
-                reason = f"目录导出失败：{humanize(e)}；件级产物已保留"
+                reason = (f"目录导出失败：{humanize(e)}；件级产物已保留，"
+                          f"_卷内目录.xlsx 与 _分件清单.xlsx 没有生成。请确认输出盘可写后重新导出。")
                 t.error = reason
+                t.hint = "输出盘可写后，在任务队列重新导出目录；件级结果不受影响。"
                 _log(t, "error", reason)
                 t.volume_failures.append(_volume_failure(
                     0, "任务级输出", reason, "execution_error", stage="catalog",

@@ -49,7 +49,10 @@ def target_dir(pack_id: str, refresh: bool = True) -> Path:
         None,
     )
     if src is None and not (user / "manifest.json").is_file():
-        raise FileNotFoundError(f"没有引擎包 {pack_id}（连内置骨架都没有）")
+        raise FileNotFoundError(
+            f"没有引擎包 {pack_id}（连内置骨架都没有）：本次没有准备安装目录。"
+            f"请确认软件安装完整后重新安装软件。"
+        )
     user.mkdir(parents=True, exist_ok=True)
     if src is not None and refresh:
         for name in ("manifest.json", "adapter.py"):
@@ -112,8 +115,13 @@ def start(
 
             reset_cache()
         except Exception as exc:  # noqa: BLE001
-            job.update(state="failed", error=f"{type(exc).__name__}: {exc}", msg="安装失败")
-            _log(job, "error", job["error"])
+            job.update(
+                state="failed",
+                error=f"引擎包 {pack_id} 安装失败：{exc}；本次没有装好，识别仍用原来的引擎。"
+                      f"请检查网络与磁盘空间后重试。",
+                msg="安装失败",
+            )
+            _log(job, "error", f"{type(exc).__name__}: {exc}")
         finally:
             job["finished"] = time.time()
             _publish({"job": job["id"], "state": job["state"], "pct": job["pct"], "msg": job["msg"]})

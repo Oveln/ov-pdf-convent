@@ -4,6 +4,7 @@ import { ChevronRight, RotateCcw } from 'lucide-react'
 import { toast } from 'sonner'
 
 import { api } from '@/lib/api'
+import { friendlyError } from '@/lib/errors'
 
 import {
   PREF,
@@ -149,7 +150,7 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
       .catch((e) => {
         if (!alive) return
         setWorkersLoadError(true)
-        toast.error(`读取并行线程数失败：${e instanceof Error ? e.message : '未知错误'}（可在本页重试读取）`)
+        toast.error(`并行线程数：读取没有完成，本次显示的是默认值。${friendlyError(e)}可在本页重试读取。`)
       })
       .finally(() => {
         if (alive) setWorkersLoading(false)
@@ -229,7 +230,7 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
       })
       .catch((e) => {
         setWorkersState('error')
-        toast.error(`保存失败：${e instanceof Error ? e.message : '未知错误'}（输入已保留，可修改后失焦重试或点「重试」）`)
+        toast.error(`并行线程数：保存没有完成，输入已保留。${friendlyError(e)}请修改后失焦重试，或点「重试」。`)
       })
   }
 
@@ -376,7 +377,7 @@ export function SettingsPage({ tasksRunning = false }: SettingsPageProps) {
                     if (!Number.isFinite(n) || n < 1 || n > 16) {
                       setWorkers(savedWorkers ?? '') // 非法值不留在框里，回退到已知值
                       setWorkersState('error')
-                      toast.error('并行线程数应在 1–16 之间，已恢复原值')
+                      toast.error('并行线程数应在 1–16 之间：本次没有保存，已恢复原值。请填写这个范围内的整数后重试。')
                       return
                     }
                     if (String(n) === savedWorkers) return // 没变化不重复提交

@@ -71,6 +71,25 @@ BLOCKING_CODES: frozenset[str] = frozenset({
 #: 提示项：纯元数据问题（如 ``empty_title``），不影响 ``ok``，只在行内提示。
 ADVISORY_CODES: frozenset[str] = frozenset(ISSUE_CODES) - BLOCKING_CODES
 
+#: 问题码 → 给用户看的中文（问题码本身是接口约定，不能直接出现在报错文案里）。
+ISSUE_TEXT: dict[str, str] = {
+    ISSUE_START_LT_1: "起始页小于 1",
+    ISSUE_START_GT_TOTAL: "起始页超出总页数",
+    ISSUE_END_LT_START: "终止页小于起始页",
+    ISSUE_END_GT_TOTAL: "终止页超出总页数",
+    ISSUE_OVERLAP: "页号与其它件重叠",
+    ISSUE_DUP_FILE_NO: "文件级档号重复",
+    ISSUE_EMPTY_TITLE: "题名为空",
+    ISSUE_PAGE_SPEC_UNPARSED: "页号无法解析",
+    ISSUE_VOLUME_PAGE_OUT: "页号超出本卷实际页数",
+}
+
+
+def issue_text(item: str) -> str:
+    """把问题码翻成中文；已经是中文的原因（如绑定失败）原样返回。"""
+    text = ISSUE_TEXT.get(str(item))
+    return text or str(item)
+
 #: 分件表列顺序（xlsx 无表头时按 A–E 位置映射）
 POSITIONAL_FIELDS: tuple[str, ...] = ("volume_no", "file_no", "page_spec", "title", "extra")
 
@@ -606,7 +625,7 @@ def resolve_rows(
 
     want = str(mode or MODE_AUTO).strip().lower()
     if want not in (MODE_AUTO, MODE_GLOBAL, MODE_VOLUME):
-        raise ValueError(f"mode 只能是 auto/global/volume，收到：{mode!r}")
+        raise ValueError(f"分页模式只能是 auto（自动）/global（全库）/volume（按卷），收到：{mode!r}")
     resolved_mode = _detect_mode(starts) if want == MODE_AUTO else want
 
     volume_spans = _normalize_volume_spans(volumes)
@@ -756,16 +775,18 @@ def resolve_rows(
     )
     warnings: list[str] = []
     if rows and total <= 0:
-        warnings.append("未加载页流（总页数为 0），无法校验页号是否对齐")
+        warnings.append("未加载页流（总页数为 0），无法校验页号是否对齐；请先扫描目录再校验。")
     for v in volumes_out:
         if v.get("missing"):
             warnings.append(
-                f"案卷 {v['name']} 在根目录下没有同名目录（表里 {v['rows']} 行）"
+                f"案卷 {v['name']} 在根目录下没有同名目录（表里 {v['rows']} 行），"
+                f"该卷不会参与切片；请让目录名与案卷级档号一致。"
             )
         elif v.get("used") and not v.get("ok"):
             warnings.append(
-                f"案卷 {v['name']} 目录只有 {v['actual_pages']} 页，"
-                f"分件表引用到第 {v['required_pages']} 页"
+                f"案卷 {v['name']}：声明 {v['required_pages']} 页，实测 {v['actual_pages']} 页，"
+                f"差 {int(v['required_pages']) - int(v['actual_pages'])} 页；该卷不能合并。"
+                f"请补扫缺页或修正分件表页号。"
             )
     return {
         "rows": [{**row.to_dict(), **({"advisory": "待实测"} if pending_basis else {})} for row in rows],
@@ -950,7 +971,7 @@ def read_sheet_xlsx(
     """
     p = Path(path)
     if not p.is_file():
-        raise FileNotFoundError(f"分件表不存在：{p}")
+        raise FileNotFoundError(f"分件表不存在：{p}；本次没有读取任何行。请重新选择分件表文件。")
     wb = load_workbook(filename=str(p), data_only=True, read_only=True)
     try:
         if not wb.sheetnames:

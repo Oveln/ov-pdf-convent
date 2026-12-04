@@ -170,7 +170,8 @@ def bind_volumes(
         matched_by = "name"
         if not key:
             errors.append(
-                f"分件表有 {row_count} 行的案卷级档号为空，无法定位案卷目录"
+                f"分件表有 {row_count} 行的案卷级档号为空，这些行无法定位案卷目录、不会参与切片。"
+                f"请补填案卷级档号后重新校验。"
             )
             rows_out.append({
                 "name": volume_no, "actual_pages": 0, "required_pages": required,
@@ -187,11 +188,13 @@ def bind_volumes(
                 stream = streams[order_cursor]
                 matched_by = "order"
                 warnings.append(
-                    f"案卷 {volume_no} 没有同名目录，按目录顺序对应到 {stream.name}"
+                    f"案卷 {volume_no} 没有同名目录，已按目录顺序对应到 {stream.name}；"
+                    f"请确认这个对应关系是否正确。"
                 )
         if stream is None:
             errors.append(
-                f"案卷 {volume_no} 找不到对应的目录（根目录下共 {len(streams)} 个目录）"
+                f"案卷 {volume_no} 找不到对应的目录（根目录下共 {len(streams)} 个目录），"
+                f"该卷不能合并。请确认目录名与案卷级档号一致后重新扫描。"
             )
             rows_out.append({
                 "name": volume_no, "actual_pages": 0, "required_pages": required,
@@ -209,13 +212,13 @@ def bind_volumes(
         ok = actual >= required
         if not ok:
             errors.append(
-                f"案卷 {volume_no}（目录 {stream.name}）只有 {actual} 页，"
-                f"分件表引用到第 {required} 页"
+                f"案卷 {volume_no}（目录 {stream.name}）：声明 {required} 页，实测 {actual} 页，"
+                f"差 {required - actual} 页；该卷不能合并。请补扫缺页或修正分件表页号后重新扫描。"
             )
         if actual > required:
             warnings.append(
                 f"案卷 {volume_no} 卷尾有 {actual - required} 页未纳入分件表"
-                f"（第 {required + 1}-{actual} 页，不参与切片）"
+                f"（第 {required + 1}-{actual} 页，不参与切片）；如需保留请补进分件表。"
             )
         rows_out.append({
             "name": volume_no,
@@ -232,7 +235,10 @@ def bind_volumes(
 
     for stream in streams:
         if stream.name not in used:
-            warnings.append(f"目录 {stream.name}（{stream.pages} 页）没有出现在分件表中，已忽略")
+            warnings.append(
+                f"目录 {stream.name}（{stream.pages} 页）没有出现在分件表中，已忽略、不参与切片；"
+                f"如需处理请把它的件补进分件表。"
+            )
             rows_out.append({
                 "name": stream.name,
                 "dir": stream.name,
