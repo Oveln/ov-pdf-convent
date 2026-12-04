@@ -681,3 +681,79 @@ def test_spawn_page_fill_returns_thread_without_join(defer_tiff_dir, monkeypatch
         gate.set()
         if isinstance(thread, threading.Thread):
             thread.join(5)
+
+
+def test_scan_route_cache_survives_event_before_response(tmp_path, monkeypatch):
+    """真实路由+补页线程：快速终态先于响应应用时，响应/pages 仍完整。"""
+    folder = tmp_path / "early"
+    folder.mkdir()
+    for i in range(80):
+        (folder / f"{i}.pdf").write_bytes(b"pdf")
+    monkeypatch.setattr(fs, "_count_pages", lambda paths: [i % 5 + 1 for i, _ in enumerate(paths)])
+    monkeypatch.setattr(routes, "_PAGE_FILL_BATCH", 64)
+    routes._page_cache.clear()
+    response = _post_defer_scan(folder)
+    deadline = time.time() + 5
+    while time.time() < deadline and str(folder.resolve()) in routes._page_fill_active:
+        time.sleep(.01)
+    pages = routes.scan_pages_endpoint(str(folder))
+    assert pages["complete"] and len(pages["pages"]) == 80
+    assert not any(f["pages"] is None for f in response["files"])
+    assert response["total_pages"] == sum(f["pages"] for f in response["files"])
+
+
+def test_scan_route_rescan_during_fill_reuses_cached_batch(tmp_path, monkeypatch):
+    """真实路由重扫并入：已取出批次也从缓存回填，pages 最终覆盖全目录。"""
+    folder = tmp_path / "rescan"
+    folder.mkdir()
+    for i in range(130):
+        (folder / f"{i}.pdf").write_bytes(b"pdf")
+    entered, first_gate, second_entered, second_gate = (
+        threading.Event(), threading.Event(), threading.Event(), threading.Event())
+    calls = []
+
+    def slow_count(paths):
+        calls.extend(map(str, paths))
+        if not entered.is_set():
+            entered.set()
+            first_gate.wait(5)
+        else:
+            second_entered.set()
+            second_gate.wait(5)
+        return [2] * len(paths)
+
+    monkeypatch.setattr(fs, "_count_pages", slow_count)
+    monkeypatch.setattr(routes, "_PAGE_FILL_BATCH", 64)
+    monkeypatch.setattr(routes, "_PAGE_FILL_JOIN_S", 0)
+    routes._page_cache.clear()
+    first = _post_defer_scan(folder)
+    assert entered.wait(5)
+    # 允许第一批写入 cache，再发起第二次真实路由调用。
+    first_gate.set()
+    deadline = time.time() + 5
+    while time.time() < deadline and not second_entered.is_set():
+        time.sleep(.01)
+    second = _post_defer_scan(folder)
+    assert all(f["pages"] == 2 for f in second["files"][:64])
+    second_gate.set()
+    deadline = time.time() + 5
+    while time.time() < deadline and str(folder.resolve()) in routes._page_fill_active:
+        time.sleep(.01)
+    result = routes.scan_pages_endpoint(str(folder))
+    assert result["complete"] and len(result["pages"]) == 130
+    assert sum(result["pages"].values()) == 260
+    assert second["total_pages"] == 128
+    assert sum(f["pages"] is None for f in second["files"]) == 66
+    assert len(calls) == 130
+
+
+def test_scan_pages_ignores_replaced_file(tmp_path, monkeypatch):
+    folder = tmp_path / "replace"
+    folder.mkdir()
+    file = folder / "one.pdf"
+    file.write_bytes(b"old")
+    st = file.stat()
+    routes._page_cache[str(folder.resolve())] = {str(file): (st.st_size, st.st_mtime_ns, 9)}
+    file.write_bytes(b"replacement longer")
+    result = routes.scan_pages_endpoint(str(folder))
+    assert result["pages"] == {} and result["complete"] is False

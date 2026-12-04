@@ -225,6 +225,7 @@ export interface ScanResult {
   folders: ScanFolder[]
   /** defer_pages 模式：PDF/TIFF 页数还在后台统计 */
   pages_pending?: boolean
+  generation?: number
   /** defer_pages 模式：待统计页数的文件数 */
   pending_count?: number
 }
@@ -343,4 +344,3 @@ export const MERGE_STATUS_LABELS: Record<string, string> = {
   error: '失败',
   cancelled: '已取消',
 }
-

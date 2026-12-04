@@ -274,15 +274,32 @@ def scan_folder_endpoint(payload: dict):
         raise HTTPException(400, "folder 不能为空")
     defer = bool(body.get("defer_pages", False))
     try:
+        # Enumerate without counting first so cached, unchanged files can be reused
+        # for both deferred and synchronous scans.
         scan = fsmod.scan_folder(folder, bool(body.get("recursive", True)),
-                                 defer_pages=defer)
+                                 defer_pages=True)
     except FileNotFoundError as e:
         raise HTTPException(400, str(e)) from e
     except NotADirectoryError as e:
         raise HTTPException(400, str(e)) from e
     except OSError as e:
         raise HTTPException(400, f"目录不可读：{humanize(e)}") from e
-    if defer and scan.get("pages_pending"):
+    folder = str(Path(scan["folder"]).resolve())
+    scan["generation"] = _next_scan_generation(folder)
+    _prefill_scan_from_cache(scan)
+    if not defer and scan.get("pages_pending"):
+        from pathlib import Path as _Path
+        pending = [f for f in scan["files"] if f["pages"] is None]
+        counts = fsmod._count_pages([_Path(f["path"]) for f in pending])
+        for f, pages in zip(pending, counts):
+            f["pages"] = pages
+        _cache_batch(folder, pending)
+        scan["pending_count"] = 0
+        scan["pages_pending"] = False
+        scan["total_pages"] = sum(int(f["pages"]) for f in scan["files"])
+        # Preserve folder aggregates for callers of the non-deferred endpoint.
+        scan["folders"] = fsmod.group_by_dir(scan["files"], Path(folder).resolve())
+    if scan.get("pages_pending"):
         thread = _spawn_page_fill(scan, fsmod)
         if thread is not None:
             thread.join(_PAGE_FILL_JOIN_S)
@@ -296,6 +313,90 @@ def scan_folder_endpoint(payload: dict):
 #: dict 兼作「线程还活着」标记；为空且线程已取完才退出。
 _page_fill_lock = threading.Lock()
 _page_fill_active: dict[str, list] = {}
+_page_fill_latest_scan: dict[str, dict] = {}
+_page_fill_inflight: dict[str, set[str]] = {}
+_PAGE_CACHE_DIRS = 8
+_PAGE_CACHE_TOTAL = 200_000
+_page_cache: dict[str, dict[str, tuple[int, int, int]]] = {}
+_page_cache_lock = threading.RLock()
+_scan_generation: dict[str, int] = {}
+_latest_scan_generation: dict[str, int] = {}
+
+
+def _next_scan_generation(folder: str) -> int:
+    with _page_fill_lock:
+        value = _scan_generation.get(folder, 0) + 1
+        _scan_generation[folder] = value
+        _latest_scan_generation[folder] = value
+        return value
+
+
+def _file_signature(f: dict) -> tuple[int, int]:
+    st = Path(f["path"]).stat()
+    return int(st.st_size), int(st.st_mtime_ns)
+
+
+def _cache_batch(folder: str, files: list[dict]) -> None:
+    with _page_cache_lock:
+        entries = _page_cache.setdefault(folder, {})
+        for f in files:
+            try:
+                size, mtime_ns = _file_signature(f)
+            except OSError:
+                continue
+            entries[str(Path(f["path"]))] = (size, mtime_ns, int(f["pages"]))
+        while len(_page_cache) > _PAGE_CACHE_DIRS:
+            _page_cache.pop(next(iter(_page_cache)))
+        while sum(map(len, _page_cache.values())) > _PAGE_CACHE_TOTAL:
+            key = next(iter(_page_cache))
+            _page_cache[key].pop(next(iter(_page_cache[key])))
+            if not _page_cache[key]:
+                _page_cache.pop(key)
+
+
+def _prefill_scan_from_cache(scan: dict) -> None:
+    folder = str(Path(scan["folder"]).resolve())
+    with _page_cache_lock:
+        entries = _page_cache.get(folder, {})
+        for f in scan["files"]:
+            cached = entries.get(str(Path(f["path"])))
+            if cached and f.get("pages") is None:
+                try:
+                    size, mtime_ns = _file_signature(f)
+                except OSError:
+                    continue
+                if cached[:2] == (size, mtime_ns):
+                    f["pages"] = cached[2]
+    missing = sum(f.get("pages") is None for f in scan["files"])
+    scan["pending_count"] = missing
+    scan["pages_pending"] = bool(missing)
+    scan["total_pages"] = sum(int(f["pages"]) for f in scan["files"]
+                              if f.get("pages") is not None)
+
+
+@router.get("/scan/pages")
+def scan_pages_endpoint(folder: str):
+    root = str(Path(folder).expanduser().resolve())
+    known: dict[str, int] = {}
+    complete = True
+    from ..core import fs as fsmod
+    current = fsmod.scan_folder(root, defer_pages=True)
+    with _page_cache_lock:
+        entries = _page_cache.get(root, {})
+        for f in current["files"]:
+            if f.get("pages") is not None:
+                continue
+            cached = entries.get(str(Path(f["path"])))
+            try:
+                signature = _file_signature(f)
+            except OSError:
+                complete = False
+                continue
+            if cached and cached[:2] == signature:
+                known[str(Path(f["path"]))] = cached[2]
+            else:
+                complete = False
+    return {"folder": root, "pages": known, "complete": complete}
 #: 每批文件数：万级目录一次事件塞几万条会把 WS 帧撑爆，64 条一批（JSON 数十
 #: KB）在弱机上可即时处理。模块常量便于测试注入小批验证分批行为。
 _PAGE_FILL_BATCH = 64
@@ -320,14 +421,22 @@ def _spawn_page_fill(scan: dict, fsmod) -> threading.Thread | None:
     with _page_fill_lock:
         queue = _page_fill_active.get(folder)
         if queue is not None:
+            _page_fill_latest_scan[folder] = scan
             # 并入本次扫描里尚未数页、且旧线程还没接手的文件
             queued_paths = {f["path"] for f in queue}
+            queued_paths.update(_page_fill_inflight.get(folder, set()))
             fresh = [f for f in scan["files"]
                      if f["pages"] is None and f["path"] not in queued_paths]
             queue.extend(fresh)
+            queue_generation = scan.get("generation")
+            if queue_generation is not None:
+                _latest_scan_generation[folder] = max(
+                    _latest_scan_generation.get(folder, 0), int(queue_generation))
             return
         queue = [f for f in scan["files"] if f["pages"] is None]
         _page_fill_active[folder] = queue
+        _page_fill_latest_scan[folder] = scan
+        _page_fill_inflight[folder] = set()
 
     def _run() -> None:
         from pathlib import Path as _Path
@@ -345,12 +454,23 @@ def _spawn_page_fill(scan: dict, fsmod) -> threading.Thread | None:
                 with _page_fill_lock:
                     chunk = queue[:batch]
                     del queue[:batch]
+                    _page_fill_inflight[folder].update(f["path"] for f in chunk)
                 if chunk:
                     counts = _counts(chunk)
                     done = []
                     for f, n in zip(chunk, counts):
                         f["pages"] = n
                         done.append({"path": f["path"], "pages": n})
+                    _cache_batch(folder, chunk)
+                    with _page_fill_lock:
+                        latest = _page_fill_latest_scan.get(folder)
+                        if latest:
+                            done_by_path = {f["path"]: f["pages"] for f in chunk}
+                            for target in latest["files"]:
+                                if target["path"] in done_by_path:
+                                    target["pages"] = done_by_path[target["path"]]
+                        _page_fill_inflight.get(folder, set()).difference_update(
+                            f["path"] for f in chunk)
                     if done:
                         bus.publish("scan_progress", {"folder": folder, "files": done})
                     continue
@@ -363,17 +483,24 @@ def _spawn_page_fill(scan: dict, fsmod) -> threading.Thread | None:
                 # 终态前核对：本线程的 scan 理论上已无数页文件；若仍发现 None
                 # （并发窗口漏并等异常情况）→ 保持 pending（fail-closed），
                 # 不发终态事件，下次扫描会另起线程把漏掉的文件补上。
-                missing = [f["path"] for f in scan["files"] if f["pages"] is None]
+                # Cached coverage includes files whose dictionaries belonged to an
+                # earlier request and were already removed from the shared queue.
+                terminal_scan = _page_fill_latest_scan.get(folder, scan)
+                _cache_batch(folder, [f for f in terminal_scan["files"] if f["pages"] is not None])
+                missing = [f["path"] for f in terminal_scan["files"] if f["pages"] is None]
                 if missing:
                     logger.warning(
                         "后台补页结束，目录 %s 仍有 %d 个文件未数到页（保持 pages_pending）：%s…",
                         folder, len(missing), missing[:5])
                     return
-                scan["pages_pending"] = False
-                scan["pending_count"] = 0
-                scan["total_pages"] = sum(int(f["pages"]) for f in scan["files"]
+                terminal_scan["pages_pending"] = False
+                terminal_scan["pending_count"] = 0
+                terminal_scan["total_pages"] = sum(int(f["pages"]) for f in terminal_scan["files"]
                                           if f["pages"] is not None)
-                bus.publish("scan_progress", {"folder": folder, "files": []})
+                bus.publish("scan_progress", {"folder": folder, "files": [],
+                                               "total_pages": terminal_scan["total_pages"],
+                                               "generation": _latest_scan_generation.get(folder, scan["generation"]),
+                                               "missing": 0})
                 return  # terminal
         except Exception:  # noqa: BLE001 - 补页失败不该崩线程；pages_pending 保持 true，
             # 「开始」保持禁用（fail-closed）；记日志方便排查，用户重选目录全量扫描兜底
@@ -385,6 +512,8 @@ def _spawn_page_fill(scan: dict, fsmod) -> threading.Thread | None:
             with _page_fill_lock:
                 if _page_fill_active.get(folder) is queue:
                     _page_fill_active.pop(folder, None)
+                    _page_fill_latest_scan.pop(folder, None)
+                    _page_fill_inflight.pop(folder, None)
 
     thread = threading.Thread(target=_run, name="scan-defer-pages", daemon=True)
     thread.start()

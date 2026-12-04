@@ -264,6 +264,9 @@ export const api = {
       body: JSON.stringify({ folder, recursive, defer_pages: deferPages }),
     }).then(j),
 
+  scanPages: (folder: string): Promise<{ pages: Record<string, number>; complete: boolean }> =>
+    fetch(`/api/scan/pages?folder=${encodeURIComponent(folder)}`).then(j),
+
   /** dry-run 预览：不写盘、不做 OCR，只算将产出什么。
    *
    * `snapshot`（可选，来自上次扫描的 [{path,size,mtime,pages}]）：服务端按

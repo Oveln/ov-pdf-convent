@@ -327,35 +327,49 @@ export function SplitPage({
       e: Event,
     ) => {
       const d = (
-        e as CustomEvent<{ folder?: string; files?: { path: string; pages: number }[] }>
+        e as CustomEvent<{ folder?: string; files?: { path: string; pages: number }[]; generation?: number; total_pages?: number; missing?: number }>
       ).detail
       // 先把数组摘到局部变量：setScan 闭包里 TS 的 Array.isArray 窄化会失效
       const evFiles = d?.files
       if (!d || typeof d.folder !== 'string' || !evFiles) return
+      if (evFiles.length === 0) {
+        void (async () => {
+          let latest: Record<string, number> = {}
+          for (let round = 0; round < 2; round += 1) {
+            try {
+              const result = await api.scanPages(d.folder!)
+              latest = result.pages
+              if (result.complete) break
+            } catch { /* 下一轮重试，保持 fail-closed */ }
+            if (round === 0) await new Promise((resolve) => setTimeout(resolve, 300))
+          }
+          let missingAfter = false
+          setScan((cur) => {
+            if (!cur || cur.folder !== d.folder || cur.generation !== d.generation) return cur
+            const patch = new Map(Object.entries(latest))
+            const files = cur.files.map((f) => patch.has(f.path) ? { ...f, pages: patch.get(f.path)! } : f)
+            missingAfter = files.some((f) => f.pages == null)
+            if (missingAfter) return { ...cur, files, pages_pending: true, pending_count: files.filter((f) => f.pages == null).length }
+            const byDir = new Map<string, number>()
+            for (const f of files) {
+              const i = f.rel.lastIndexOf('\\')
+              const k = i < 0 ? '' : f.rel.slice(0, i)
+              byDir.set(k, (byDir.get(k) ?? 0) + (f.pages ?? 0))
+            }
+            const folders = (cur.folders ?? []).map((g) => ({ ...g, pages: byDir.get(g.rel) ?? g.pages }))
+            return { ...cur, files, folders, pages_pending: false, pending_count: 0,
+              total_pages: typeof d.total_pages === 'number' ? d.total_pages : files.reduce((s, f) => s + (f.pages ?? 0), 0) }
+          })
+          if (missingAfter) {
+            toast.warning('仍有文件页数待核对，请重新扫描后再开始合并')
+            void scanFolder(d.folder!)
+          }
+        })()
+        return
+      }
       setScan((cur) => {
         if (!cur || cur.folder !== d.folder) return cur
-        if (evFiles.length === 0) {
-          // 终态事件（files 为空）：补页完成 → 重算总页数，触发分件表重算与校验；
-          // folders 页数一并重算（defer 时后端 group_by_dir 按 0 累加，直接合并
-          // 面板的页数列永远偏小，这里按「文件 rel 的上级目录」重新聚合）
-          const byDir = new Map<string, number>()
-          for (const f of cur.files) {
-            const i = f.rel.lastIndexOf('\\')
-            const k = i < 0 ? '' : f.rel.slice(0, i)
-            byDir.set(k, (byDir.get(k) ?? 0) + (f.pages ?? 0))
-          }
-          const folders = (cur.folders ?? []).map((g) => ({
-            ...g,
-            pages: byDir.get(g.rel) ?? g.pages,
-          }))
-          return {
-            ...cur,
-            folders,
-            pages_pending: false,
-            pending_count: 0,
-            total_pages: cur.files.reduce((s, f) => s + (f.pages ?? 0), 0),
-          }
-        }
+        if (typeof d.generation === 'number' && cur.generation !== d.generation) return cur
         const patch = new Map(evFiles.map((x) => [x.path, x.pages]))
         const files = cur.files.map((f) => {
           const p = patch.get(f.path)
@@ -503,7 +517,7 @@ export function SplitPage({
     try {
       // defer_pages：目录枚举零开文件立即可用，PDF/TIFF 页数后台补（scan_progress 回填）
       const r = await api.scanFolder(f, true, true)
-      if (seq !== scanSeq.current) return
+          if (seq !== scanSeq.current) return
       setScan(r)
       setPreview(null)
       if (r.files.length === 0) {
