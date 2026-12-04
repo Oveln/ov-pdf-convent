@@ -37,6 +37,39 @@ def read_frames(path: Path, max_frames: int | None = 500, exif: bool = True) -> 
     return frames
 
 
+def open_frames_lazy(path: Path, exif: bool = True, dpi: int = 300):
+    """逐帧惰性读取：任何时刻只驻留当前帧（多页 TIFF/PDF 不整表进内存）。
+
+    - 图像：Pillow ``ImageSequence.Iterator`` 逐帧 seek，``copy()`` 后交出，
+      文件在迭代结束/异常时关闭；``exif=True`` 仍按 Orientation 转正。
+    - PDF：PyMuPDF 逐页渲染（``render.page_to_pil``），不缓存整份页图。
+
+    调用方必须完整消费或显式 ``close()`` 生成器；生成器 ``finally`` 会关文件。
+    """
+    path = Path(path)
+    if path.suffix.lower() == ".pdf":
+        import pymupdf as fitz
+
+        from .render import page_to_pil
+
+        doc = fitz.open(str(path))
+        try:
+            for page in doc:
+                yield page_to_pil(page, dpi)
+        finally:
+            doc.close()
+        return
+
+    img = Image.open(path)
+    try:
+        for frame in ImageSequence.Iterator(img):
+            out = orient.exif_transposed(frame)[0] if exif else frame.copy()
+            # copy 后才 seek 下一帧：Pillow 的 Iterator 复用同一图像对象
+            yield out.copy()
+    finally:
+        img.close()
+
+
 def frame_dpi(img: Image.Image, fallback: int) -> int:
     try:
         dpi = img.info.get("dpi")

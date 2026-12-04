@@ -32,6 +32,17 @@ export interface VolumeFailure {
   files?: string[]
 }
 
+export interface StorageProfile {
+  kind: 'hdd' | 'ssd' | 'unknown' | string
+  seek_penalty: boolean
+  source: 'device' | 'override' | 'fallback' | string
+}
+
+export interface ReaderInfo {
+  mode: 'single' | 'parallel' | string
+  concurrency: number
+}
+
 export interface TaskSummary {
   id: string
   target: string
@@ -46,6 +57,8 @@ export interface TaskSummary {
   out_dir: string
   archive?: ArchiveStat | null
   result?: string
+  storage?: StorageProfile
+  readers?: ReaderInfo
   volume_failure_count?: number
   volume_failures?: VolumeFailure[]
 }
