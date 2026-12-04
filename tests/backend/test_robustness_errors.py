@@ -80,7 +80,8 @@ def test_scan_path_is_file_400_zh(api, live, tmp_path: Path):
     f.write_text("x", encoding="utf-8")
     r = api.post(f"{live}/api/scan", json={"folder": str(f)}, timeout=20)
     assert r.status_code == 400
-    assert _zh(_detail(r)) and "不是目录" in _detail(r)
+    assert _zh(_detail(r)) and "这不是文件夹" in _detail(r)
+    assert "清单未更新" in _detail(r) and "请" in _detail(r)
 
 
 def test_empty_folder_task_rejected_zh(api, live, tmp_path: Path):
