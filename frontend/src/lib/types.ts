@@ -344,3 +344,4 @@ export const MERGE_STATUS_LABELS: Record<string, string> = {
   error: '失败',
   cancelled: '已取消',
 }
+

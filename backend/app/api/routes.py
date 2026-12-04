@@ -380,7 +380,14 @@ def scan_pages_endpoint(folder: str):
     known: dict[str, int] = {}
     complete = True
     from ..core import fs as fsmod
-    current = fsmod.scan_folder(root, defer_pages=True)
+    try:
+        current = fsmod.scan_folder(root, defer_pages=True)
+    except FileNotFoundError as e:
+        raise HTTPException(400, str(e)) from e
+    except NotADirectoryError as e:
+        raise HTTPException(400, str(e)) from e
+    except OSError as e:
+        raise HTTPException(400, f"目录不可读：{humanize(e)}") from e
     with _page_cache_lock:
         entries = _page_cache.get(root, {})
         for f in current["files"]:
@@ -499,7 +506,8 @@ def _spawn_page_fill(scan: dict, fsmod) -> threading.Thread | None:
                                           if f["pages"] is not None)
                 bus.publish("scan_progress", {"folder": folder, "files": [],
                                                "total_pages": terminal_scan["total_pages"],
-                                               "generation": _latest_scan_generation.get(folder, scan["generation"]),
+                                               "generation": _latest_scan_generation.get(
+                                                   folder, scan.get("generation", _scan_generation.get(folder, 0))),
                                                "missing": 0})
                 return  # terminal
         except Exception:  # noqa: BLE001 - 补页失败不该崩线程；pages_pending 保持 true，

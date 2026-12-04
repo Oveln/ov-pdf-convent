@@ -757,3 +757,70 @@ def test_scan_pages_ignores_replaced_file(tmp_path, monkeypatch):
     file.write_bytes(b"replacement longer")
     result = routes.scan_pages_endpoint(str(folder))
     assert result["pages"] == {} and result["complete"] is False
+
+
+def test_spawn_page_fill_without_generation_publishes_terminal(src_dir, monkeypatch):
+    """旧调用者不带 generation：真实补页线程仍发终态，快照与恢复接口均完整。"""
+    events: list[dict] = []
+    monkeypatch.setattr(routes.bus, "publish",
+                        lambda type_, data: events.append(data))
+    monkeypatch.setattr(fs, "_count_pages", lambda paths: [4] * len(paths))
+    scan = fs.scan_folder(src_dir, defer_pages=True)
+    assert "generation" not in scan
+    thread = routes._spawn_page_fill(scan, fs)
+    assert thread is not None
+    thread.join(5)
+    assert not thread.is_alive()
+    terminals = [e for e in events if e.get("files") == []]
+    assert len(terminals) == 1, f"缺 generation 不应打断终态发布：{events}"
+    assert terminals[0]["generation"] == 0
+    assert scan["pages_pending"] is False and scan["pending_count"] == 0
+    assert scan["total_pages"] == 9
+    recovered = routes.scan_pages_endpoint(str(src_dir))
+    assert recovered["complete"] is True and len(recovered["pages"]) == 2
+
+
+def test_early_terminal_recovers_unapplied_pending_response(tmp_path, monkeypatch):
+    """HTTP 已复制 pending 快照但尚未应用，真实线程先收尾：缓存覆盖跨批全文件。"""
+    folder = tmp_path / "unapplied"
+    folder.mkdir()
+    for i in range(70):
+        (folder / f"{i}.pdf").write_bytes(b"pdf")
+    entered, gate = threading.Event(), threading.Event()
+    events: list[dict] = []
+
+    def count(paths):
+        entered.set()
+        assert gate.wait(5), "测试未释放计数线程"
+        return [3] * len(paths)
+
+    monkeypatch.setattr(fs, "_count_pages", count)
+    monkeypatch.setattr(routes, "_PAGE_FILL_JOIN_S", 0)
+    monkeypatch.setattr(routes.bus, "publish",
+                        lambda type_, data: events.append(data))
+    try:
+        # 保留响应但不「应用」；数页线程仍被阻塞，确保它是过时的 pending 副本。
+        response = _post_defer_scan(folder)
+        assert entered.wait(5)
+        assert response["pages_pending"] and response["total_pages"] == 0
+    finally:
+        gate.set()
+    assert _terminal_seen(events, timeout=5), f"终态未先到：{events}"
+    assert all(f["pages"] is None for f in response["files"])
+    recovered = routes.scan_pages_endpoint(response["folder"])
+    assert recovered["complete"] is True
+    assert set(recovered["pages"]) == {f["path"] for f in response["files"]}
+    assert sum(recovered["pages"].values()) == 210
+
+
+@pytest.mark.parametrize("is_file", [False, True])
+def test_scan_pages_invalid_directory_returns_400(tmp_path, is_file):
+    from fastapi import HTTPException
+
+    folder = tmp_path / "invalid"
+    if is_file:
+        folder.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(HTTPException) as caught:
+        routes.scan_pages_endpoint(str(folder))
+    assert caught.value.status_code == 400
+    assert ("不是目录：" if is_file else "目录不存在：") in caught.value.detail

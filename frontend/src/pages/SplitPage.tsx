@@ -90,6 +90,13 @@ export interface SplitPageProps {
 }
 
 type Mode = 'direct' | 'split'
+type ScanProgress = {
+  folder: string
+  files: { path: string; pages: number }[]
+  generation?: number
+  total_pages?: number
+}
+type TerminalPages = { event: ScanProgress; pages: Record<string, number> }
 
 /** 与设置页无关的固定默认值 */
 const BASE_OPT: MergeOptions = {
@@ -150,7 +157,15 @@ export function SplitPage({
     typeof cached?.srcFolder === 'string' ? cached.srcFolder : '',
   )
   const [outFolder, setOutFolder] = useState(outputDir)
-  const [scan, setScan] = useState<ScanResult | null>(() => (cached?.scan as ScanResult) ?? null)
+  const [scan, setScanState] = useState<ScanResult | null>(() => (cached?.scan as ScanResult) ?? null)
+  // 与每次写入同步，事件处理不能依赖 React updater 的执行时机。
+  const scanRef = useRef(scan)
+  const setScan = useCallback((next: ScanResult | null) => {
+    scanRef.current = next
+    setScanState(next)
+  }, [])
+  const pendingTerminalRef = useRef<TerminalPages | null>(null)
+  const scanFolderRef = useRef<(folder: string) => Promise<void>>(async () => {})
   const [scanning, setScanning] = useState(false)
   const [scanError, setScanError] = useState('')
   const [opt, setOpt] = useState<MergeOptions>(() => ({
@@ -322,69 +337,69 @@ export function SplitPage({
   const sourceStale = !!scan && scan.folder !== srcFolder.trim()
 
   /* ---------------- 后台补页进度（WS scan_progress → App.tsx 转发的 CustomEvent） ---------------- */
+  const applyTerminal = useCallback(({ event: d, pages }: TerminalPages) => {
+    const cur = scanRef.current
+    if (!cur || cur.folder !== d.folder) return
+    // 终态缓存已复核文件签名，允许更新代次；迟到的旧终态仍丢弃。
+    if (typeof d.generation === 'number' && d.generation < (cur.generation ?? 0)) return
+    const patch = new Map(Object.entries(pages))
+    const files = cur.files.map((f) => patch.has(f.path) ? { ...f, pages: patch.get(f.path)! } : f)
+    const missingAfter = files.some((f) => f.pages == null)
+    const byDir = new Map<string, number>()
+    for (const f of files) {
+      const i = f.rel.lastIndexOf('\\')
+      const k = i < 0 ? '' : f.rel.slice(0, i)
+      byDir.set(k, (byDir.get(k) ?? 0) + (f.pages ?? 0))
+    }
+    const folders = (cur.folders ?? []).map((g) => ({ ...g, pages: byDir.get(g.rel) ?? g.pages }))
+    setScan({ ...cur, files, folders, pages_pending: missingAfter,
+      pending_count: files.filter((f) => f.pages == null).length,
+      total_pages: files.reduce((sum, f) => sum + (f.pages ?? 0), 0) })
+    if (missingAfter) {
+      toast.warning('仍有文件页数待核对，请重新扫描后再开始合并')
+      void scanFolderRef.current(d.folder)
+    }
+  }, [setScan])
+
   useEffect(() => {
-    const handler = (
-      e: Event,
-    ) => {
-      const d = (
-        e as CustomEvent<{ folder?: string; files?: { path: string; pages: number }[]; generation?: number; total_pages?: number; missing?: number }>
-      ).detail
-      // 先把数组摘到局部变量：setScan 闭包里 TS 的 Array.isArray 窄化会失效
-      const evFiles = d?.files
-      if (!d || typeof d.folder !== 'string' || !evFiles) return
-      if (evFiles.length === 0) {
+    const handler = (e: Event) => {
+      const d = (e as CustomEvent<ScanProgress>).detail
+      if (!d || typeof d.folder !== 'string' || !Array.isArray(d.files)) return
+      if (d.files.length === 0) {
         void (async () => {
           let latest: Record<string, number> = {}
           for (let round = 0; round < 2; round += 1) {
             try {
-              const result = await api.scanPages(d.folder!)
+              const result = await api.scanPages(d.folder)
               latest = result.pages
               if (result.complete) break
             } catch { /* 下一轮重试，保持 fail-closed */ }
             if (round === 0) await new Promise((resolve) => setTimeout(resolve, 300))
           }
-          let missingAfter = false
-          setScan((cur) => {
-            if (!cur || cur.folder !== d.folder || cur.generation !== d.generation) return cur
-            const patch = new Map(Object.entries(latest))
-            const files = cur.files.map((f) => patch.has(f.path) ? { ...f, pages: patch.get(f.path)! } : f)
-            missingAfter = files.some((f) => f.pages == null)
-            if (missingAfter) return { ...cur, files, pages_pending: true, pending_count: files.filter((f) => f.pages == null).length }
-            const byDir = new Map<string, number>()
-            for (const f of files) {
-              const i = f.rel.lastIndexOf('\\')
-              const k = i < 0 ? '' : f.rel.slice(0, i)
-              byDir.set(k, (byDir.get(k) ?? 0) + (f.pages ?? 0))
-            }
-            const folders = (cur.folders ?? []).map((g) => ({ ...g, pages: byDir.get(g.rel) ?? g.pages }))
-            return { ...cur, files, folders, pages_pending: false, pending_count: 0,
-              total_pages: typeof d.total_pages === 'number' ? d.total_pages : files.reduce((s, f) => s + (f.pages ?? 0), 0) }
-          })
-          if (missingAfter) {
-            toast.warning('仍有文件页数待核对，请重新扫描后再开始合并')
-            void scanFolder(d.folder!)
-          }
+          const terminal = { event: d, pages: latest }
+          const pending = pendingTerminalRef.current
+          if (pending?.event.folder === d.folder && typeof pending.event.generation === 'number'
+            && typeof d.generation === 'number' && d.generation < pending.event.generation) return
+          // 即使当前是上一代快照，也保留到 HTTP 响应落地，避免被 pending 响应覆盖。
+          pendingTerminalRef.current = terminal
+          applyTerminal(terminal)
         })()
         return
       }
-      setScan((cur) => {
-        if (!cur || cur.folder !== d.folder) return cur
-        if (typeof d.generation === 'number' && cur.generation !== d.generation) return cur
-        const patch = new Map(evFiles.map((x) => [x.path, x.pages]))
-        const files = cur.files.map((f) => {
-          const p = patch.get(f.path)
-          return p === undefined ? f : { ...f, pages: p }
-        })
-        return {
-          ...cur,
-          files,
-          pending_count: files.reduce((s, f) => s + (f.pages == null ? 1 : 0), 0),
-        }
+      const cur = scanRef.current
+      if (!cur || cur.folder !== d.folder) return
+      if (typeof d.generation === 'number' && cur.generation !== d.generation) return
+      const patch = new Map(d.files.map((x) => [x.path, x.pages]))
+      const files = cur.files.map((f) => {
+        const p = patch.get(f.path)
+        return p === undefined ? f : { ...f, pages: p }
       })
+      setScan({ ...cur, files,
+        pending_count: files.filter((f) => f.pages == null).length })
     }
     window.addEventListener('ov-scan-progress', handler)
     return () => window.removeEventListener('ov-scan-progress', handler)
-  }, [])
+  }, [applyTerminal, setScan])
 
   // 页签恢复 / 刷新时快照的 pages_pending 可能已经过时：切走的期间后台补完、
   // 终态事件全丢 → 「开始」永久禁用。挂载时还挂着 pending 就重扫一次兜底
@@ -517,8 +532,13 @@ export function SplitPage({
     try {
       // defer_pages：目录枚举零开文件立即可用，PDF/TIFF 页数后台补（scan_progress 回填）
       const r = await api.scanFolder(f, true, true)
-          if (seq !== scanSeq.current) return
+      if (seq !== scanSeq.current) return
       setScan(r)
+      const terminal = pendingTerminalRef.current
+      if (terminal?.event.folder === r.folder) {
+        pendingTerminalRef.current = null
+        applyTerminal(terminal)
+      }
       setPreview(null)
       if (r.files.length === 0) {
         toast.warning('没找到可处理的图像/PDF：支持 TIF/TIFF、PDF、PNG、JPG、BMP、WebP，请确认目录选对')
@@ -541,7 +561,11 @@ export function SplitPage({
     } finally {
       if (seq === scanSeq.current) setScanning(false)
     }
-  }, [])
+  }, [applyTerminal, setScan])
+
+  useEffect(() => {
+    scanFolderRef.current = scanFolder
+  }, [scanFolder])
 
   // WS 事件不可重放：断线/重连或响应晚于事件时，短暂重扫兜底；主路径仍是 WS。
   // 每个目录最多重试两次，避免后台标签页持续轮询；完成或换目录时清零。

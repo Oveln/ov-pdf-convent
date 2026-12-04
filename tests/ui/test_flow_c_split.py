@@ -534,3 +534,181 @@ def test_c13(app: L.App) -> None:
     finally:
         page.unroute('**/api/scan', delayed_scan)
     app.shot('c13-tiff-ready')
+
+
+def _pending_scan_fixture(app: L.App, scene: str):
+    """真实目录/路由获取页数，只在浏览器传输层控制响应与事件顺序。"""
+    page = app.page
+    folder = L.sample_dir(f'c-split/{scene}', ['sample_multi.tiff', 'sample1.png'])
+    response = page.request.post(L.BASE_URL + '/api/scan', data={
+        'folder': str(folder), 'defer_pages': False,
+    })
+    L.eq(response.status, 200, '真实扫描成功')
+    complete = response.json()
+    complete['generation'] = 100
+    pending = {**complete, 'files': [dict(f) for f in complete['files']]}
+    for f in pending['files']:
+        if Path(f['path']).suffix.lower() in ('.pdf', '.tif', '.tiff'):
+            f['pages'] = None
+    pending['pending_count'] = sum(f['pages'] is None for f in pending['files'])
+    pending['pages_pending'] = True
+    pending['total_pages'] = sum(f['pages'] or 0 for f in pending['files'])
+    page.evaluate('sessionStorage.clear()')
+    page.reload(wait_until='networkidle')
+    app.nav('split')
+    L.button(page, '直接合并').click()
+    # 禁用 watchdog，避免 3 秒重扫把终态恢复缺陷掩盖掉。
+    page.evaluate("""() => {
+        window.__raceSetTimeout = window.setTimeout;
+        window.setTimeout = (fn, delay, ...args) =>
+            window.__raceSetTimeout(delay === 3000 ? () => {} : fn, delay, ...args);
+        window.__raceFetch = window.fetch;
+        window.__pageReads = 0;
+        window.__heldScan = false;
+        window.fetch = async (...args) => {
+            const r = await window.__raceFetch(...args);
+            if (String(args[0]).includes('/api/scan/pages')) {
+                await r.clone().json();
+                window.__pageReads += 1;
+            }
+            return r;
+        };
+    }""")
+    return folder, complete, pending
+
+
+def _terminal(page, scan, generation=100):
+    event = {'folder': scan['folder'], 'files': [], 'total_pages': scan['total_pages']}
+    if generation is not None:
+        event['generation'] = generation
+    page.evaluate("d => window.dispatchEvent(new CustomEvent('ov-scan-progress', {detail: d}))", event)
+
+
+def _restore_scan_transport(page):
+    page.unroute('**/api/scan')
+    page.unroute('**/api/scan/pages?*')
+    page.evaluate("""() => {
+        window.setTimeout = window.__raceSetTimeout;
+        window.fetch = window.__raceFetch;
+    }""")
+
+
+@L.case('C14', '终态仍缺页时提示并立即重扫',
+        steps='注入 pending 响应与不完整缓存 → 发终态，禁用 3 秒 watchdog',
+        expect='出现待核对 warning，真实触发第二次扫描并恢复完整总页数与开始按钮')
+def test_c14(app: L.App) -> None:
+    page = app.page
+    folder, complete, pending = _pending_scan_fixture(app, 'terminal-missing')
+    scans = []
+
+    def scan_response(route):
+        scans.append(route.request.post_data_json)
+        route.fulfill(json=pending if len(scans) == 1 else complete)
+
+    page.route('**/api/scan', scan_response)
+    page.route('**/api/scan/pages?*', lambda route: route.fulfill(json={
+        'pages': {}, 'complete': False,
+    }))
+    try:
+        L.pick_src(app, folder)
+        L.expect(L.button(page, '开始合并')).to_be_disabled()
+        _terminal(page, complete)
+        L.toast(page, '仍有文件页数待核对', kind='warning', timeout=2500)
+        L.expect(L.button(page, '开始合并')).to_be_enabled(timeout=2500)
+        L.eq(len(scans), 2, '缺页终态必须主动重扫一次')
+        L.eq(scans[1]['folder'], complete['folder'], '重扫同一目录')
+        L.expect(page.locator('main [data-slot="page-footer"]')).to_contain_text(f"{complete['total_pages']} 页")
+    finally:
+        _restore_scan_transport(page)
+    app.shot('c14-terminal-rescan')
+
+
+@L.case('C15', 'HTTP 应用前的终态被暂存并补应用',
+        steps='快照为空/其它目录/同目录上一代时先发新代终态，缓存读取后才放行 pending HTTP；禁用 watchdog',
+        expect='三种时序均一次扫描恢复完整页数，开始可用；不依赖 3 秒重扫')
+def test_c15(app: L.App) -> None:
+    page = app.page
+    for previous in ('empty', 'other-folder', 'older-generation'):
+        folder, complete, pending = _pending_scan_fixture(app, f'early-{previous}')
+        scans = []
+        held = []
+        known = {f['path']: f['pages'] for f in complete['files']}
+        page.route('**/api/scan/pages?*', lambda route: route.fulfill(json={
+            'pages': known, 'complete': True,
+        }))
+
+        def scan_response(route):
+            scans.append(route.request.post_data_json)
+            if previous != 'empty' and len(scans) == 1:
+                old = {**pending, 'generation': 99}
+                if previous == 'other-folder':
+                    old['folder'] += '-previous'
+                route.fulfill(json=old)
+                return
+            held.append(route)
+            page.evaluate('window.__heldScan = true')
+
+        page.route('**/api/scan', scan_response)
+        try:
+            if previous != 'empty':
+                L.pick_src(app, folder)
+            L.pick_src(app, folder, wait=None)
+            page.wait_for_function('window.__heldScan')
+            _terminal(page, complete)
+            page.wait_for_function('window.__pageReads >= 1')
+            # 让终态 Promise 链及 React commit 执行后，再放行旧 HTTP 快照。
+            page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+            held[0].fulfill(json=pending)
+            L.toast(page, '扫描完成', kind='success')
+            L.expect(L.button(page, '开始合并')).to_be_enabled(timeout=2500)
+            L.expect(page.locator('main [data-slot="page-footer"]')).to_contain_text(f"{complete['total_pages']} 页")
+            L.eq(len(scans), 1 if previous == 'empty' else 2, '早到终态不额外重扫')
+        finally:
+            _restore_scan_transport(page)
+    app.shot('c15-early-terminal')
+
+
+@L.case('C16', '终态与分段各自遵守代次守卫',
+        steps='pending 快照先收到旧代终态/旧代分段，再收到新代分段与终态，最后验证无代次终态',
+        expect='旧事件不提前解除禁用；同代分段可用，更新代次与无代次终态均可自愈')
+def test_c16(app: L.App) -> None:
+    page = app.page
+    for generation in (101, None, 100):
+        folder, complete, pending = _pending_scan_fixture(app, f'generation-{generation}')
+        scans = []
+
+        def scan_response(route):
+            scans.append(route.request.post_data_json)
+            route.fulfill(json=pending if len(scans) == 1 else complete)
+
+        page.route('**/api/scan', scan_response)
+        page.route('**/api/scan/pages?*', lambda route: route.fulfill(json={
+            'pages': {}, 'complete': True,
+        }))
+        try:
+            L.pick_src(app, folder)
+            _terminal(page, complete, generation=99)
+            page.wait_for_function('window.__pageReads >= 1')
+            page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+            L.expect(L.button(page, '开始合并')).to_be_disabled()
+            page.evaluate("""d => window.dispatchEvent(new CustomEvent('ov-scan-progress', {detail: d}))""", {
+                'folder': complete['folder'], 'generation': 99,
+                'files': [{'path': f['path'], 'pages': 999} for f in complete['files']],
+            })
+            if generation == 100:
+                # 同代分段应生效：即使恢复缓存为空，完整分段也足以解除 pending。
+                page.evaluate("""d => window.dispatchEvent(new CustomEvent('ov-scan-progress', {detail: d}))""", {
+                    'folder': complete['folder'], 'generation': 100,
+                    'files': [{'path': f['path'], 'pages': f['pages']} for f in complete['files']],
+                })
+            _terminal(page, complete, generation=generation)
+            if generation != 100:
+                # 旧分段若污染快照会错误放行；正确行为必须仍缺页、提示并重扫。
+                L.toast(page, '仍有文件页数待核对', kind='warning', timeout=2500)
+            L.expect(L.button(page, '开始合并')).to_be_enabled(timeout=2500)
+            L.eq(len(scans), 1 if generation == 100 else 2, '分段与终态代次守卫')
+            L.expect(page.locator('main [data-slot="page-footer"]')).to_contain_text(f"{complete['total_pages']} 页")
+            L.expect(page.locator('main [data-slot="page-footer"]')).not_to_contain_text('1998 页')
+        finally:
+            _restore_scan_transport(page)
+    app.shot('c16-generation-guards')
