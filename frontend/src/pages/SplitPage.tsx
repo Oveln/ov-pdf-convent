@@ -326,6 +326,10 @@ export function SplitPage({
     scan?.pending_count ?? scan?.files.filter((f) => f.pages == null).length ?? 0
 
   const totalPages = pagesPending ? 0 : (scan?.total_pages ?? 0)
+  /** 页数未实测：声明策略不打开 PDF/TIFF，扫描结果的 total_pages 为 null（不是 0 页） */
+  const pagesUnmeasured = !!scan && scan.total_pages == null
+  /** 页数统计的展示文案：未实测 / 补页中不冒充真实页数 */
+  const pagesLabel = pagesPending ? '页数统计中' : pagesUnmeasured ? '页数待实测' : `${totalPages} 页`
   const fileCount = scan?.files.length ?? 0
   /** 案卷目录页数表：按 rel 一级目录聚合（「根 / 案卷目录 / 图片」树才有；null = 全局页流语义） */
   const volumePages = useMemo<VolumePages[] | null>(() => scanVolumes(scan), [scan])
@@ -1163,7 +1167,12 @@ export function SplitPage({
       return failedCount > 0 ? `本批完成，部分失败：${failedCount} 件未产出，详见任务详情` : '本批已完成，产物在输出目录'
     if (task?.status === 'error') return '本批失败：详见任务详情（已产出文件保留）'
     if (task?.status === 'cancelled') return '本批已停止：已产出文件保留，不可续跑'
-    if (mode === 'direct') return scan ? `共 ${fileCount} 个文件 · ${totalPages} 页，按末层目录合并` : ''
+    if (mode === 'direct') {
+      if (!scan) return ''
+      if (pagesPending) return `共 ${fileCount} 个文件，页数统计中，按末层目录合并`
+      if (pagesUnmeasured) return `共 ${fileCount} 个文件，页数待实测，按末层目录合并`
+      return `共 ${fileCount} 个文件 · ${totalPages} 页，按末层目录合并`
+    }
     if (rows.length === 0) return scan ? '已扫描来源：导入分件表（Excel）或按页流生成每页一件' : ''
     if (validating) return '正在核对分件表…'
     if (validation === null) return '待核对：分件表已就绪，等页数与校验完成后给出结论'
@@ -1175,6 +1184,7 @@ export function SplitPage({
     scanning,
     sourceStale,
     pagesPending,
+    pagesUnmeasured,
     declaredMode,
     pendingCount,
     running,
@@ -1369,7 +1379,7 @@ export function SplitPage({
   }, [mode, scan, taskId, rows.length, selected.size, totalPages, srcFolder, scanning])
 
   const sourceHint = scan
-    ? `${fileCount} 个文件 · ${totalPages} 页 · ${scan.folders.length} 个目录`
+    ? `${fileCount} 个文件 · ${pagesLabel} · ${scan.folders.length} 个目录`
     : ''
 
   const emptyHint =
@@ -1569,7 +1579,7 @@ export function SplitPage({
           <span className="text-muted-foreground flex items-center gap-1 truncate text-[11px]">
             <span className="num">共 {fileCount} 个文件</span>
             <span className="text-border">·</span>
-            <span className="num">{declaredMode ? '页数待实测' : pagesPending ? '页数统计中' : `${totalPages} 页`}</span>
+            <span className="num">{pagesLabel}</span>
             {mode === 'split' && (
               <>
                 <span className="text-border">·</span>
