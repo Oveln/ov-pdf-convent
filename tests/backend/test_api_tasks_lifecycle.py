@@ -41,7 +41,7 @@ def test_create_task_missing_target_422(api, live):
 
 def test_create_task_unknown_target_400(api, live):
     r = api.post(f"{live}/api/tasks", data={"target": "nope"}, timeout=20)
-    assert r.status_code == 400 and "未知 target" in r.json()["detail"]
+    assert r.status_code == 400 and "转换方向不受支持" in r.json()["detail"]
 
 
 def test_create_task_bad_json_400(api, live):
@@ -52,7 +52,7 @@ def test_create_task_bad_json_400(api, live):
 
 def test_create_task_without_source_folder_400(api, live):
     r = api.post(f"{live}/api/tasks", data={"target": "image2pdf"}, timeout=20)
-    assert r.status_code == 400 and "source_folder" in r.json()["detail"]
+    assert r.status_code == 400 and "源目录为空" in r.json()["detail"]
 
 
 def test_create_task_split_merge_without_sheet_400(api, live, tmp_path, sample_png):
@@ -90,7 +90,7 @@ def test_preview_rejects_non_object_options(api, live, archive_dir):
     r = api.post(f"{live}/api/tasks/preview",
                  json={"target": "image2pdf", "options": ["not-an-object"],
                        "source_folder": str(archive_dir)}, timeout=20)
-    assert r.status_code == 400 and "必须是对象" in r.json()["detail"]
+    assert r.status_code == 400 and "任务选项必须是 JSON 对象" in r.json()["detail"]
 
 
 def test_preview_requires_source(api, live):

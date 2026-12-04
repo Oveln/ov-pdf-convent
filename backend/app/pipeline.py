@@ -144,13 +144,13 @@ def _opt_int(options: dict, key: str, label: str, lo: int, hi: int) -> None:
         return
     raw = options[key]
     if isinstance(raw, bool):  # JSON true/false 不当数字用
-        raise ValueError(f"{label}必须是数字，不能是 true/false")
+        raise ValueError(f"{label} 必须是数字，不能是布尔值")
     try:
         val = int(raw)
     except (TypeError, ValueError):
-        raise ValueError(f"{label}必须是数字，收到：{raw!r}") from None
+        raise ValueError(f"{label} 必须是数字，收到：{raw!r}") from None
     if val < lo or val > hi:
-        raise ValueError(f"{label}应在 {lo}–{hi} 之间，收到：{val}")
+        raise ValueError(f"{label} 应在 {lo}–{hi} 之间，收到：{val}")
 
 
 def validate_options(target: str, options: dict) -> dict:
@@ -161,7 +161,7 @@ def validate_options(target: str, options: dict) -> dict:
     前端只看到「任务失败」且错误是英文堆栈；这里在收文件/落盘之前就拦掉。
     """
     if not isinstance(options, dict):
-        raise ValueError("options 必须是 JSON 对象")
+        raise ValueError("任务选项必须是 JSON 对象")
     opts = options
 
     _opt_int(opts, "dpi", "DPI", 72, 600)
@@ -177,11 +177,11 @@ def validate_options(target: str, options: dict) -> dict:
         if allowed and fmt not in allowed:
             labels = {"searchable": "双层PDF（可搜索）", "pdf": "普通PDF（仅图像）", "tif": "多页TIF"}
             allow_text = " / ".join(labels.get(x, x) for x in allowed)
-            raise ValueError(f"输出格式不支持：{fmt}（本方向只能选 {allow_text}）")
+            raise ValueError(f"当前选择的输出格式不受支持（本方向可选：{allow_text}）")
 
     if "layout" in opts and opts["layout"] is not None:
         if str(opts["layout"]) not in ("by_volume", "flat"):
-            raise ValueError("布局只能是 by_volume（按案卷）或 flat（平铺）")
+            raise ValueError("布局只能是按案卷或平铺")
 
     if "page_sep" in opts and opts["page_sep"] is not None:
         if not isinstance(opts["page_sep"], str) or not opts["page_sep"].strip():
@@ -192,12 +192,12 @@ def validate_options(target: str, options: dict) -> dict:
         if not isinstance(pattern, str):
             raise ValueError("命名模板必须是文本，例如 {file_no}_{title}")
         if "/" in pattern or "\\" in pattern:
-            raise ValueError("命名模板不能包含路径分隔符 \\ 或 /")
+            raise ValueError("命名模板中不能包含路径分隔符（\\ 或 /）")
 
     if "rows" in opts and opts["rows"] is not None:
         rows = opts["rows"]
         if not isinstance(rows, list):
-            raise ValueError("分件表 rows 必须是数组（每行一个对象）")
+            raise ValueError("分件表的行列表必须是数组（每行一个对象）")
         for i, row in enumerate(rows, 1):
             if not isinstance(row, dict):
                 raise ValueError(f"分件表第 {i} 行不是对象，请重新导入或填写分件表")
@@ -205,7 +205,7 @@ def validate_options(target: str, options: dict) -> dict:
     if "columns" in opts and opts["columns"] is not None:
         cols = opts["columns"]
         if not isinstance(cols, dict):
-            raise ValueError("分件表列位置 columns 必须是对象（如 {\"volume_no\": 1}）")
+            raise ValueError("分件表列位置设置必须是对象（例如 {\"volume_no\": 1}）")
         for key, label in (
             ("volume_no", "案卷级档号列"),
             ("file_no", "文件级档号列"),
@@ -216,18 +216,18 @@ def validate_options(target: str, options: dict) -> dict:
             if key not in cols or cols[key] is None:
                 continue
             if isinstance(cols[key], bool):
-                raise ValueError(f"分件表{label}必须是数字（0 = 自动识别）")
+                raise ValueError(f"分件表{label}必须是数字（0 表示自动识别）")
             try:
                 int(cols[key])
             except (TypeError, ValueError):
-                raise ValueError(f"分件表{label}必须是数字（0 = 自动识别），收到：{cols[key]!r}") from None
+                raise ValueError(f"分件表{label}必须是数字（0 表示自动识别），收到：{cols[key]!r}") from None
 
     if "excel" in opts and opts["excel"] is not None:
         excel = opts["excel"]
         if not isinstance(excel, str):
             raise ValueError("Excel 分件表路径必须是文本")
         if excel.strip() and Path(excel.strip()).suffix.lower() not in (".xlsx", ".xls"):
-            raise ValueError(f"Excel 分件表必须是 .xlsx / .xls 文件：{excel}")
+            raise ValueError("Excel 分件表必须是 .xlsx 或 .xls 文件")
 
     if "output_dir" in opts and opts["output_dir"] is not None:
         out = opts["output_dir"]
@@ -838,6 +838,8 @@ class Pipeline:
         self._pool: ThreadPoolExecutor | None = None
         self._pool_size = 0
         self._pool_lock = threading.Lock()
+        # 提交线程并发时，最终查重与登记必须原子完成；不复用工作池/引擎锁。
+        self._submission_lock = threading.Lock()
         self._active = 0  # 进行中任务数：换池只允许在 0 时发生
         self._engines: dict[int, object] = {}  # 线程 ident -> 引擎实例
         self._engine_lock = threading.Lock()
@@ -960,37 +962,38 @@ class Pipeline:
         各 worker 沿用旧 fallback。**这是页数的唯一计数入口之一（另一处是
         路由层的快照复核），规划阶段不再各自读盘数页。**
         """
-        if fingerprint:
-            dup = self.find_active_by_fingerprint(fingerprint)
-            if dup is not None:
-                return dup
-        options = validate_options(target, options) if isinstance(options, dict) else options
-        tid = uuid.uuid4().hex[:12]
-        # 输出根在**提交时刻**固化：排队期间用户改配置目录，本任务仍落提交时的根
-        t = Task(id=tid, target=target, options=options, source_folder=source_folder,
-                 fingerprint=fingerprint, out_root=str(settings.get_output_dir()))
-        root = Path(source_folder) if source_folder else None
-        meta = file_meta or {}
-        for name, p in saved:
-            t.paths[name] = str(p)
-            m = meta.get(name) or {}
-            t.files.append(FileState(
-                name=name,
-                pages=int(m.get("pages") or 0),
-                size=int(m.get("size") or 0),
-                rel=str(m.get("rel") or ""),
-            ))
-            t.rel[name] = _rel_dir(Path(p).parent, root)
-        self.tasks[tid] = t
-        self._order.append(tid)
-        metrics.queue_depth += 1
-        _log(t, "info", f"任务创建 target={target}，输入 {len(saved)} 个文件"
-                        + (f"，源目录 {source_folder}" if source_folder else ""))
-        bus.publish("task_update", t.summary())
-        fut = self.orch.submit(self._run_task, t)
-        # 兜底：线程池会吞掉未捕获异常，这里保证「任务一定会收尾」（状态/队列/事件）
-        fut.add_done_callback(lambda f, task=t: self._on_task_future_done(f, task))
-        return t
+        with self._submission_lock:
+            if fingerprint:
+                dup = self.find_active_by_fingerprint(fingerprint)
+                if dup is not None:
+                    return dup
+            options = validate_options(target, options) if isinstance(options, dict) else options
+            tid = uuid.uuid4().hex[:12]
+            # 输出根在**提交时刻**固化：排队期间用户改配置目录，本任务仍落提交时的根
+            t = Task(id=tid, target=target, options=options, source_folder=source_folder,
+                     fingerprint=fingerprint, out_root=str(settings.get_output_dir()))
+            root = Path(source_folder) if source_folder else None
+            meta = file_meta or {}
+            for name, p in saved:
+                t.paths[name] = str(p)
+                m = meta.get(name) or {}
+                t.files.append(FileState(
+                    name=name,
+                    pages=int(m.get("pages") or 0),
+                    size=int(m.get("size") or 0),
+                    rel=str(m.get("rel") or ""),
+                ))
+                t.rel[name] = _rel_dir(Path(p).parent, root)
+            self.tasks[tid] = t
+            self._order.append(tid)
+            metrics.queue_depth += 1
+            _log(t, "info", f"任务创建 target={target}，输入 {len(saved)} 个文件"
+                            + (f"，源目录 {source_folder}" if source_folder else ""))
+            bus.publish("task_update", t.summary())
+            fut = self.orch.submit(self._run_task, t)
+            # 兜底：线程池会吞掉未捕获异常，这里保证「任务一定会收尾」（状态/队列/事件）
+            fut.add_done_callback(lambda f, task=t: self._on_task_future_done(f, task))
+            return t
 
     def find_active_by_fingerprint(self, fingerprint: str) -> Task | None:
         """按指纹找排队/运行中的同参任务（提交幂等去重）；终态任务不参与。"""

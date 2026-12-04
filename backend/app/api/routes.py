@@ -17,6 +17,8 @@ from urllib.parse import quote
 import pymupdf as fitz
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import FormData
 from starlette.formparsers import MultiPartException
 from PIL import Image
 
@@ -33,6 +35,13 @@ logger = logging.getLogger(__name__)
 
 _SAFE = re.compile(r"[^A-Za-z0-9_\-\u4e00-\u9fff.() ]")
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _task_options_error_detail(error: ValueError) -> str:
+    """把选项校验错误包装成面向用户的提交提示。"""
+    reason = str(error).split("，收到：", 1)[0]
+    reason = re.sub(r"\b(?:None|null)\b", "空值", reason)
+    return f"任务选项不正确：{reason}；本次没有创建任务；请修改对应选项后重试。"
 
 
 def _safe_name(name: str) -> str:
@@ -53,13 +62,6 @@ def _tmp_path(filename: str) -> Path:
     d = settings.DATA_DIR / "tmp"
     d.mkdir(parents=True, exist_ok=True)
     return d / f"{int(time.time() * 1000)}_{_safe_name(filename)}"
-
-
-async def _save_upload(uf: UploadFile, dest: Path) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with open(dest, "wb") as fh:
-        while chunk := await uf.read(1 << 20):
-            fh.write(chunk)
 
 
 # /api/system 用：进程级运行信息（本模块导入时间 ≈ 服务启动时间）
@@ -118,7 +120,7 @@ def set_active_engine(payload: dict):
     引擎之后是全部线程实例 + 子进程），正在识别的任务会当场断线；界面上的
     「运行中暂不能切换」只是前端守卫，刷新即失效，服务端必须兜底。
     """
-    # list() 快照：create_task 在事件循环线程插入 tasks，同步路由在线程池里跑，
+    # list() 快照：create_task 在线程池里插入 tasks，其它同步路由也在线程池里跑，
     # 直接迭代活 dict 会撞 "dictionary changed size during iteration"
     active = sum(1 for t in list(pipeline.tasks.values()) if pipeline.is_active(t))
     if active:
@@ -637,16 +639,16 @@ def _scan_entries(
     try:
         scan = fsmod.scan_folder(folder, recursive, defer_pages=True)
     except FileNotFoundError as e:
-        raise HTTPException(400, str(e)) from e
+        raise HTTPException(400, "源目录不存在：无法建立文件清单；本次没有创建任务；请确认磁盘已连接并重新选择目录。") from e
     except NotADirectoryError as e:
-        raise HTTPException(400, str(e)) from e
+        raise HTTPException(400, "源路径不是目录：无法建立文件清单；本次没有创建任务；请选择包含图像或 PDF 的文件夹后重试。") from e
     except OSError as e:
-        raise HTTPException(400, f"目录不可读：{humanize(e)}") from e
+        raise HTTPException(400, "源目录不可读：无法建立文件清单；本次没有创建任务；请确认目录访问权限和磁盘连接后重试。") from e
     files = scan["files"]
     if not files:
         raise HTTPException(
             400,
-            "目录里没有可处理的图像/PDF（支持 TIF/TIFF、PDF、PNG、JPG、BMP、WebP）",
+            "源目录里没有可处理的图像/PDF：本次没有创建任务；请放入 TIF/TIFF、PDF、PNG、JPG、BMP 或 WebP 文件后重试。",
         )
     fsmod.fill_pages_from_snapshot(files, snapshot)
     seen: dict[str, int] = {}
@@ -688,9 +690,9 @@ def _form_bool(value: str | None, default: bool = True) -> bool:
         return True
     if s in _FORM_FALSE:
         return False
-    # 与 main.py 的 RequestValidationError 中文化同构（bool_parsing → 应为 true/false）
+    # 保留 422 参数错误语义，提示用户重新选择子目录选项。
     raise HTTPException(
-        422, "请求参数不正确：recursive（应为 true/false）。请检查后重试。")
+        422, "任务的子目录选项不正确：本次没有创建任务；请重新选择是否包含子目录后重试。")
 
 
 @router.post("/tasks")
@@ -705,8 +707,8 @@ async def create_task(request: Request):
     ``snapshot``（可选，JSON 数组 ``[{path,size,mtime,pages}]``）：前端扫描结果
     快照。服务端按 size+mtime 复核（见 :func:`_scan_entries`），一致的文件复用
     页数不再打开文件——「选目录已数过页 → 提交不再重扫」；不带快照的旧调用
-    行为不变。缺 target / recursive 非法 / 文本字段被传成文件 → 422（文案与
-    ``main.py`` 的 ``RequestValidationError`` 处理器同构）；未知 target → 400。
+    行为不变。缺 target / recursive 非法 / 文本字段被传成文件 → 422；
+    未知 target → 400。
     """
     try:
         form = await request.form(max_part_size=_MAX_FORM_PART_SIZE)
@@ -717,13 +719,18 @@ async def create_task(request: Request):
             f"（单个表单字段上限 {_MAX_FORM_PART_SIZE // (1024 * 1024)} MiB）",
         ) from None
 
+    return await run_in_threadpool(_create_task_sync, form)
+
+
+def _create_task_sync(form: FormData) -> dict:
+    """表单解析后的同步提交整段离开事件循环，扫描和登记都可能读盘。"""
     def _field(name: str, default: str | None = None) -> str | None:
         value = form.get(name)
         if value is None:
             return default
         if hasattr(value, "read"):  # UploadFile：文本字段被当文件上传
             raise HTTPException(
-                422, f"请求参数不正确：{name}（应为文本）。请检查后重试。")
+                422, "任务提交参数应为文本却收到了文件：本次没有创建任务；请重新选择转换方向、源目录和选项后重试。")
         return str(value)
 
     source_folder = _field("source_folder")
@@ -733,32 +740,32 @@ async def create_task(request: Request):
     snapshot = _field("snapshot")
     if target is None:
         raise HTTPException(
-            422, "请求参数不正确：target（缺少必填项）。请检查后重试。")
+            422, "任务缺少转换方向：本次没有创建任务；请选择转换方向后重试。")
     if target not in TARGETS:
-        raise HTTPException(400, f"未知 target: {target}")
+        raise HTTPException(400, "任务转换方向不受支持：本次没有创建任务；请在界面重新选择转换方向后重试。")
     try:
         opts = json.loads(options or "{}")
     except json.JSONDecodeError:
-        raise HTTPException(400, "options 不是合法 JSON")
+        raise HTTPException(400, "任务选项不是合法 JSON：本次没有创建任务；请重新设置转换选项后重试。")
     if not isinstance(opts, dict):
         # 历史缺陷：options="[]"/"null" 会在 _run_task 里 AttributeError → 僵尸任务
-        raise HTTPException(400, "options 必须是 JSON 对象")
+        raise HTTPException(400, "任务选项必须是 JSON 对象：本次没有创建任务；请重新设置转换选项后重试。")
     # 选项校验放在扫目录之前：非法 dpi/格式/rows 直接 400，别建出注定失败的任务
     try:
         validate_options(target, opts)
     except ValueError as e:
-        raise HTTPException(400, str(e)) from e
+        raise HTTPException(400, _task_options_error_detail(e)) from e
 
     # 分件表为空在建任务前拦下。excel 路径不存在时**不**在这里拦：让任务跑起来失败
     # 并把错误写进 Task.logs。
     if target == "split_merge":
         has_rows = bool(opts.get("rows")) or bool(str(opts.get("excel") or "").strip())
         if not has_rows:
-            raise HTTPException(400, "分件表为空：请先导入或填写分件表")
+            raise HTTPException(400, "分件表为空：本次没有创建任务；请先导入或填写分件表后重试。")
 
     src_folder = str(source_folder or "").strip()
     if not src_folder:
-        raise HTTPException(400, "source_folder 不能为空（请先选择要处理的文件夹）")
+        raise HTTPException(400, "任务源目录为空：本次没有创建任务；请先选择要处理的文件夹后重试。")
 
     # 提交幂等（P1）：同一源目录 + 同参数的任务还在排队/运行中时，重复提交直接
     # 复用既有任务 —— 前端的防重复守卫一刷新就失效，这里是最后一道防线。
@@ -786,7 +793,7 @@ def preview_task(payload: dict):
         raise HTTPException(400, f"未知 target: {target}")
     opts = body.get("options") or {}
     if not isinstance(opts, dict):
-        raise HTTPException(400, "options 必须是对象")
+        raise HTTPException(400, "任务选项必须是 JSON 对象")
 
     src_folder = str(body.get("source_folder") or "").strip()
     if not src_folder:
@@ -870,14 +877,24 @@ def sheet_validate(payload: dict):
 @router.post("/sheet/parse")
 async def sheet_parse(file: UploadFile = File(...)):
     """导入分件表 xlsx，返回规范化的行。"""
+    return await run_in_threadpool(_sheet_parse_sync, file)
+
+
+def _sheet_parse_sync(file: UploadFile) -> dict:
+    """上传文件可能已落盘；读取、写入、解析和清理均在线程池完成。"""
     from ..core import sheet as sheetmod
 
-    tmp = _tmp_path(file.filename or "分件表.xlsx")
-    await _save_upload(file, tmp)
+    tmp = _tmp_path(f"{uuid.uuid4().hex}_{file.filename or '分件表.xlsx'}")
     try:
+        with tmp.open("wb") as dest:
+            while chunk := file.file.read(1 << 20):
+                dest.write(chunk)
         rows = sheetmod.read_sheet_xlsx(tmp)
     except Exception as e:  # noqa: BLE001 - 损坏/加密/非 xlsx 一律给中文原因
-        raise HTTPException(400, f"分件表解析失败：{humanize(e)}") from e
+        logger.warning("分件表解析失败", exc_info=True)
+        raise HTTPException(
+            400, "分件表解析失败：文件无法读取或不是有效的 xlsx；本次没有导入任何行；"
+            "请确认文件可访问，并用 Excel 打开另存为 .xlsx 后重试。") from e
     finally:
         tmp.unlink(missing_ok=True)
     return {"rows": rows}

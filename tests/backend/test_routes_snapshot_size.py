@@ -252,7 +252,7 @@ def test_recursive_various_spellings(tmp_path, src_dir, no_run):
 
 
 def test_missing_target_422_same_as_fastapi_path(tmp_path, src_dir):
-    """缺 target → 422，文案与 base 的 RequestValidationError 中文化逐字一致。
+    """缺 target → 422，提示缺少转换方向及重试步骤。
 
     （契约保持：``test_api_tasks_lifecycle.test_create_task_missing_target_422``
     依赖 422，不得改成 400。）
@@ -260,22 +260,22 @@ def test_missing_target_422_same_as_fastapi_path(tmp_path, src_dir):
     detail = _expect_http(
         {k: v for k, v in _base_fields(tmp_path, src_dir).items()
          if k != "target"},
-        422, "请求参数不正确：target（缺少必填项）。请检查后重试。")
-    assert detail == "请求参数不正确：target（缺少必填项）。请检查后重试。"
+        422, "任务缺少转换方向：本次没有创建任务；请选择转换方向后重试。")
+    assert detail == "任务缺少转换方向：本次没有创建任务；请选择转换方向后重试。"
 
 
 def test_unknown_target_still_400(tmp_path, src_dir):
-    _expect_http(_base_fields(tmp_path, src_dir, target=""), 400, "未知 target")
+    _expect_http(_base_fields(tmp_path, src_dir, target=""), 400, "转换方向不受支持")
     _expect_http(_base_fields(tmp_path, src_dir, target="bogus"), 400,
-                 "未知 target")
+                 "转换方向不受支持")
 
 
 def test_invalid_recursive_422(tmp_path, src_dir):
     """recursive 传非法值（如 abc）→ 422（应为 true/false），不静默回落 True。"""
     detail = _expect_http(
         _base_fields(tmp_path, src_dir, recursive="abc"),
-        422, "请求参数不正确：recursive（应为 true/false）。请检查后重试。")
-    assert detail == "请求参数不正确：recursive（应为 true/false）。请检查后重试。"
+        422, "任务的子目录选项不正确：本次没有创建任务；请重新选择是否包含子目录后重试。")
+    assert detail == "任务的子目录选项不正确：本次没有创建任务；请重新选择是否包含子目录后重试。"
 
 
 def test_text_field_sent_as_file_422(tmp_path, src_dir):
@@ -293,7 +293,7 @@ def test_text_field_sent_as_file_422(tmp_path, src_dir):
     with pytest.raises(fastapi.HTTPException) as ei:
         asyncio.run(routes.create_task(request))
     assert ei.value.status_code == 422
-    assert "请求参数不正确：target（应为文本）。请检查后重试。" == ei.value.detail
+    assert "任务提交参数应为文本却收到了文件：本次没有创建任务；请重新选择转换方向、源目录和选项后重试。" == ei.value.detail
 
 
 def test_oversized_part_returns_chinese_400(tmp_path, src_dir, monkeypatch):

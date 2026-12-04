@@ -297,7 +297,7 @@ def test_config_rejects_missing_drive_zh(api, live):
         ({"rotate_deg": 45}, "旋转角度"),
         ({"output_format": "tif"}, "输出格式"),  # image2pdf 只能 searchable/pdf
         ({"layout": "whatever"}, "布局"),
-        ({"rows": "不是数组"}, "rows"),
+        ({"rows": "不是数组"}, "行列表"),
     ],
 )
 def test_invalid_options_400_zh(api, live, tmp_path, sample_png, options, hint):
