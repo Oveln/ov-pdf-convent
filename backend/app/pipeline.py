@@ -838,6 +838,8 @@ class Pipeline:
         self._pool: ThreadPoolExecutor | None = None
         self._pool_size = 0
         self._pool_lock = threading.Lock()
+        # 提交线程并发时，最终查重与登记必须原子完成；不复用工作池/引擎锁。
+        self._submission_lock = threading.Lock()
         self._active = 0  # 进行中任务数：换池只允许在 0 时发生
         self._engines: dict[int, object] = {}  # 线程 ident -> 引擎实例
         self._engine_lock = threading.Lock()
@@ -960,37 +962,38 @@ class Pipeline:
         各 worker 沿用旧 fallback。**这是页数的唯一计数入口之一（另一处是
         路由层的快照复核），规划阶段不再各自读盘数页。**
         """
-        if fingerprint:
-            dup = self.find_active_by_fingerprint(fingerprint)
-            if dup is not None:
-                return dup
-        options = validate_options(target, options) if isinstance(options, dict) else options
-        tid = uuid.uuid4().hex[:12]
-        # 输出根在**提交时刻**固化：排队期间用户改配置目录，本任务仍落提交时的根
-        t = Task(id=tid, target=target, options=options, source_folder=source_folder,
-                 fingerprint=fingerprint, out_root=str(settings.get_output_dir()))
-        root = Path(source_folder) if source_folder else None
-        meta = file_meta or {}
-        for name, p in saved:
-            t.paths[name] = str(p)
-            m = meta.get(name) or {}
-            t.files.append(FileState(
-                name=name,
-                pages=int(m.get("pages") or 0),
-                size=int(m.get("size") or 0),
-                rel=str(m.get("rel") or ""),
-            ))
-            t.rel[name] = _rel_dir(Path(p).parent, root)
-        self.tasks[tid] = t
-        self._order.append(tid)
-        metrics.queue_depth += 1
-        _log(t, "info", f"任务创建 target={target}，输入 {len(saved)} 个文件"
-                        + (f"，源目录 {source_folder}" if source_folder else ""))
-        bus.publish("task_update", t.summary())
-        fut = self.orch.submit(self._run_task, t)
-        # 兜底：线程池会吞掉未捕获异常，这里保证「任务一定会收尾」（状态/队列/事件）
-        fut.add_done_callback(lambda f, task=t: self._on_task_future_done(f, task))
-        return t
+        with self._submission_lock:
+            if fingerprint:
+                dup = self.find_active_by_fingerprint(fingerprint)
+                if dup is not None:
+                    return dup
+            options = validate_options(target, options) if isinstance(options, dict) else options
+            tid = uuid.uuid4().hex[:12]
+            # 输出根在**提交时刻**固化：排队期间用户改配置目录，本任务仍落提交时的根
+            t = Task(id=tid, target=target, options=options, source_folder=source_folder,
+                     fingerprint=fingerprint, out_root=str(settings.get_output_dir()))
+            root = Path(source_folder) if source_folder else None
+            meta = file_meta or {}
+            for name, p in saved:
+                t.paths[name] = str(p)
+                m = meta.get(name) or {}
+                t.files.append(FileState(
+                    name=name,
+                    pages=int(m.get("pages") or 0),
+                    size=int(m.get("size") or 0),
+                    rel=str(m.get("rel") or ""),
+                ))
+                t.rel[name] = _rel_dir(Path(p).parent, root)
+            self.tasks[tid] = t
+            self._order.append(tid)
+            metrics.queue_depth += 1
+            _log(t, "info", f"任务创建 target={target}，输入 {len(saved)} 个文件"
+                            + (f"，源目录 {source_folder}" if source_folder else ""))
+            bus.publish("task_update", t.summary())
+            fut = self.orch.submit(self._run_task, t)
+            # 兜底：线程池会吞掉未捕获异常，这里保证「任务一定会收尾」（状态/队列/事件）
+            fut.add_done_callback(lambda f, task=t: self._on_task_future_done(f, task))
+            return t
 
     def find_active_by_fingerprint(self, fingerprint: str) -> Task | None:
         """按指纹找排队/运行中的同参任务（提交幂等去重）；终态任务不参与。"""
