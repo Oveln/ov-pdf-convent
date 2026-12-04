@@ -153,6 +153,22 @@ export const api = {
 
   sheetTemplateUrl: '/api/sheet/template',
 
+  /**
+   * 导出件数页数汇总 xlsx（Sheet 1 案卷件数/页数，Sheet 2 每件页数）。
+   * 导入分件表后即可导出，不需要先扫描完或开始合并。
+   */
+  exportSheetSummary: async (
+    rows: SheetRow[],
+    totalPages: number,
+    volumes?: { name: string; pages: number }[],
+    filename = '分件统计.xlsx',
+  ): Promise<void> =>
+    downloadBlob('/api/sheet/summary', filename, {
+      rows,
+      total_pages: totalPages,
+      ...(volumes && volumes.length > 0 ? { volumes } : {}),
+    }),
+
   /* ---------------- 任务 ---------------- */
 
   cancel: (id: string): Promise<{ ok: boolean }> =>

@@ -1006,6 +1006,23 @@ _CATALOG_COLUMNS: tuple[tuple[str, str, int, str], ...] = (
     ("extra", "备注", 16, "str"),
 )
 
+#: 件数页数汇总（任务 16）：Sheet 1「案卷汇总」
+_SUMMARY_VOLUME_COLUMNS: tuple[tuple[str, str, int, str], ...] = (
+    ("volume_label", "案卷题名", 28, "str"),
+    ("files", "案卷件数", 10, "num"),
+    ("pages", "案卷页数", 10, "num"),
+)
+
+#: 件数页数汇总（任务 16）：Sheet 2「文件页数」
+_SUMMARY_FILE_COLUMNS: tuple[tuple[str, str, int, str], ...] = (
+    ("file_no", "文件级档号", 24, "str"),
+    ("pages", "页数", 12, "num"),
+)
+
+#: 汇总跳过行的原因文案（页号解析不出来时写进 Sheet 2，不写 0）
+SUMMARY_UNPARSED_REASON = ISSUE_TEXT[ISSUE_PAGE_SPEC_UNPARSED]
+SUMMARY_INVALID_SPAN_REASON = "页号区间无效"
+
 _HEADER_FILL = PatternFill("solid", fgColor="EEF1F5")
 _THIN = Side(style="thin", color="BFBFBF")
 _BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
@@ -1077,3 +1094,147 @@ def write_sheet_xlsx(
     wb.save(str(out))
     wb.close()
     return out
+
+
+# ---------------------------------------------------------------- 件数页数汇总（任务 16）
+
+
+def _volume_label(row: SheetRow) -> str:
+    """Sheet 1 第一列取哪一列：**案卷级档号**（客户口径可能改成案卷题名，只改这里）。"""
+    return _as_text(row.volume_no)
+
+
+def _summary_row_blank(row: SheetRow) -> bool:
+    """整行没有任何业务信息（前端表尾没填的空白行）→ 汇总表不占一行、也不计跳过。"""
+    return not any(
+        _as_text(getattr(row, name, ""))
+        for name in ("volume_no", "file_no", "page_spec", "title", "extra")
+    )
+
+
+def _summary_pages(row: SheetRow) -> int:
+    """有效行页数：resolve 之后的 ``end - start + 1``。"""
+    return int(row.pages) if row.pages > 0 else 0
+
+
+def _summary_skip_reason(row: SheetRow) -> str:
+    """无效行在 Sheet 2 页数列写出的明确原因（不写 0）。"""
+    if ISSUE_PAGE_SPEC_UNPARSED in row.issues:
+        return SUMMARY_UNPARSED_REASON
+    if row.start < 1:
+        return ISSUE_TEXT[ISSUE_START_LT_1]
+    return SUMMARY_INVALID_SPAN_REASON
+
+
+def _summary_valid(row: SheetRow) -> bool:
+    """Sheet 1 统计口径：页号能解析且回填出 1 基、end ≥ start 的区间。"""
+    return (
+        ISSUE_PAGE_SPEC_UNPARSED not in row.issues
+        and row.start >= 1
+        and row.pages > 0
+    )
+
+
+def write_summary_xlsx(
+    rows: "Sequence[Mapping[str, Any] | SheetRow]",
+    out_path: str | Path,
+    total_pages: int = 0,
+    mode: str = MODE_AUTO,
+    volumes: Sequence[Mapping[str, Any]] | None = None,
+) -> None:
+    """写出两工作表统计：Sheet 1「案卷汇总」、Sheet 2「文件页数」。
+
+    Sheet 1：``案卷题名``（当前取案卷级档号，见 :func:`_volume_label`）/
+    ``案卷件数`` / ``案卷页数``；顺序 = 分件表里案卷首次出现的顺序；只统计有效行
+    （页号解析成功且回填出合法区间），末尾有跳过行时追加一行中文说明。
+
+    Sheet 2：``文件级档号`` / ``页数``；顺序 = 分件表行序；有效行写整数页数，
+    无效行在页数列写明确原因（如「页号无法解析」），**不写 0**。
+
+    纯计算 + 只写 ``out_path``：不扫描源目录、不打开源图像、不读 DATA_DIR。
+    传入 ``volumes`` 时仅用于 :func:`resolve_rows` 的卷内页号换算。
+    """
+    items = [SheetRow.from_dict(_as_row(r)) for r in (rows or [])]
+    resolved = [
+        SheetRow.from_dict(r)
+        for r in resolve_rows(items, _as_int(total_pages), mode, volumes=volumes)["rows"]
+    ]
+
+    volume_order: list[str] = []
+    volume_stats: dict[str, list[int]] = {}
+    file_lines: list[tuple[str, Any]] = []
+    skipped = 0
+    for row in resolved:
+        if _summary_row_blank(row):
+            continue
+        label = _volume_label(row)
+        if label not in volume_stats:
+            volume_order.append(label)
+            volume_stats[label] = [0, 0]
+        if _summary_valid(row):
+            volume_stats[label][0] += 1
+            volume_stats[label][1] += _summary_pages(row)
+            file_lines.append((row.file_no, _summary_pages(row)))
+        else:
+            skipped += 1
+            file_lines.append((row.file_no, _summary_skip_reason(row)))
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "案卷汇总"
+    for col, (_key, header, width, _kind) in enumerate(_SUMMARY_VOLUME_COLUMNS, start=1):
+        cell = ws.cell(row=1, column=col, value=header)
+        cell.font = _HEADER_FONT
+        cell.fill = _HEADER_FILL
+        cell.alignment = _CENTER
+        cell.border = _BORDER
+        ws.column_dimensions[get_column_letter(col)].width = width
+    for i, label in enumerate(volume_order, start=2):
+        files, pages = volume_stats[label]
+        for col, value, kind in (
+            (1, label, "str"),
+            (2, int(files), "num"),
+            (3, int(pages), "num"),
+        ):
+            cell = ws.cell(row=i, column=col, value=value)
+            cell.border = _BORDER
+            cell.alignment = _CENTER if kind == "num" else _LEFT
+            if kind == "num":
+                cell.number_format = "0"
+    if skipped:
+        cell = ws.cell(
+            row=len(volume_order) + 2,
+            column=1,
+            value=f"另有 {skipped} 行因页号无法解析被跳过",
+        )
+        cell.alignment = _LEFT
+    ws.freeze_panes = "A2"
+    ws.sheet_view.zoomScale = 100
+
+    ws2 = wb.create_sheet("文件页数")
+    for col, (_key, header, width, _kind) in enumerate(_SUMMARY_FILE_COLUMNS, start=1):
+        cell = ws2.cell(row=1, column=col, value=header)
+        cell.font = _HEADER_FONT
+        cell.fill = _HEADER_FILL
+        cell.alignment = _CENTER
+        cell.border = _BORDER
+        ws2.column_dimensions[get_column_letter(col)].width = width
+    for i, (file_no, pages) in enumerate(file_lines, start=2):
+        c1 = ws2.cell(row=i, column=1, value=file_no)
+        c1.border = _BORDER
+        c1.alignment = _LEFT
+        c2 = ws2.cell(row=i, column=2, value=pages)
+        c2.border = _BORDER
+        if isinstance(pages, int):
+            c2.alignment = _CENTER
+            c2.number_format = "0"
+        else:
+            c2.alignment = _LEFT
+    ws2.freeze_panes = "A2"
+    ws2.sheet_view.zoomScale = 100
+
+    out = Path(out_path)
+    if out.parent and not out.parent.exists():
+        out.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(out))
+    wb.close()

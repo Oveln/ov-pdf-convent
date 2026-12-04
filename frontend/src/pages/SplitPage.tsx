@@ -822,6 +822,24 @@ export function SplitPage({
     }
   }
 
+  /** 更多 → 分件表：导出两工作表统计（案卷件数/页数、每件页数），不等扫描/合并 */
+  const exportSheetSummary = async () => {
+    if (rowsRef.current.length === 0) {
+      toast.error('分件表为空：本次没有导出；请先导入或填写分件表后重试。')
+      return
+    }
+    try {
+      await api.exportSheetSummary(
+        rowsRef.current.map(toSheetRow),
+        totalPages,
+        volumePages ?? undefined,
+      )
+      toast.success('已导出分件统计.xlsx')
+    } catch (e) {
+      toast.error(stepFailed('分件表', '导出', e))
+    }
+  }
+
   /** 清空面板（更多 → 维护）：只清本页工作状态，不动已产出的文件 */
   const clearPanel = () => {
     setRows([])
@@ -1326,6 +1344,13 @@ export function SplitPage({
           disabled: rows.length === 0,
           title: '把当前分件表导出为 Excel（可再导入）',
           onSelect: () => void exportSheet(),
+        },
+        {
+          label: '导出件数页数汇总',
+          icon: FileSpreadsheet,
+          disabled: rows.length === 0,
+          title: '导出两工作表统计：各案卷件数/页数、每件文件页数（导入分件表后即可导出）',
+          onSelect: () => void exportSheetSummary(),
         },
         {
           label: '下载模板',

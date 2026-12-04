@@ -1000,6 +1000,46 @@ def sheet_export(payload: dict):
     return _xlsx_response(out, filename)
 
 
+@router.post("/sheet/summary")
+def sheet_summary(payload: dict):
+    """导出件数页数汇总 xlsx（两工作表；导入分件表后即可导出，不等扫描/合并）。
+
+    纯统计：不扫描源目录、不打开源图像、不读 DATA_DIR；只按分件表行 + 可选
+    的 ``total_pages`` / ``volumes`` 调用 ``sheet.resolve_rows``。
+    """
+    from ..core import sheet as sheetmod
+
+    body = payload or {}
+    rows = _sheet_rows_of(body)
+    meaningful = [
+        row for row in rows
+        if any(str(row.get(name) or "").strip() for name in sheetmod.POSITIONAL_FIELDS)
+    ]
+    if not meaningful:
+        raise HTTPException(
+            400, "分件表为空：本次没有导出；请先导入或填写分件表后重试。")
+    total = _sheet_total_of(body)
+    volumes = body.get("volumes")
+    if volumes is not None and not isinstance(volumes, list):
+        raise HTTPException(
+            400, "案卷列表（volumes）必须是数组（[{name, pages}]），"
+                 "本次没有导出分件统计。请重新扫描目录后重试。")
+    mode = str(body.get("mode") or "auto")
+    filename = _safe_name(str(body.get("filename") or "分件统计.xlsx"))
+    if not filename.lower().endswith(".xlsx"):
+        filename += ".xlsx"
+    out = _tmp_path(filename)
+    try:
+        sheetmod.write_summary_xlsx(
+            rows, out, total_pages=total, mode=mode, volumes=volumes)
+    except Exception as e:  # noqa: BLE001
+        out.unlink(missing_ok=True)
+        raise HTTPException(
+            400, f"导出件数页数汇总失败：{humanize(e)}；本次没有生成文件。"
+                 "请检查分件表页号后重试。") from e
+    return _xlsx_response(out, filename)
+
+
 @router.get("/sheet/template")
 def sheet_template():
     """下载空白分件表模板（列结构同客户既有模板）。"""
