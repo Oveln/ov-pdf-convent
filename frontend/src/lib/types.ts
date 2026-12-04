@@ -15,6 +15,21 @@ export interface ArchiveStat {
   volumes: number
   items: number
   pages: number
+  /** 按卷惰性执行时的失败卷数（成功卷才计入 volumes/items/pages） */
+  failed_volumes?: number
+}
+
+/** 失败卷：任务详情用；列表接口只给 volume_failure_count */
+export interface VolumeFailure {
+  volume_id: number
+  volume: string
+  reason: string
+  kind: string
+  declared_pages: number | null
+  actual_pages: number | null
+  stage: string
+  affected_item_ids: string[]
+  files?: string[]
 }
 
 export interface TaskSummary {
@@ -30,6 +45,9 @@ export interface TaskSummary {
   error: string
   out_dir: string
   archive?: ArchiveStat | null
+  result?: string
+  volume_failure_count?: number
+  volume_failures?: VolumeFailure[]
 }
 
 /** WS `file_update` 增量事件：只带一件的状态，前端按行合并进已有 TaskSummary */

@@ -997,7 +997,7 @@ def get_task(tid: str):
     t = pipeline.tasks.get(tid)
     if not t:
         raise HTTPException(404, "任务不存在")
-    return t.summary()
+    return t.summary(include_failures=True)
 
 
 #: 任务清单的状态列用中文（FileState.status 是英文枚举）
@@ -1060,6 +1060,22 @@ def export_task(tid: str):
     filename = _safe_name(f"{tid}_清单.xlsx")
     out = _tmp_path(filename)
     report.write_files_xlsx(rows, out, title="任务清单")
+    return _xlsx_response(out, filename)
+
+
+@router.post("/tasks/{tid}/failures/export")
+def export_volume_failures(tid: str):
+    """导出失败卷汇总：任务详情「打开失败汇总」按钮使用同一份数据。"""
+    from ..core import report
+
+    t = pipeline.tasks.get(tid)
+    if not t:
+        raise HTTPException(404, "任务不存在")
+    if not t.volume_failures:
+        raise HTTPException(400, "本任务没有失败卷，无需导出失败汇总")
+    filename = _safe_name(f"{tid}_失败卷汇总.xlsx")
+    out = _tmp_path(filename)
+    report.write_volume_failures_xlsx(t.volume_failures, out)
     return _xlsx_response(out, filename)
 
 

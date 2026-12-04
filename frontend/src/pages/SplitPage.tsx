@@ -338,6 +338,10 @@ export function SplitPage({
   const running = !!task && (task.status === 'running' || task.status === 'queued')
   const finished = !!task && (task.status === 'done' || task.status === 'error' || task.status === 'cancelled')
   const failedCount = task?.files.filter((f) => f.status === 'error').length ?? 0
+  const volumeFailureCount = task?.volume_failure_count ?? 0
+  const partialLabel = volumeFailureCount > 0
+    ? `部分完成（${volumeFailureCount} 卷失败）`
+    : `部分失败（${failedCount} 件）`
   /** 路径框已改但还没重新扫描（回车/点「扫描」才提交）：清单/校验/页数还是旧目录的，不能开始 */
   const sourceStale = !!scan && scan.folder !== srcFolder.trim()
 
@@ -1024,6 +1028,17 @@ export function SplitPage({
     }
   }
 
+  /** 导出失败卷汇总：只在该任务确有失败卷时显示入口 */
+  const exportFailures = async () => {
+    if (!taskId) return
+    try {
+      await api.exportTaskFailures(taskId)
+      toast.success('已导出失败卷汇总')
+    } catch (e) {
+      toast.error(`导出失败汇总失败：${errText(e)}`)
+    }
+  }
+
   /** 导出元数据 xlsx：扫描完成即可导出（案卷分组的卷内起止页；已导入分件表时附「分件表」工作表） */
   const exportMeta = async () => {
     if (!scan?.files.length) {
@@ -1163,8 +1178,11 @@ export function SplitPage({
     if (sourceStale) return '来源已更换：按回车或重新扫描后继续'
     if (pagesPending) return `正在后台统计 ${pendingCount} 个 PDF/TIFF 页数…（期间不能开始合并）`
     if (running) return '正在合并：进度见每行状态，可随时停止本批'
-    if (task?.status === 'done')
-      return failedCount > 0 ? `本批完成，部分失败：${failedCount} 件未产出，详见任务详情` : '本批已完成，产物在输出目录'
+    if (task?.result === 'partial')
+      return volumeFailureCount > 0
+        ? `本批完成，部分成功：${volumeFailureCount} 卷失败未产出，详见失败汇总`
+        : `本批完成，部分失败：${failedCount} 件未产出，详见任务详情`
+    if (task?.status === 'done') return '本批已完成，产物在输出目录'
     if (task?.status === 'error') return '本批失败：详见任务详情（已产出文件保留）'
     if (task?.status === 'cancelled') return '本批已停止：已产出文件保留，不可续跑'
     if (mode === 'direct') {
@@ -1190,6 +1208,7 @@ export function SplitPage({
     running,
     task,
     failedCount,
+    volumeFailureCount,
     mode,
     scan,
     fileCount,
@@ -1390,8 +1409,8 @@ export function SplitPage({
   const detailOpen = detailUid !== null
   const closeDetail = () => setDetailUid(null)
 
-  /** 完成态有失败 → 主按钮旁标「部分失败」（设计 §3.6：完成态任务详情） */
-  const showPartialFail = finished && failedCount > 0
+  /** 完成态有失败 → 主按钮旁标「部分完成/部分失败」并可下载失败汇总 */
+  const showPartialFail = finished && (failedCount > 0 || volumeFailureCount > 0)
 
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
@@ -1600,7 +1619,20 @@ export function SplitPage({
                 </span>
               </>
             )}
-            {showPartialFail && <span className="text-amber-600">部分失败（{failedCount} 件）</span>}
+            {showPartialFail && (
+              <span className="flex items-center gap-2 text-amber-600">
+                {partialLabel}
+                {volumeFailureCount > 0 && (
+                  <button
+                    type="button"
+                    className="rounded border border-amber-300 px-1.5 py-0.5 text-[11px] hover:bg-amber-50"
+                    onClick={exportFailures}
+                  >
+                    失败汇总
+                  </button>
+                )}
+              </span>
+            )}
           </span>
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-2">
