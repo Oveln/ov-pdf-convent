@@ -93,7 +93,8 @@ def _walk_entries(
     - 目录访问顺序与 ``rglob("*")`` 完全一致（见 :func:`_iterate_dirs`），因此
       ``MAX_FILES`` 截断保留的文件集合与旧实现相同；
     - 递归目录 scandir 失败（含 ``PermissionError``）记入 diagnostics.skipped_dirs；
-      非递归模式沿用旧 ``iterdir()`` 语义、错误直抛。
+      **根目录本身**不可读时直接抛出（否则整盘扫描会静默返回空清单），由路由层
+      转成四要素 400；非递归模式沿用旧 ``iterdir()`` 语义、错误直抛。
       条目 ``is_file`` 出错跳过、``stat`` 出错大小记 0（同旧行为）。
     """
     found: list[tuple[str, str, str, int, float]] = []
@@ -109,7 +110,9 @@ def _walk_entries(
     for dirpath, rel_dir in _iterate_dirs(root, True, cache, diagnostics):
         entries = cache.get(dirpath, _MISS)
         if entries is _MISS:
-            entries = cache[dirpath] = _scandir_entries(dirpath, diagnostics)
+            # 根目录不可读不能静默当成空目录：整份清单会变成「扫描成功但 0 文件」。
+            entries = cache[dirpath] = _scandir_entries(
+                dirpath, diagnostics, strict=dirpath == str(root))
         if _collect_files(entries, rel_dir, found):
             break
         dirs_done += 1
@@ -122,12 +125,23 @@ def _walk_entries(
 _MISS = object()
 
 
-def _scandir_entries(dirpath: str, diagnostics: dict | None = None) -> list[os.DirEntry]:
-    """scandir 一次；无法枚举的目录写入 diagnostics，清单保持不完整。"""
+def _scandir_entries(
+    dirpath: str,
+    diagnostics: dict | None = None,
+    *,
+    strict: bool = False,
+) -> list[os.DirEntry]:
+    """scandir 一次；无法枚举的目录写入 diagnostics，清单保持不完整。
+
+    ``strict=True``（根目录）不吞异常：抛出原始 ``OSError``/``PermissionError``，
+    由扫描入口转成用户能看懂的 400，而不是返回空清单。
+    """
     try:
         with os.scandir(dirpath) as it:
             return list(it)
     except OSError as exc:
+        if strict:
+            raise
         if diagnostics is not None:
             diagnostics["skipped_dirs"].append({"path": dirpath, "reason": str(exc)})
         return []
@@ -266,8 +280,10 @@ def scan_folder(
       :func:`_count_pages` 补数并逐批回传（见 routes 的 ``scan_progress`` 事件），
       目录枚举本身零开文件，选中目录后立即可用。缺省 ``False`` 行为不变；
     - ``folders`` 是按「文件所在目录」聚合的组（直接合并按这个分组落盘）；
-    - 目录不存在抛 ``FileNotFoundError``，路径不是目录抛 ``NotADirectoryError``
-      （路由层统一转 400）。
+    - 目录不存在抛 ``FileNotFoundError``，路径不是目录抛 ``NotADirectoryError``，
+      根目录不可读抛 ``OSError``/``PermissionError``；异常消息只含「对象 + 发生了什么」，
+      「影响 + 下一步」由扫描入口（``routes._scan_failure_detail``）统一补齐，两条
+      入口文案保持一致。
 
     ``progress``（**仅限内部使用**，契约随时可能调整）：每扫完一个目录回调一次
     ``progress(已找到文件数, 已扫目录数)``；不传则零开销。现有调用方无需感知。
@@ -276,7 +292,7 @@ def scan_folder(
     if not root.exists():
         raise FileNotFoundError(f"目录不存在：{root}")
     if not root.is_dir():
-        raise NotADirectoryError(f"不是目录：{root}")
+        raise NotADirectoryError(f"这不是文件夹：{root}")
     root = root.resolve()
 
     from .declared import enabled

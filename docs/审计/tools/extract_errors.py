@@ -20,6 +20,10 @@ DYN = "…"
 #: 这些结束符算“说完了一句”；缺省时只有长句/多分句才判不合格（短名词短语不强制句号）
 SENTENCE_END = ("。", "！", "？")
 
+#: 直接 ``raise`` 且消息会原样进用户可见 detail 的异常类型（扫描/目录读取入口）。
+#: 只抽这几种；内部校验、日志用的技术异常不当作界面文案。
+USER_FACING_RAISES = {"FileNotFoundError", "NotADirectoryError", "PermissionError", "OSError"}
+
 #: 用户可见文案忌讳的写法：内部实现细节泄漏到界面上
 BAD_PATTERNS = [
     (re.compile(r"\b[A-Z][A-Za-z]*(?:Error|Exception)\b"), "出现英文异常类名"),
@@ -102,7 +106,7 @@ def add(path, line, kind, text, visible=None):
 
 
 def extract():
-    for rel in ["backend/app/api/routes.py", "backend/app/main.py", "backend/app/pipeline.py", "backend/app/core/volumes.py", "backend/app/core/report.py"]:
+    for rel in ["backend/app/api/routes.py", "backend/app/main.py", "backend/app/pipeline.py", "backend/app/core/volumes.py", "backend/app/core/report.py", "backend/app/core/fs.py"]:
         path = ROOT / rel
         source = path.read_text(encoding="utf-8")
         tree = ast.parse(source)
@@ -117,6 +121,13 @@ def extract():
                     add(path, node.lineno, "Task.logs:" + ast.unparse(node.args[1]), ast.get_source_segment(source, node.args[2]), visible_of(node.args[2]))
                 elif rel.endswith("volumes.py") and name in ("errors.append", "warnings.append"):
                     add(path, node.lineno, name, ast.get_source_segment(source, node.args[0]), visible_of(node.args[0]))
+            if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+                # 扫描/目录入口直接抛出的中文异常消息原样进 400 detail
+                name = ast.unparse(node.exc.func)
+                if name.rsplit(".", 1)[-1] in USER_FACING_RAISES and node.exc.args:
+                    arg = node.exc.args[0]
+                    add(path, node.lineno, "raise " + name,
+                        ast.get_source_segment(source, arg), visible_of(arg))
             if isinstance(node, ast.Assign):
                 targets = [ast.unparse(t) for t in node.targets]
                 if "_VALIDATION_HINTS" in targets and isinstance(node.value, ast.Dict):

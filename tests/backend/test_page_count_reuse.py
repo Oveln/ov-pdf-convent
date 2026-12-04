@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import threading
 import time
@@ -823,4 +824,50 @@ def test_scan_pages_invalid_directory_returns_400(tmp_path, is_file):
     with pytest.raises(HTTPException) as caught:
         routes.scan_pages_endpoint(str(folder))
     assert caught.value.status_code == 400
-    assert ("不是目录：" if is_file else "目录不存在：") in caught.value.detail
+    detail = caught.value.detail
+    assert ("这不是文件夹：" if is_file else "目录不存在：") in detail
+    assert "本次没有扫描，清单未更新" in detail
+    assert "请" in detail
+
+
+def test_scan_endpoint_file_path_is_four_element_400(tmp_path):
+    """选成文件而不是文件夹：对象 + 发生 + 影响 + 下一步都要说清。"""
+    from fastapi import HTTPException
+
+    f = tmp_path / "package.json"
+    f.write_text("{}", encoding="utf-8")
+    with pytest.raises(HTTPException) as caught:
+        routes.scan_folder_endpoint({"folder": str(f)})
+    detail = caught.value.detail
+    assert caught.value.status_code == 400
+    assert detail.startswith("这不是文件夹：")
+    assert "本次没有扫描，清单未更新。" in detail
+    assert "请选择一个文件夹" in detail
+
+
+def test_scan_endpoints_share_permission_denied_four_element_400(tmp_path, monkeypatch):
+    """根目录无权限：/api/scan 与后台补页用的 /api/scan/pages 文案必须一致。"""
+    from fastapi import HTTPException
+
+    folder = tmp_path / "locked"
+    folder.mkdir()
+    real_scandir = fs.os.scandir
+
+    def denied(path):
+        if Path(path).resolve() == folder.resolve():
+            raise PermissionError(13, "拒绝访问", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(fs.os, "scandir", denied)
+    details = []
+    for call in (lambda: routes.scan_folder_endpoint({"folder": str(folder)}),
+                 lambda: routes.scan_pages_endpoint(str(folder))):
+        with pytest.raises(HTTPException) as caught:
+            call()
+        assert caught.value.status_code == 400
+        details.append(caught.value.detail)
+    assert details[0] == details[1]
+    detail = details[0]
+    assert "没有权限读取目录" in detail
+    assert "本次没有扫描，清单未更新。" in detail
+    assert "请换一个有权限的目录" in detail

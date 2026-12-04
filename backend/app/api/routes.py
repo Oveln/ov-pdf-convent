@@ -53,6 +53,31 @@ def _short_path(value: str | Path, keep: int = 2) -> str:
     return str(Path(*parts[-keep:])) if parts else str(value)
 
 
+#: 扫描失败的统一「影响」：两条扫描入口（/api/scan、/api/scan/pages）共用。
+_SCAN_IMPACT = "本次没有扫描，清单未更新。"
+
+
+def _scan_failure_detail(exc: BaseException, folder: str) -> str:
+    """扫描阶段目录异常的完整四要素文案。
+
+    ``fs.scan_folder`` 只负责「对象 + 发生了什么」（``目录不存在：…``、
+    ``这不是文件夹：…``），这里按入口统一补「影响 + 下一步」；``/api/scan``
+    与后台补页重试用的 ``/api/scan/pages`` 必须给出**同一份** detail。
+    """
+    if isinstance(exc, NotADirectoryError):
+        return f"{exc}；{_SCAN_IMPACT}请选择一个文件夹（可以选磁盘根目录或网盘目录）。"
+    if isinstance(exc, FileNotFoundError):
+        return f"{exc}；{_SCAN_IMPACT}请确认路径是否正确，或重新选择原图像文件夹。"
+    if isinstance(exc, PermissionError):
+        return (f"没有权限读取目录 {_short_path(folder)}；{_SCAN_IMPACT}"
+                "请换一个有权限的目录，或用管理员身份重新打开本软件。")
+    if getattr(exc, "winerror", None) in (3, 123):
+        return (f"无法读取目录 {_short_path(folder)}（路径无效或过长）；{_SCAN_IMPACT}"
+                "请缩短路径，或确认网络盘已连接后重试。")
+    return (f"无法读取目录 {_short_path(folder)}（磁盘或网络盘可能已断开）；{_SCAN_IMPACT}"
+            "请确认磁盘或网络盘已连接后重试。")
+
+
 def _safe_name(name: str) -> str:
     return _SAFE.sub("_", Path(name).name) or "file.bin"
 
@@ -292,12 +317,8 @@ def scan_folder_endpoint(payload: dict):
         # for both deferred and synchronous scans.
         scan = fsmod.scan_folder(folder, bool(body.get("recursive", True)),
                                  defer_pages=True, page_policy=policy)
-    except FileNotFoundError as e:
-        raise HTTPException(400, str(e)) from e
-    except NotADirectoryError as e:
-        raise HTTPException(400, str(e)) from e
     except OSError as e:
-        raise HTTPException(400, f"目录不可读：{humanize(e)}") from e
+        raise HTTPException(400, _scan_failure_detail(e, folder)) from e
     folder = str(Path(scan["folder"]).resolve())
     scan["generation"] = _next_scan_generation(folder)
     if policy == "volume_lazy":
@@ -401,12 +422,8 @@ def scan_pages_endpoint(folder: str, page_policy: str = "legacy"):
     from ..core import fs as fsmod
     try:
         current = fsmod.scan_folder(root, defer_pages=True)
-    except FileNotFoundError as e:
-        raise HTTPException(400, str(e)) from e
-    except NotADirectoryError as e:
-        raise HTTPException(400, str(e)) from e
     except OSError as e:
-        raise HTTPException(400, f"目录不可读：{humanize(e)}") from e
+        raise HTTPException(400, _scan_failure_detail(e, root)) from e
     if enabled() and page_policy == "volume_lazy":
         return {"folder": root, "pages": {}, "complete": current["complete"], "scheduled": False}
     with _page_cache_lock:

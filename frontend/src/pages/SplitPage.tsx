@@ -48,8 +48,7 @@ import {
 } from '@/components/archive/model'
 import type { PanelRow, RowOpts } from '@/components/archive/panel'
 import { directRows, overlayPreview, sheetRows } from '@/components/archive/panel'
-import { errText } from '@/components/archive/format'
-import { friendlyError, stepFailed, withStop } from '@/lib/errors'
+import { failureText, stepFailed } from '@/lib/errors'
 import { MoreMenu } from '@/components/shell/more-menu'
 import type { MenuGroup } from '@/components/shell/more-menu'
 import {
@@ -483,7 +482,7 @@ export function SplitPage({
         .catch((e) => {
           if (seq === validateSeq.current) {
             setValidation(null)
-            setValidateError(errText(e))
+            setValidateError(failureText('分件表校验失败', e))
           }
         })
         .finally(() => {
@@ -591,10 +590,11 @@ export function SplitPage({
       // 扫描失败就是失败：清单清空、开始按钮禁用，绝不拿假数据顶上
       setScan(null)
       setPreview(null)
-      setScanError(errText(e))
-      toast.error(
-        `目录 ${folder}：扫描失败，清单没有更新。请确认目录存在且可读取后重新扫描。${friendlyError(e)}`,
-      )
+      setScanError(failureText('扫描失败', e))
+      toast.error(failureText(
+        `目录 ${folder}：扫描失败，清单没有更新。请确认目录存在且可读取后重新扫描。`,
+        e,
+      ))
     } finally {
       if (seq === scanSeq.current) setScanning(false)
     }
@@ -877,7 +877,7 @@ export function SplitPage({
       setPreviewRev(rev)
       if (r.warnings?.length) toast.warning(r.warnings.slice(0, 3).join('；'))
     } catch (e) {
-      toast.error(`分件表核对失败，问题清单没有更新。${friendlyError(e)}`)
+      toast.error(failureText('分件表核对失败，问题清单没有更新。', e))
     } finally {
       setPreviewing(false)
     }
@@ -931,7 +931,7 @@ export function SplitPage({
                 : mode === 'split' && validating
                   ? '正在核对分件表…'
                 : mode === 'split' && validateError
-                  ? `分件表校验请求失败：${withStop(validateError)}`
+                  ? validateError
                   : mode === 'split' && validation === null
                     ? '分件表还没核对完成：校验通过后才能开始（导入/编辑后自动进行）。'
                     : undefined
@@ -1510,9 +1510,9 @@ export function SplitPage({
 
       {(scanError || (mode === 'split' && validateError)) && (
         <div className="flex shrink-0 items-center gap-2 border-b border-destructive/30 bg-destructive/5 px-3 py-1.5 text-[12px] text-destructive" role="alert">
-          {scanError && <span className="min-w-0 flex-1">扫描失败：{scanError}</span>}
+          {scanError && <span className="min-w-0 flex-1">{scanError}</span>}
           {mode === 'split' && validateError && (
-            <span className="min-w-0 flex-1">分件表校验失败：{validateError}</span>
+            <span className="min-w-0 flex-1">{validateError}</span>
           )}
           {scanError && (
             <Button size="xs" variant="outline" className="h-6" disabled={scanning} onClick={() => void scanFolder(srcFolder)}>

@@ -37,7 +37,9 @@ def test_scan_nonexistent_folder_400(api, live, tmp_path):
 
 def test_scan_file_path_400(api, live, sample_png):
     r = api.post(f"{live}/api/scan", json={"folder": str(sample_png)}, timeout=10)
-    assert r.status_code == 400 and "不是目录" in r.json()["detail"]
+    detail = r.json()["detail"]
+    assert r.status_code == 400 and "这不是文件夹" in detail
+    assert "本次没有扫描，清单未更新" in detail and "请" in detail
 
 
 def test_scan_empty_folder_returns_empty_page_stream(api, live, tmp_path):

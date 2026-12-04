@@ -5,7 +5,7 @@ import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { api } from '@/lib/api'
-import { friendlyError } from '@/lib/errors'
+import { failureText, friendlyError } from '@/lib/errors'
 import type { EngineDescribe, EngineInstallStatus, EngineMirrorRow } from '@/lib/engineTypes'
 
 const PROVIDER_LABEL: Record<string, string> = {
@@ -148,7 +148,7 @@ export function EnginePanel({
       const message = friendlyError(e)
       setSaveError(message)
       onSaveErrorChange?.(true)
-      toast.error(`引擎设置：保存失败，仍按原来的设置运行。${friendlyError(e)}`)
+      toast.error(failureText('引擎设置：保存失败，仍按原来的设置运行。', e))
     } finally {
       mutating.current = false
       setBusy('')

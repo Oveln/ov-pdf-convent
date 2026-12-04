@@ -254,14 +254,14 @@ def test_e6(app: L.App) -> None:
 
 @L.case('E7', '非法输出目录（Z:\\ 不存在的盘）被拒绝且不落库',
        steps='输出框填 Z:\\不存在的盘\\输出 → 失焦',
-       expect='toast 报错「输出目录：保存没有完成。…目录不可用」；/api/config 与状态栏仍是原路径')
+       expect='toast 报错「输出目录不可用：…；本次没有保存…」；/api/config 与状态栏仍是原路径')
 def test_e7(app: L.App) -> None:
     page = app.page
     before = L.api_json('/api/config')['output_dir']
     out = _out_input(page)
     out.fill('Z:\\不存在的盘\\输出')
     out.press('Tab')
-    text = L.toast(page, '保存没有完成', kind='error', timeout=15_000)
+    text = L.toast(page, '本次没有保存', kind='error', timeout=15_000)
     L.has_text(text, '目录不可用', '错误文案')
     page.wait_for_timeout(300)
     L.eq(L.api_json('/api/config')['output_dir'], before, '非法路径后 /api/config')
