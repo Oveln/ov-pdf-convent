@@ -342,6 +342,16 @@ export function SplitPage({
   const partialLabel = volumeFailureCount > 0
     ? `部分完成（${volumeFailureCount} 卷失败）`
     : `部分失败（${failedCount} 件）`
+  /** 任务级介质/读取方式：只做一行说明，不改变主视图结构 */
+  const storageText = task?.storage
+    ? `源目录：${
+        task.storage.kind === 'hdd'
+          ? '机械盘'
+          : task.storage.kind === 'ssd'
+            ? '固态盘'
+            : '介质未知'
+      } · ${task.readers?.mode === 'single' ? '单读者' : `并行 ${task.readers?.concurrency ?? ''}`}`
+    : ''
   /** 路径框已改但还没重新扫描（回车/点「扫描」才提交）：清单/校验/页数还是旧目录的，不能开始 */
   const sourceStale = !!scan && scan.folder !== srcFolder.trim()
 
@@ -1617,6 +1627,12 @@ export function SplitPage({
                 <span className="num truncate">
                   任务 {task.id} · {STATUS_LABELS[task.status] ?? task.status}
                 </span>
+              </>
+            )}
+            {storageText && (
+              <>
+                <span className="text-border">·</span>
+                <span className="truncate text-muted-foreground">{storageText}</span>
               </>
             )}
             {showPartialFail && (

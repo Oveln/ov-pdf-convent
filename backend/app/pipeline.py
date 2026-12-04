@@ -19,6 +19,7 @@ from . import settings
 from .bus import bus
 from .core import orient
 from .core import raster
+from .core import readers as frame_readers
 from .core import render as pdfrender
 from .core import searchable
 from .core.errors import humanize
@@ -757,6 +758,11 @@ def _assemble_output_stream(
     return 0
 
 
+#: 跨任务输出路径预占：两个任务同时写同一目标名时，后到者改用 _2/_3
+_GLOBAL_CLAIM_LOCK = threading.Lock()
+_GLOBAL_CLAIMS: set[str] = set()
+
+
 def _claim_path(claimed: set[str], target: Path) -> None:
     claimed.add(str(target).lower())
 
@@ -826,6 +832,39 @@ class _WorkerStreams:
                 pass
 
 
+class _VolumeFrameCursor:
+    """把单读者顺序帧流包装成「按卷内 1 基页号取帧」。
+
+    HDD 单读者路径按件页号顺序消费；件与件之间允许空洞（跳过未引用页），
+    但已经越过的页不能回头取。跨文件边界由读者按路径顺序自然衔接。
+    """
+
+    def __init__(self, frames) -> None:
+        self._it = iter(frames)
+        self._next_page = 1
+
+    def frame(self, page1: int) -> object:
+        if page1 < self._next_page:
+            raise ValueError(
+                f"单读者页序回退：已经读到第 {self._next_page} 页，又请求第 {page1} 页"
+            )
+        while self._next_page < page1:
+            try:
+                _path, _index, frame = next(self._it)
+            except StopIteration as exc:
+                raise ValueError(
+                    f"单读者提前结束：缺少第 {self._next_page} 页"
+                ) from exc
+            frame.close()
+            self._next_page += 1
+        try:
+            _path, _index, frame = next(self._it)
+        except StopIteration as exc:
+            raise ValueError(f"单读者提前结束：缺少第 {page1} 页") from exc
+        self._next_page = page1 + 1
+        return frame
+
+
 class _StageMs(dict):
     """逐阶段耗时小字典：写加锁、读拿快照。
 
@@ -890,6 +929,9 @@ class Task:
     volumes: list = field(default_factory=list)  # 按卷执行状态（C 阶段逐卷对账）
     volume_failures: list = field(default_factory=list)  # 失败卷汇总（见设计 §2.3）
     result: str = ""  # success|partial|failed（取消仍看 status=cancelled）
+    storage: dict = field(default_factory=dict)  # 介质画像 {kind,seek_penalty,source}
+    readers: dict = field(default_factory=dict)  # {mode:"single"|"parallel",concurrency:N}
+    claimed: list = field(default_factory=list)  # 跨任务预占的输出路径（AUD-06 同目标）
 
     def summary(self, include_failures: bool = False) -> dict:
         return {
@@ -920,6 +962,8 @@ class Task:
             "logs": len(self.logs),  # 只给条数，完整日志走 /api/tasks/{tid}/log
             "source_folder": self.source_folder,
             "result": self.result,
+            "storage": dict(self.storage),
+            "readers": dict(self.readers),
             "volume_failure_count": len(self.volume_failures),
             # 列表只给计数；任务详情显式 include_failures=True 才带完整结构
             "volume_failures": list(self.volume_failures) if include_failures else [],
@@ -1272,6 +1316,11 @@ class Pipeline:
             _log(t, "error", note)
             self._write_volume_failure_report(t)
         _log(t, "info", f"任务结束：{t.status}（完成 {done} 跳过 {skipped} 共 {len(t.files)}）")
+        if t.claimed:
+            with _GLOBAL_CLAIM_LOCK:
+                for key in t.claimed:
+                    _GLOBAL_CLAIMS.discard(key)
+            t.claimed.clear()
         bus.publish("task_update", t.summary())
 
     def _write_volume_failure_report(self, t: Task) -> None:
@@ -1715,6 +1764,31 @@ class Pipeline:
         finally:
             stream.close()
 
+    def _reserve_output(self, t: Task, target: Path, claimed: set[str], *,
+                        allow_existing: bool = False) -> Path:
+        """跨任务预占输出路径；同名并发任务至少有一个自动改 ``_2``。
+
+        ``claimed`` 仍是任务内占用表；这里再叠加进程级全局表，避免两个任务
+        同时看到「目标不存在」而都写同一路径（AUD-06：只修 .part 仍会互相覆盖）。
+        """
+        with _GLOBAL_CLAIM_LOCK:
+            candidate = target
+            for i in range(1, 1000):
+                key = str(candidate).lower()
+                if (
+                    key not in _GLOBAL_CLAIMS
+                    and not _path_taken(claimed, candidate)
+                    and (allow_existing or not candidate.exists())
+                ):
+                    _GLOBAL_CLAIMS.add(key)
+                    t.claimed.append(key)
+                    _claim_path(claimed, candidate)
+                    return candidate
+                candidate = target.with_name(f"{target.stem}_{i + 1}{target.suffix}")
+        raise ValueError(
+            f"同名产物过多，无法为 {target.name} 找到可用文件名（已试到 _{999}）"
+        )
+
     # ---------- 按卷惰性执行（C 阶段） ----------
     @staticmethod
     def _page_problem(path: Path, reason: str) -> str:
@@ -1792,6 +1866,36 @@ class Pipeline:
         entries = [(f.name, Path(t.paths[f.name])) for f in t.files if f.name in t.paths]
         if not entries:
             raise ValueError("任务没有可处理的扫描件")
+
+        # 介质探测：源和输出都探测，任一未知/机械盘都走保守单读者。
+        from .core import storage as storage_mod
+
+        src_profile = storage_mod.detect_storage(root)
+        dst_profile = storage_mod.detect_storage(out_dir)
+        kinds = {src_profile.kind, dst_profile.kind}
+        if kinds == {"ssd"}:
+            storage_kind = "ssd"
+        elif "hdd" in kinds:
+            storage_kind = "hdd"
+        else:
+            storage_kind = "unknown"
+        source = src_profile.source if src_profile.source == dst_profile.source else "mixed"
+        storage_seek = storage_kind != "ssd"
+        reader_mode = "parallel" if storage_kind == "ssd" else "single"
+        reader_concurrency = settings.get_workers() if reader_mode == "parallel" else 1
+        t.storage = {
+            "kind": storage_kind,
+            "seek_penalty": storage_seek,
+            "source": source,
+        }
+        t.readers = {"mode": reader_mode, "concurrency": reader_concurrency}
+        label = {"hdd": "机械盘", "ssd": "固态盘"}.get(
+            storage_kind, "介质未知（按机械盘保守处理）"
+        )
+        if reader_mode == "single":
+            _log(t, "info", f"源目录位于{label}，按单读者顺序读取（并发 1）")
+        else:
+            _log(t, "info", f"源目录位于{label}，按并行读取（并发 {reader_concurrency}）")
 
         declared = _declared_for(entries, root, opts)
         if declared is None:
@@ -1930,12 +2034,10 @@ class Pipeline:
                     _log(t, "info", f"[{name}] 跳过（已存在）{target.name}")
                     bus.publish("file_update", _file_evt(t, fs))
                     continue
-                if _path_taken(claimed, target):
-                    target = _unique_claimed(target, claimed)
-                elif target.exists() and not overwrite:
-                    target = _unique_claimed(target, claimed)
-                else:
-                    _claim_path(claimed, target)
+                target = self._reserve_output(
+                    t, target, claimed,
+                    allow_existing=bool(target.exists() and overwrite),
+                )
                 jobs.append({
                     "row": row, "fs": fs, "idx": idx, "n": len(rows),
                     "gs": gs, "ge": ge, "stem": group["name"],
@@ -1951,27 +2053,49 @@ class Pipeline:
                 success_volumes += 1
                 continue
 
-            volume_streams = _WorkerStreams(
-                [p for _n, p in stream.entries], dpi,
-                [counts[str(p)] for _n, p in stream.entries],
-            )
             results: list[dict] = []
-            try:
-                futures = [
-                    self._worker_pool().submit(
-                        self._split_merge_item, t, job, volume_streams,
-                        dpi, quality, need_ocr, ext,
-                    )
-                    for job in jobs
-                ]
-                for fu in futures:
-                    results.append(fu.result())
-            except Exception as e:  # noqa: BLE001 - 卷级执行异常不能拖垮其它卷
-                fail(entry, "execution_error", f"本卷执行失败：{humanize(e)}",
-                     actual=actual, stage="items", item_ids=item_ids, files=files)
-                continue
-            finally:
-                volume_streams.close()
+            if reader_mode == "single":
+                # HDD/未知：同一时刻只有一个源读者，件 writer 顺序消费有界帧队列。
+                volume_paths = [p for _n, p in stream.entries]
+                try:
+                    with frame_readers.BoundedFrameReader(
+                        volume_paths, dpi=dpi,
+                        cancel_check=lambda: t.cancelled,
+                    ) as reader:
+                        cursor = _VolumeFrameCursor(reader)
+                        for job in sorted(jobs, key=lambda j: int(j["gs"])):
+                            if t.cancelled:
+                                results.append({"idx": job["idx"], "status": "cancelled"})
+                                break
+                            results.append(self._split_merge_item(
+                                t, job, None, dpi, quality, need_ocr, ext,
+                                reader=cursor,
+                            ))
+                except Exception as e:  # noqa: BLE001 - 卷级执行异常不能拖垮其它卷
+                    fail(entry, "execution_error", f"本卷执行失败：{humanize(e)}",
+                         actual=actual, stage="items", item_ids=item_ids, files=files)
+                    continue
+            else:
+                volume_streams = _WorkerStreams(
+                    [p for _n, p in stream.entries], dpi,
+                    [counts[str(p)] for _n, p in stream.entries],
+                )
+                try:
+                    futures = [
+                        self._worker_pool().submit(
+                            self._split_merge_item, t, job, volume_streams,
+                            dpi, quality, need_ocr, ext,
+                        )
+                        for job in jobs
+                    ]
+                    for fu in futures:
+                        results.append(fu.result())
+                except Exception as e:  # noqa: BLE001 - 卷级执行异常不能拖垮其它卷
+                    fail(entry, "execution_error", f"本卷执行失败：{humanize(e)}",
+                         actual=actual, stage="items", item_ids=item_ids, files=files)
+                    continue
+                finally:
+                    volume_streams.close()
 
             orient_pages += sum(int(r.get("orient") or 0) for r in results)
             bad = [r for r in results if r.get("status") not in (set(_SKIP_OK) | {"cancelled"})]
@@ -2078,12 +2202,14 @@ class Pipeline:
              f"按卷执行结束：成功 {success_volumes} 卷 / 失败 {len(t.volume_failures)} 卷"
              f"；产出 {done_items} 件，跳过 {skipped} 件")
 
-    def _split_merge_item(self, t: Task, job: dict, streams: _WorkerStreams,
-                          dpi: int, quality: int, need_ocr: bool, ext: str) -> dict:
-        """worker 池里的单件处理：线程专属页流 → 判向 → OCR → 流式组装。
+    def _split_merge_item(self, t: Task, job: dict, streams: _WorkerStreams | None,
+                          dpi: int, quality: int, need_ocr: bool, ext: str,
+                          *, reader: _VolumeFrameCursor | None = None) -> dict:
+        """单件处理：线程专属页流或 HDD 单读者 → 判向 → OCR → 流式组装。
 
-        原「逐件串行」循环体的原样搬移，差异只有两点：页流取自线程专属
-        PageStream（文件句柄不跨线程共享），OCR 用本线程引擎（见 engine()）。
+        并行路径使用线程专属 PageStream（文件句柄不跨线程共享）；HDD 路径由
+        卷级 ``BoundedFrameReader`` 顺序供帧，``reader`` 按卷内 1 基页号消费。
+        两条路径的判向/OCR/编码语义完全一致。
         """
         row, fs = job["row"], job["fs"]
         idx, n = job["idx"], job["n"]
@@ -2097,7 +2223,7 @@ class Pipeline:
         t0 = time.perf_counter()
         boxes: list = []
         stat = {"pages": 0, "orient": 0}
-        stream = streams.get()
+        stream = streams.get() if streams is not None else None
 
         def _item_pages():
             """逐页惰性供给（方案 A）：取页 → 判向 → OCR → 立即交给组装器。
@@ -2109,7 +2235,11 @@ class Pipeline:
             for p in range(gs, ge + 1):
                 if t.cancelled:
                     raise _Cancelled()
-                fr = stream.frame(p - 1)
+                if reader is not None:
+                    fr = reader.frame(p)
+                else:
+                    assert stream is not None
+                    fr = stream.frame(p - 1)
                 fr, _deg = self._orient_frame(fr, t)
                 if _deg:
                     stat["orient"] += 1
@@ -2212,19 +2342,16 @@ class Pipeline:
             # 存在性策略：覆盖 > 跳过（仅对盘上已存在）> 去重后缀。
             # 「本次运行已占用」不走「跳过」——文件此刻还不存在，跳过会少产出；
             # 也不能复用同一路径，否则两个 job 并发写同一份产物。
-            if target.exists() and overwrite:
-                if _path_taken(claimed, target):
-                    target = _unique_claimed(target, claimed)
-                else:
-                    _claim_path(claimed, target)
-            elif target.exists() and skip_existing:
+            if target.exists() and skip_existing and not overwrite:
                 fs.status = "skipped"
                 skipped += 1
                 _log(t, "info", f"[{idx}/{len(planned)}] 跳过（已存在）{target.name}")
                 bus.publish("file_update", _file_evt(t, fs))
                 continue
-            else:
-                target = _dedup_target(target, claimed)
+            target = self._reserve_output(
+                t, target, claimed,
+                allow_existing=bool(target.exists() and overwrite),
+            )
             jobs.append({"idx": idx, "n": len(planned), "g": g, "fs": fs, "target": target,
                          "counts": counts or None})
 
@@ -2286,8 +2413,14 @@ class Pipeline:
                 try:
                     meta_path.parent.mkdir(parents=True, exist_ok=True)
                     report.write_files_xlsx(rows, meta_path, title="元数据")
-                except Exception as e:
-                    _log(t, "error", f"元数据导出失败 {meta_path.name}: {e}")
+                except Exception as e:  # noqa: BLE001 - 导出失败不能只写日志（AUD-13）
+                    reason = f"元数据导出失败：{humanize(e)}；件级产物已保留"
+                    _log(t, "error", f"{reason}（{meta_path.name}）")
+                    t.error = f"{t.error}；{reason}" if t.error else reason
+                    t.volume_failures.append(_volume_failure(
+                        0, "任务级输出", reason, "execution_error",
+                        stage="meta", files=[meta_path.name],
+                    ))
             _log(t, "info", f"元数据导出 {len(planned)} 份（每个分组目录一份）")
 
         t.archive = {
