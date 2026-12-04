@@ -113,7 +113,10 @@ export interface VolumeCheck {
   /** 案卷级档号（卷没出现在表里时 = 目录名） */
   name: string
   /** 案卷目录实际页数 */
-  actual_pages: number
+  actual_pages: number | null
+  declared_pages?: number | null
+  binding?: string
+  reason?: string
   /** 表里该卷引用到的最大页 */
   required_pages: number
   /** 目录页数 ≥ 表引用最大页 */
@@ -129,8 +132,15 @@ export interface VolumeCheck {
 }
 
 export interface SheetValidation {
+  page_basis?: string
+  declared_pages?: number | null
+  blocked?: string[]
+  advisory?: string
+  provisional?: boolean
+  can_submit?: boolean
+  verified?: boolean
   rows: SheetRow[]
-  total_pages: number
+  total_pages: number | null
   covered_pages: number
   uncovered: number[][]
   overlaps: number[][]
@@ -198,6 +208,7 @@ export const STATUS_LABELS: Record<string, string> = {
 
 /** POST /api/scan 的单文件 */
 export interface ScanFile {
+  page_basis?: string
   path: string
   name: string
   rel: string
@@ -219,9 +230,14 @@ export interface ScanFolder {
 }
 
 export interface ScanResult {
+  page_policy?: string
+  page_basis?: string
+  complete?: boolean
+  truncated?: boolean
+  skipped_dirs?: { path: string; reason: string }[]
   folder: string
   files: ScanFile[]
-  total_pages: number
+  total_pages: number | null
   folders: ScanFolder[]
   /** defer_pages 模式：PDF/TIFF 页数还在后台统计 */
   pages_pending?: boolean
@@ -255,9 +271,12 @@ export interface PreviewGroup {
 }
 
 export interface PreviewResult {
+  declared_total_pages?: number | null
+  page_basis?: string
+  provisional?: boolean
   groups: PreviewGroup[]
   total_groups: number
-  total_pages: number
+  total_pages: number | null
   skipped: number
   warnings: string[]
   /** 输出根（预览按它算 out_path；未显式指定时为服务端默认输出目录） */
@@ -324,6 +343,7 @@ export interface MergeOptions {
 
 /** 分件合并 options（在 SplitOptions 基础上扩展，§3.4） */
 export interface SplitMergeOptions extends MergeOptions {
+  page_policy?: string
   rows: SheetRow[]
   layout: 'by_volume' | 'flat'
   merge_volume: boolean

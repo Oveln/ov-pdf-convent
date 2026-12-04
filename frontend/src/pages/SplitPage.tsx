@@ -40,6 +40,7 @@ import {
   autoRows,
   blankRow,
   importRows,
+  parsePageSpec,
   recalcRows,
   scanVolumes,
   toSheetRow,
@@ -318,9 +319,9 @@ export function SplitPage({
   // 不到 —— 守卫曾是死代码（审核 Minor②）。ref 在任何 effect 之前就固定住。
   const initialQuery = useRef(new URLSearchParams(window.location.search))
 
-  /** defer_pages 扫描：PDF/TIFF 页数还在后台统计（scan_progress 事件逐批回填）。
-   *  期间 totalPages 未知 → 「开始」禁用（fail-closed），分件表照常可编辑。 */
-  const pagesPending = !!scan?.pages_pending
+  /** 声明策略允许待实测提交；旧策略仍等待后台补页。 */
+  const declaredMode = scan?.page_policy === 'volume_lazy'
+  const pagesPending = !!scan?.pages_pending && !declaredMode
   const pendingCount =
     scan?.pending_count ?? scan?.files.filter((f) => f.pages == null).length ?? 0
 
@@ -388,7 +389,7 @@ export function SplitPage({
       }
       const cur = scanRef.current
       if (!cur || cur.folder !== d.folder) return
-      if (typeof d.generation === 'number' && cur.generation !== d.generation) return
+      if (typeof d.generation !== 'number' || cur.generation !== d.generation) return
       const patch = new Map(d.files.map((x) => [x.path, x.pages]))
       const files = cur.files.map((f) => {
         const p = patch.get(f.path)
@@ -406,7 +407,7 @@ export function SplitPage({
   // （后端同目录去重：线程还在跑就并入其事件流，已结束就重新补数）。
   // 深链场景（?folder=）已在上面 effect 里扫描，跳过避免双扫。
   useEffect(() => {
-    if (!scan?.pages_pending || !scan.folder) return
+    if (scan?.page_policy === 'volume_lazy' || !scan?.pages_pending || !scan.folder) return
     if (initialQuery.current.get('folder')) return
     void scanFolder(scan.folder)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -432,7 +433,15 @@ export function SplitPage({
       setValidating(true)
       setValidateError('')
       api
-        .validateSheet(next.map(toSheetRow), totalPages, volumePages ?? undefined)
+        .validateSheet(next.map(toSheetRow), totalPages, volumePages ?? undefined,
+          declaredMode ? Array.from(new Set(next.map((r) => r.volume_no))).map((name) => {
+            const group = next.filter((r) => r.volume_no === name)
+            const last = parsePageSpec(group[group.length - 1].page_spec)
+            return { name, declared_pages: last.explicit ? Math.max(...group.map((r) => {
+              const span = parsePageSpec(r.page_spec)
+              return span.end ?? span.start ?? 0
+            })) : null }
+          }) : undefined)
         .then((v) => {
           if (seq !== validateSeq.current) return
           setValidation(v)
@@ -462,7 +471,7 @@ export function SplitPage({
           if (seq === validateSeq.current) setValidating(false)
         })
     },
-    [totalPages, volumePages, pagesPending],
+    [totalPages, volumePages, pagesPending, declaredMode],
   )
 
   // 补页完成（pagesPending true→false）：自动重算后的分件表重新校验一次
@@ -531,7 +540,10 @@ export function SplitPage({
     setScanError('')
     try {
       // defer_pages：目录枚举零开文件立即可用，PDF/TIFF 页数后台补（scan_progress 回填）
-      const r = await api.scanFolder(f, true, true)
+      let r = await api.scanFolder(f, true, true, 'volume_lazy')
+      if (r.page_policy === 'volume_lazy' && !scanVolumes(r)) {
+        r = await api.scanFolder(f, true, true, 'legacy')
+      }
       if (seq !== scanSeq.current) return
       setScan(r)
       const terminal = pendingTerminalRef.current
@@ -540,11 +552,14 @@ export function SplitPage({
         applyTerminal(terminal)
       }
       setPreview(null)
-      if (r.files.length === 0) {
+      if (r.complete === false) {
+        toast.error(r.truncated ? '扫描不完整：文件数量超过扫描上限，请缩小目录范围' :
+          `扫描不完整：${r.skipped_dirs?.map((d) => d.path).join('、') ?? '目录不可读'}`)
+      } else if (r.files.length === 0) {
         toast.warning('没找到可处理的图像/PDF：支持 TIF/TIFF、PDF、PNG、JPG、BMP、WebP，请确认目录选对')
       } else if (r.pages_pending) {
         toast.success(
-          `扫描完成：${r.files.length} 个文件 / ${r.folders.length} 个目录（正在后台统计 ${r.pending_count ?? 0} 个 PDF/TIFF 页数…）`,
+          `扫描完成：${r.files.length} 个文件 / ${r.folders.length} 个目录 · 页数待实测（执行到该卷时核对）`,
         )
       } else {
         toast.success(
@@ -575,7 +590,7 @@ export function SplitPage({
     if (pageFillRetry.current.folder !== folder || !scan?.pages_pending) {
       pageFillRetry.current = { folder, count: 0 }
     }
-    if (!scan?.pages_pending || pageFillRetry.current.count >= 2) return
+    if (scan?.page_policy === 'volume_lazy' || !scan?.pages_pending || pageFillRetry.current.count >= 2) return
     const timer = setTimeout(() => {
       pageFillRetry.current.count += 1
       void scanFolder(folder)
@@ -815,9 +830,10 @@ export function SplitPage({
       export_catalog: extra.exportCatalog,
       columns: extra.columns,
       page_sep: extra.pageSep || '-',
+      ...(declaredMode && volumePages ? { page_policy: 'volume_lazy' } : {}),
     }
     return o
-  }, [mode, opt, extra])
+  }, [mode, opt, extra, declaredMode, volumePages])
 
   const runPreview = async () => {
     if (!hasSource) {
@@ -860,7 +876,7 @@ export function SplitPage({
   // 任务在排队/运行中不允许再点「开始」：再点会原样重跑整批（重复 OCR、重复产物），
   // 而且页面转跟新任务后，本页「停止」就取消不到旧任务了；
   // 路径改了没重扫同样不能开始：提交的目录与清单校验的数据不是同一份，会静默产出错页序的档案；
-  // PDF/TIFF 页数还在后台统计时同样不能开始：分件表页号按未知总页数算的，会切错
+  // 旧策略等待后台补页；声明策略以结构校验与绑定结果决定能否开始。
   const canStart =
     hasSource &&
     !!scan &&
@@ -870,7 +886,8 @@ export function SplitPage({
     !splitInvalid &&
     !running &&
     !sourceStale &&
-    !pagesPending
+    !pagesPending &&
+    scan.complete !== false
 
   /** 主按钮禁用原因（按钮旁直接写出来，不靠 hover 提示） */
   const startHint = running
@@ -881,6 +898,8 @@ export function SplitPage({
         ? '路径已修改但还没重新扫描：按回车或「更多 → 重新扫描来源」刷新清单，再开始'
         : !scan || scan.files.length === 0
           ? '先扫描原图像存储文件夹（没有扫描结果不能开始）'
+          : scan.complete === false
+            ? '扫描不完整，请检查文件数量限制或目录权限后重扫'
           : pagesPending
             ? `正在统计 ${pendingCount} 个 PDF/TIFF 页数…`
             : splitInvalid
@@ -1148,12 +1167,15 @@ export function SplitPage({
     if (rows.length === 0) return scan ? '已扫描来源：导入分件表（Excel）或按页流生成每页一件' : ''
     if (validating) return '正在核对分件表…'
     if (validation === null) return '待核对：分件表已就绪，等页数与校验完成后给出结论'
-    if (validation.ok === true) return '校验通过：可以开始合并（建议先核对输出）'
+    if (validation.ok === true) return declaredMode
+      ? '分件表校验通过，页数待实测（执行到该卷时核对）'
+      : '校验通过：可以开始合并（建议先核对输出）'
     return `校验未通过：${problemRowCount} 行有问题，修正后才能开始`
   }, [
     scanning,
     sourceStale,
     pagesPending,
+    declaredMode,
     pendingCount,
     running,
     task,
@@ -1547,7 +1569,7 @@ export function SplitPage({
           <span className="text-muted-foreground flex items-center gap-1 truncate text-[11px]">
             <span className="num">共 {fileCount} 个文件</span>
             <span className="text-border">·</span>
-            <span className="num">{pagesPending ? '页数统计中' : `${totalPages} 页`}</span>
+            <span className="num">{declaredMode ? '页数待实测' : pagesPending ? '页数统计中' : `${totalPages} 页`}</span>
             {mode === 'split' && (
               <>
                 <span className="text-border">·</span>
@@ -1681,7 +1703,7 @@ export function SplitPage({
         titles={`来源 ${srcFolder.trim() || '—'} · ${mode === 'split' ? `表 ${rows.length} 行` : '按末层目录分组'} · ${optSummary}`}
         stats={{
           items: preview?.total_groups ?? 0,
-          pages: preview?.total_pages ?? 0,
+          pages: preview?.declared_total_pages ?? preview?.total_pages ?? 0,
           skipped: preview?.skipped ?? 0,
           overwrite: preview?.groups.filter((g) => g.status === 'overwrite').length ?? 0,
         }}

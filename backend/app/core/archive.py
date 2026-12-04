@@ -38,32 +38,47 @@ def kind_of(path: Path) -> str:
     return ext or "bin"
 
 
-def page_count(path: Path) -> int:
-    """只数页，不解码像素（扫描/规划用，几百个文件也很快）。"""
-    ext = path.suffix.lower()
+class ArchiveError(ValueError):
+    """源文件无法可靠计页。"""
+
+
+def page_count_info(path: Path) -> dict:
+    """严格读取页数；失败保持未知，绝不用一页替代损坏文件。"""
+    path = Path(path)
     try:
-        if ext in PDF_EXT:
-            doc = fitz.open(str(path))
-            try:
-                return max(1, doc.page_count)
-            finally:
-                doc.close()
-        if ext in (".tif", ".tiff"):
-            img = Image.open(path)
-            try:
-                return max(1, int(getattr(img, "n_frames", 1)))
-            finally:
-                img.close()
-    except Exception:
-        return 1
-    return 1
+        if path.suffix.lower() in PDF_EXT:
+            with fitz.open(str(path)) as doc:
+                if doc.needs_pass:
+                    raise ArchiveError("PDF 已加密，无法读取")
+                if doc.is_repaired:
+                    raise ArchiveError("PDF 结构不完整或已损坏")
+                pages = doc.page_count
+        elif path.suffix.lower() in (".tif", ".tiff"):
+            with Image.open(path) as img:
+                pages = int(getattr(img, "n_frames", 1))
+        else:
+            pages = 1
+        if pages < 1:
+            raise ArchiveError("文件没有可读取的页面")
+        return {"pages": pages, "ok": True, "reason": ""}
+    except Exception as exc:
+        return {"pages": None, "ok": False, "reason": str(exc)}
+
+
+def page_count(path: Path) -> int:
+    info = page_count_info(path)
+    if not info["ok"]:
+        raise ArchiveError(f"无法统计页数：{path}：{info['reason']}")
+    return info["pages"]
 
 
 class PageStream:
     """把若干文件当成一条连续页流，按 1 基全局页号取帧。"""
 
     def __init__(self, paths: list[Path], dpi: int = 300,
-                 counts: Sequence[int] | Mapping[str, int] | None = None) -> None:
+                 counts: Sequence[int] | Mapping[str, int] | None = None,
+                 *, strict_counts: bool = False) -> None:
+        self.strict_counts = strict_counts  # C 阶段启用严格映射契约
         self.paths = list(paths)
         self.dpi = dpi
         # counts 由调用方共享：件级并行时每个 worker 各持一个 PageStream，

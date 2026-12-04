@@ -57,6 +57,7 @@ def _file_evt(t: Task, fs: "FileState") -> dict:
         "name": fs.name,
         "status": fs.status,
         "pages": fs.pages,
+        "page_basis": fs.page_basis,
         "pages_done": fs.pages_done,
         "outputs": [o["name"] for o in fs.outputs],
         "stage_ms": {k: round(v, 1) for k, v in fs.stage_ms.items()},
@@ -259,6 +260,16 @@ def _page_count(path: Path) -> int:
     return archive.page_count(path)
 
 
+def _declared_for(entries, source_root, options):
+    from .core.declared import enabled, directories_for, derive_declared_volumes
+    if not enabled() or options.get("page_policy") != "volume_lazy":
+        return None
+    if options.get("_declared_plan") is not None:
+        return options["_declared_plan"]
+    return derive_declared_volumes(load_sheet_rows(options),
+                                   directories_for(entries, source_root), "volume")
+
+
 def _counts_for(entries: list[tuple[str, Path]],
                 counts: Mapping[str, int] | None) -> int:
     """entries 的总页数：优先任务快照（``counts``：绝对路径文本 → 页数），
@@ -277,6 +288,7 @@ def plan_direct_groups(
     options: dict,
     out_root: Path,
     counts: Mapping[str, int] | None = None,
+    declared: dict | None = None,
 ) -> list[dict]:
     """规划直接合并分组（预览与真跑共用，保证两者一致）。
 
@@ -292,6 +304,10 @@ def plan_direct_groups(
     ``counts``：可选的任务快照（绝对路径文本 → 页数），传了就不再逐文件数页。
     """
     from .core import catalog
+    from .core.declared import enabled
+    if not enabled():
+        declared = None
+    lazy = enabled() and options.get("page_policy") == "volume_lazy"
 
     keep_structure = bool(options.get("keep_structure", True))
     prefix_folders = bool(options.get("prefix_folders", False))
@@ -322,7 +338,9 @@ def plan_direct_groups(
             "rel": rel,
             "parent": "" if parent == out_root else str(Path(*parts[:-1])),
             "items": items,
-            "pages": _counts_for(items, counts),
+            "pages": (next((v.get("declared_pages") for v in declared["volumes"]
+                            if v.get("dir") == d.name), None) if declared is not None
+                      else (None if lazy else _counts_for(items, counts))),
             "out_path": parent / f"{name}{ext}",
         })
     return groups
@@ -384,6 +402,7 @@ def plan_split(
     total_pages: int,
     source_root: Path | None = None,
     counts: Mapping[str, int] | None = None,
+    declared: dict | None = None,
 ) -> dict:
     """规划分件合并（预览与真跑共用）：分件表行 → 件；扩展名随 output_format。
 
@@ -403,33 +422,67 @@ def plan_split(
     if not rows_raw:
         raise ValueError("分件表为空：请先导入或填写分件表")
 
-    # 先判定页号模式（只看表）：卷内页码 → 再尝试按目录分卷
-    first = sheet.resolve_rows(rows_raw, total_pages)
+    from .core.declared import enabled
+    declared = (declared or _declared_for(entries, source_root, options)) if enabled() else None
     volume_plan = None
-    volume_list: list[dict] | None = None
-    volume_warnings: list[str] = []
-    if first["mode"] == sheet.MODE_VOLUME:
-        streams = volumes_mod.build_volume_streams(entries, source_root, counts=counts)
-        if streams:
-            volume_plan = volumes_mod.bind_volumes(
-                _sheet_volume_groups(rows_raw), streams
-            )
-            volume_list = [
-                {"name": s.name, "pages": s.pages} for s in volume_plan.streams
-            ]
-            volume_warnings.extend(volume_plan.warnings)
-            if volume_plan.errors:
-                raise ValueError(
-                    "分件表与案卷目录对不上：" + "；".join(volume_plan.errors[:5])
-                    + ("…" if len(volume_plan.errors) > 5 else "")
-                )
+    volume_warnings = []
+    if declared is not None:
+        if not declared["ok"]:
+            raise ValueError("分件表声明阻塞：" + "；".join(declared["blocked"]))
+        streams = volumes_mod.build_volume_streams(entries, source_root, counts={}, count_missing=False)
+        if not streams:
+            raise ValueError("声明规划需要案卷子目录")
+        by_name = {stream.name: stream for stream in streams}
+        bindings = {}
+        for v in declared["volumes"]:
+            stream = by_name[v["dir"]]
+            stream.pages = v["declared_pages"]
+            bindings[v["name"]] = volumes_mod.VolumeBinding(v["name"], stream,
+                v["declared_pages"], matched_by=v["binding"])
+        volume_plan = volumes_mod.VolumePlan(streams, bindings, volumes=declared["volumes"],
+                                            total_pages=sum(v["declared_pages"] for v in declared["volumes"]))
+        resolved = sheet.resolve_rows(rows_raw, 0, mode="volume", declared=declared)
+        if counts and all(counts.get(str(p), 0) > 0 for _n, p in entries):
+            # B 阶段执行仍走现有全库页流，必须使用实测坐标；C 阶段改逐卷激活。
+            names = {v["dir"]: v["name"] for v in declared["volumes"]}
+            actual_spans = []
+            for stream in streams:
+                actual = sum(counts[str(p)] for _n, p in stream.entries)
+                binding = next((v for v in declared["volumes"] if v["dir"] == stream.name), None)
+                if binding and actual != binding["declared_pages"]:
+                    raise ValueError(f"案卷 {binding['name']} 声明 {binding['declared_pages']} 页，实测 {actual} 页，已隔离")
+                actual_spans.append({"name": names.get(stream.name, stream.name), "pages": actual})
+            resolved = sheet.resolve_rows(rows_raw, sum(v["pages"] for v in actual_spans),
+                                          mode="volume", volumes=actual_spans)
 
-    resolved = sheet.resolve_rows(
-        rows_raw,
-        volume_plan.total_pages if volume_plan is not None else total_pages,
-        mode=first["mode"],
-        volumes=volume_list,
-    )
+    else:
+        # 先判定页号模式（只看表）：卷内页码 → 再尝试按目录分卷
+        first = sheet.resolve_rows(rows_raw, total_pages)
+        volume_plan = None
+        volume_list: list[dict] | None = None
+        volume_warnings: list[str] = []
+        if first["mode"] == sheet.MODE_VOLUME:
+            streams = volumes_mod.build_volume_streams(entries, source_root, counts=counts)
+            if streams:
+                volume_plan = volumes_mod.bind_volumes(
+                    _sheet_volume_groups(rows_raw), streams
+                )
+                volume_list = [
+                    {"name": s.name, "pages": s.pages} for s in volume_plan.streams
+                ]
+                volume_warnings.extend(volume_plan.warnings)
+                if volume_plan.errors:
+                    raise ValueError(
+                        "分件表与案卷目录对不上：" + "；".join(volume_plan.errors[:5])
+                        + ("…" if len(volume_plan.errors) > 5 else "")
+                    )
+
+        resolved = sheet.resolve_rows(
+            rows_raw,
+            volume_plan.total_pages if volume_plan is not None else total_pages,
+            mode=first["mode"],
+            volumes=volume_list,
+        )
     rows = [sheet.SheetRow.from_dict(r) for r in resolved["rows"]]
 
     pattern = str(options.get("name_pattern") or catalog.DEFAULT_NAME_PATTERN)
@@ -460,6 +513,7 @@ def plan_split(
             "pages": max(0, row.pages),
             "out_path": sub / f"{stem}{ext}",
             "issues": list(row.issues),
+            "page_basis": resolved.get("page_basis", "measured"),
         })
     return {
         "groups": groups,
@@ -469,6 +523,9 @@ def plan_split(
         "volumes": resolved.get("volumes") or [],
         "warnings": list(resolved.get("warnings") or []) + volume_warnings,
         "volume_plan": volume_plan,
+        "declared": declared,
+        "provisional": declared is not None,
+        "declared_total_pages": resolved.get("declared_total_pages"),
     }
 
 
@@ -752,6 +809,7 @@ class FileState:
     outputs: list = field(default_factory=list)  # {name, path, kind}
     error: str = ""
     size: int = 0  # 源文件字节数（create_task 由任务快照传入，规划/复核不再读盘）
+    page_basis: str = "measured"
     rel: str = ""  # 源相对目录（与 Task.rel 同源，随文件状态走，便于逐文件呈现）
 
 
@@ -789,6 +847,7 @@ class Task:
                     "name": f.name,
                     "status": f.status,
                     "pages": f.pages,
+                    "page_basis": f.page_basis,
                     "pages_done": f.pages_done,
                     "outputs": [o["name"] for o in f.outputs],
                     "stage_ms": {k: round(v, 1) for k, v in f.stage_ms.items()},
@@ -980,6 +1039,7 @@ class Pipeline:
                 t.files.append(FileState(
                     name=name,
                     pages=int(m.get("pages") or 0),
+                    page_basis=str(m.get("page_basis") or "measured"),
                     size=int(m.get("size") or 0),
                     rel=str(m.get("rel") or ""),
                 ))
@@ -1198,7 +1258,10 @@ class Pipeline:
         # 预览是一次性调用，读「此刻」的输出根即可，无需像任务那样在提交时固化
         # （排队期间改目录只影响之后的预览，不影响已排队任务的落盘位置）
         out_root = Path(explicit) if explicit else settings.get_output_dir()
-        if pages is not None:
+        declared = _declared_for(entries, Path(source_folder) if source_folder else None, opts)
+        if declared is not None:
+            total_pages = sum(v.get("declared_pages") or 0 for v in declared["volumes"])
+        elif pages is not None:
             total_pages = 0
             for _n, p in entries:
                 v = pages.get(str(p))
@@ -1212,7 +1275,7 @@ class Pipeline:
         if target == "direct_merge":
             planned = plan_direct_groups(
                 entries, Path(source_folder) if source_folder else None, opts, out_root,
-                counts=pages,
+                counts=pages, declared=declared,
             )
             groups = [
                 {
@@ -1231,7 +1294,7 @@ class Pipeline:
             planned = plan_split(
                 entries, opts, out_root, total_pages,
                 Path(source_folder) if source_folder else None,
-                counts=pages,
+                counts=pages, declared=declared,
             )
             groups = [
                 {
@@ -1290,6 +1353,11 @@ class Pipeline:
         }
         if target == "split_merge":
             # 分件合并补充：页号模式 + 逐卷对账（预览与校验同一套口径）
+            result["provisional"] = planned.get("provisional", False)
+            result["declared_total_pages"] = planned.get("declared_total_pages")
+            result["page_basis"] = "declared" if planned.get("provisional") else "measured"
+            if planned.get("provisional"):
+                result["total_pages"] = None
             result["mode"] = planned.get("mode", "global")
             result["volumes"] = planned.get("volumes") or []
         return result
@@ -1337,6 +1405,7 @@ class Pipeline:
         counts = {str(Path(t.paths[f.name])): f.pages
                   for f in t.files if f.name in t.paths and f.pages > 0}
         stream = archive.PageStream(paths, dpi, counts=counts or None)
+        counts = dict(zip(map(str, paths), stream._counts))
         try:
             planned = plan_split(
                 [(f.name, Path(t.paths[f.name])) for f in t.files if f.name in t.paths],
