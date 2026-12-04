@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- OV 文档工作台图标：双层 PDF = 图像层 + 文字层（两页错位）。
+       纯几何三块：深石板圆角底板 + 蓝色底页 + 白色上页。勿加细节，16px 要能认。 -->
+  <rect width="512" height="512" rx="108" fill="#0f172a"/>
+  <rect x="68" y="64" width="288" height="336" rx="32" fill="#2563eb"/>
+  <rect x="156" y="128" width="288" height="320" rx="32" fill="#f8fafc"/>
+</svg>
