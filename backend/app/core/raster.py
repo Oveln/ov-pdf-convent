@@ -16,18 +16,21 @@ logger = logging.getLogger(__name__)
 Image.MAX_IMAGE_PIXELS = None  # 扫描大图放行
 
 
-def read_frames(path: Path, max_frames: int = 500, exif: bool = True) -> list[Image.Image]:
+def read_frames(path: Path, max_frames: int | None = 500, exif: bool = True) -> list[Image.Image]:
     """读取单帧或多帧（多页 TIFF）图像。
 
     ``exif=True`` 时按 ``Orientation`` 标签转正（手机/扫描仪「元数据转正」的图），
     否则原样返回；见 :mod:`app.core.orient`。
+
+    ``max_frames`` 默认 500 只用于有界预览；**完整转换必须显式传 ``None``**，
+    否则第 501 帧起会被静默丢弃（AUD-05：转换完成后要核对帧数等于计数值）。
     """
     img = Image.open(path)
     frames: list[Image.Image] = []
     try:
         for i, fr in enumerate(ImageSequence.Iterator(img)):
             frames.append(orient.exif_transposed(fr)[0] if exif else fr.copy())
-            if i + 1 >= max_frames:
+            if max_frames is not None and i + 1 >= max_frames:
                 break
     finally:
         img.close()

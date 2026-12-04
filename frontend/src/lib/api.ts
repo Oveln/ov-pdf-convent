@@ -241,6 +241,10 @@ export const api = {
   exportTask: (tid: string, filename?: string): Promise<void> =>
     downloadBlob(`/api/tasks/${tid}/export`, filename ?? `${tid}_清单.xlsx`),
 
+  /** 导出失败卷汇总 xlsx：案卷/问题/声明/实测/涉及件数/处理建议 */
+  exportTaskFailures: (tid: string): Promise<void> =>
+    downloadBlob(`/api/tasks/${tid}/failures/export`, `${tid}_失败卷汇总.xlsx`),
+
   /**
    * 导出扫描清单 xlsx。mode 缺省 = flow（页流清单：文件名 → 页数/起止页）；
    * mode='meta' = 元数据（按 rel 一级目录=案卷分组的卷内起止页），`rows`（分件表）

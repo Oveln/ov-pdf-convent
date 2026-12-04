@@ -8,7 +8,8 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Iterator
+import uuid
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 import pymupdf as fitz
@@ -26,6 +27,7 @@ def _write_pages(
     meta: dict | None,
     with_text: bool,
     quality: int | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> None:
     """逐页写 PDF 公共体：``with_text`` 决定是否插不可见文本层。
 
@@ -39,6 +41,8 @@ def _write_pages(
     try:
         k = 72.0 / dpi
         for frame, lines, deg in pages:
+            if cancel_check is not None:
+                cancel_check()  # 页边界响应取消：绝不继续写新产物（AUD-12）
             deg = int(deg) % 360
             size_pt = (frame.width * k, frame.height * k)
             w_pt = frame.width * k
@@ -83,10 +87,10 @@ def _write_pages(
                     continue  # 单行失败不影响整页
         if doc.page_count == 0:
             raise ValueError("没有可写入的页：页流为空或已取消")
-        # 存到 .part 临时文件再原子替换：中途取消 / 崩溃绝不留半截可误用的产物
+        # 存到带 nonce 的 .part 临时文件再原子替换：并发同目标不互搬临时文件（AUD-06）
         if meta:
             doc.set_metadata(meta)
-        tmp = out_path.with_name(out_path.name + ".part")
+        tmp = out_path.with_name(f"{out_path.name}.{os.getpid()}-{uuid.uuid4().hex[:8]}.part")
         try:
             doc.save(str(tmp), deflate=True, garbage=3)
         except BaseException:
@@ -94,7 +98,11 @@ def _write_pages(
             raise
     finally:
         doc.close()
-    os.replace(tmp, out_path)
+    try:
+        os.replace(tmp, out_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def build_searchable_pdf_iter(
@@ -103,6 +111,8 @@ def build_searchable_pdf_iter(
     quality: int,
     out_path: Path,
     meta: dict | None = None,
+    *,
+    cancel_check: Callable[[], None] | None = None,
 ) -> None:
     """流式双层 PDF。``pages`` 逐页产出 ``(帧, 该页 OCR 行, OCR 转正角度)``。
 
@@ -112,7 +122,8 @@ def build_searchable_pdf_iter(
     使隐形文字**压在原图真实字形上**，而页面图像保持源方向不变。
     ``quality`` 透传给 ``encode_for_pdf``（JPEG 优先编码的质量）。
     """
-    _write_pages(pages, dpi, out_path, meta, with_text=True, quality=quality)
+    _write_pages(pages, dpi, out_path, meta, with_text=True, quality=quality,
+                 cancel_check=cancel_check)
 
 
 def build_image_pdf_iter(
@@ -121,13 +132,16 @@ def build_image_pdf_iter(
     quality: int,
     out_path: Path,
     meta: dict | None = None,
+    *,
+    cancel_check: Callable[[], None] | None = None,
 ) -> None:
     """流式仅图像层 PDF（不插任何文本）：``pages`` 逐页产出 ``(帧, 角度)``。
 
     页面尺寸与编码同 :func:`build_searchable_pdf_iter`；角度仅为签名对齐，不参与写入。
     ``quality`` 透传给 ``encode_for_pdf``（JPEG 优先编码的质量）。
     """
-    _write_pages(((fr, [], 0) for fr, _d in pages), dpi, out_path, meta, with_text=False, quality=quality)
+    _write_pages(((fr, [], 0) for fr, _d in pages), dpi, out_path, meta, with_text=False,
+                 quality=quality, cancel_check=cancel_check)
 
 
 def build_searchable_pdf(
@@ -138,6 +152,7 @@ def build_searchable_pdf(
     out_path: Path,
     meta: dict | None = None,
     rotations: list[int] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> None:
     """整件列表版（兼容旧调用）：委托给流式实现，页数校验失败宁可报错也不静默少页。"""
     rots = list(rotations or [])
@@ -151,7 +166,8 @@ def build_searchable_pdf(
             deg = int(rots[i]) % 360 if i < len(rots) else 0
             yield fr, page_lines[i], deg
 
-    _write_pages(it(), dpi, out_path, meta, with_text=True, quality=quality)
+    _write_pages(it(), dpi, out_path, meta, with_text=True, quality=quality,
+                 cancel_check=cancel_check)
 
 
 def build_image_pdf(
@@ -160,6 +176,8 @@ def build_image_pdf(
     quality: int,
     out_path: Path,
     meta: dict | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> None:
     """仅图像层 PDF（不插任何文本）：整件列表版（兼容旧调用），委托流式实现。"""
-    _write_pages(((fr, [], 0) for fr in frames), dpi, out_path, meta, with_text=False, quality=quality)
+    _write_pages(((fr, [], 0) for fr in frames), dpi, out_path, meta, with_text=False,
+                 quality=quality, cancel_check=cancel_check)

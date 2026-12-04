@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import threading
@@ -43,6 +44,49 @@ _SKIP_OK = ("done", "skipped")
 _TASK_OUT_RE = re.compile(r"^\d{8}_\d{6}_[0-9a-f]{6}$")
 #: 判向：两个候选的原始识别分差小于它就不转（关掉 cls 后正立≈0.99 / 颠倒≈0.63）
 ORIENT_MIN_SCORE_DIFF = 0.08
+#: C 阶段开关：默认按卷惰性计数；显式 =0/false/off 回退 B 阶段全库页流。
+_LAZY_VOLUME_ENV = "OV_LAZY_VOLUME_COUNT"
+#: 失败卷类型 → 给用户看的处理建议（写失败汇总/任务提示都复用）
+_VOLUME_KIND_ADVICE = {
+    "short": "核对分件表声明页数与扫描件，补齐缺页后重做该卷",
+    "extra": "核对是否多扫或错拼了文件，修正声明或源文件后重做该卷",
+    "corrupt": "检查源文件能否正常打开，替换损坏文件后重做该卷",
+    "source_changed": "源文件在校验后发生变化，确认文件已冻结后重新扫描并重做该卷",
+    "binding": "按目录名重新绑定案卷，确认分件表与目录一致后重做该卷",
+    "execution_error": "查看任务日志定位失败件，修复后重做该卷",
+}
+
+
+def _lazy_volume_enabled() -> bool:
+    """逐卷惰性执行开关（独立函数便于测试 monkeypatch，避免跨用例污染环境变量）。"""
+    return os.environ.get(_LAZY_VOLUME_ENV, "1").strip().lower() not in ("0", "false", "off")
+
+
+def _volume_failure(
+    volume_id: int,
+    volume: str,
+    reason: str,
+    kind: str,
+    *,
+    declared_pages: int | None = None,
+    actual_pages: int | None = None,
+    stage: str = "count",
+    affected_item_ids: list[str] | None = None,
+    files: list[str] | None = None,
+) -> dict:
+    """一条失败卷记录：对外字段固定，前端/失败汇总/日志共用同一份结构。"""
+    ids = [str(x) for x in (affected_item_ids or [])]
+    return {
+        "volume_id": int(volume_id),
+        "volume": str(volume or f"卷{volume_id}"),
+        "reason": str(reason or "未知原因"),
+        "kind": kind,
+        "declared_pages": declared_pages,
+        "actual_pages": actual_pages,
+        "stage": stage,
+        "affected_item_ids": ids,
+        "files": [str(x) for x in (files or [])],
+    }
 
 
 def _file_evt(t: Task, fs: "FileState") -> dict:
@@ -671,6 +715,11 @@ class _Cancelled(Exception):
     """页流生成器在「件中途取消」时抛出的内部控制流异常（不走常规错误路径）。"""
 
 
+def _raise_if_cancelled(t: "Task") -> None:
+    if t.cancelled:
+        raise _Cancelled()
+
+
 def _assemble_output_stream(
     pages,
     dpi: int,
@@ -679,6 +728,7 @@ def _assemble_output_stream(
     *,
     title: str = "",
     need_ocr: bool = True,
+    cancel_check=None,
 ) -> int:
     """按 ``output_format`` 流式组装产物：``pages`` 逐页产出 ``(帧, 行, 角度)``。
 
@@ -694,6 +744,7 @@ def _assemble_output_stream(
         searchable.build_searchable_pdf_iter(
             pages, dpi, quality, out_path,
             meta={"title": title or out_path.stem, "producer": "ov-pdf-convert"},
+            cancel_check=cancel_check,
         )
         return 0  # 页数由调用方统计（生成器计数），此处仅兼容签名
     if suffix in (".tif", ".tiff"):
@@ -701,6 +752,7 @@ def _assemble_output_stream(
     searchable.build_image_pdf_iter(
         ((fr, _d) for fr, _l, _d in pages), dpi, quality, out_path,
         meta={"title": title or out_path.stem, "producer": "ov-pdf-convert"},
+        cancel_check=cancel_check,
     )
     return 0
 
@@ -835,8 +887,11 @@ class Task:
     logs: list = field(default_factory=list)  # "HH:MM:SS 级别 消息"，上限 MAX_LOGS
     fingerprint: str = ""  # 提交幂等指纹（target+源标识+原始 options），仅排队/运行中去重用
     out_root: str = ""  # 提交时刻固化的输出根目录：排队期间改配置不影响本任务落盘位置
+    volumes: list = field(default_factory=list)  # 按卷执行状态（C 阶段逐卷对账）
+    volume_failures: list = field(default_factory=list)  # 失败卷汇总（见设计 §2.3）
+    result: str = ""  # success|partial|failed（取消仍看 status=cancelled）
 
-    def summary(self) -> dict:
+    def summary(self, include_failures: bool = False) -> dict:
         return {
             "id": self.id,
             "target": self.target,
@@ -864,6 +919,10 @@ class Task:
             "archive": self.archive,
             "logs": len(self.logs),  # 只给条数，完整日志走 /api/tasks/{tid}/log
             "source_folder": self.source_folder,
+            "result": self.result,
+            "volume_failure_count": len(self.volume_failures),
+            # 列表只给计数；任务详情显式 include_failures=True 才带完整结构
+            "volume_failures": list(self.volume_failures) if include_failures else [],
         }
 
 
@@ -1163,6 +1222,15 @@ class Pipeline:
             _log(t, "error", f"任务异常：{t.error}")
             t.status = "cancelled" if t.cancelled else "error"
         finally:
+            # 结果口径：有产出（完成/跳过）才可能 partial；一件都没成即 failed。
+            # 取消仍由 status 表达，result 只回答「产出了多少」。
+            produced = any(f.status in _SKIP_OK for f in t.files)
+            if t.status == "done" and not t.volume_failures:
+                t.result = "success"
+            elif produced:
+                t.result = "partial"
+            else:
+                t.result = "failed"
             with self._pool_lock:
                 self._active -= 1
             self._finish_task(t)
@@ -1192,8 +1260,35 @@ class Pipeline:
                 )
             else:
                 t.error = "任务失败：没有生成任何输出文件；详情见运行日志"
+        if t.volume_failures:
+            if t.status == "done":
+                t.status = "error"  # 卷级失败不能被全部件的 done 掩盖
+                t.result = "partial"
+            vols = "、".join(str(v.get("volume") or v.get("volume_id")) for v in t.volume_failures[:5])
+            if len(t.volume_failures) > 5:
+                vols += "…"
+            note = f"{len(t.volume_failures)} 卷失败：{vols}；失败卷未写任何产物，详见失败卷汇总"
+            t.error = f"{t.error}；{note}" if t.error else note
+            _log(t, "error", note)
+            self._write_volume_failure_report(t)
         _log(t, "info", f"任务结束：{t.status}（完成 {done} 跳过 {skipped} 共 {len(t.files)}）")
         bus.publish("task_update", t.summary())
+
+    def _write_volume_failure_report(self, t: Task) -> None:
+        """任务结束自动落 ``_失败卷汇总.xlsx``；写不出时任务里必须看得见。"""
+        if not t.volume_failures or not t.out_dir:
+            return
+        from .core import report
+
+        out = Path(t.out_dir) / "_失败卷汇总.xlsx"
+        try:
+            report.write_volume_failures_xlsx(t.volume_failures, out)
+        except Exception as e:  # noqa: BLE001 - 汇总失败不能静默
+            msg = f"失败卷汇总写出失败：{humanize(e)}；失败卷明细仍可在任务详情查看"
+            _log(t, "error", msg)
+            t.error = f"{t.error}；{msg}" if t.error else msg
+        else:
+            _log(t, "info", f"失败卷汇总已写出：{out}")
 
     def _run_body(self, t: Task) -> None:
         # 路径式工作流可指定「合并后存储文件夹」；缺省仍用带时间戳的任务子目录，
@@ -1228,7 +1323,11 @@ class Pipeline:
         _log(t, "info", f"开始处理：{len(t.files)} 个输入文件，输出目录 {out_dir}")
         bus.publish("task_update", t.summary())
         if t.target == "split_merge":
-            self._run_split_merge(t, out_dir)
+            # C 阶段默认按卷惰性执行；显式关闭开关或未走声明规划时回退 B 阶段全库页流
+            if _lazy_volume_enabled() and t.options.get("page_policy") == "volume_lazy":
+                self._run_split_merge_by_volume(t, out_dir)
+            else:
+                self._run_split_merge(t, out_dir)
         elif t.target == "direct_merge":
             self._run_direct_merge(t, out_dir)
         elif t.target == "image2pdf" and t.options.get("merge"):
@@ -1616,6 +1715,369 @@ class Pipeline:
         finally:
             stream.close()
 
+    # ---------- 按卷惰性执行（C 阶段） ----------
+    @staticmethod
+    def _page_problem(path: Path, reason: str) -> str:
+        """计页失败的可读原因：保留中文业务原因，英文底层异常不外泄。"""
+        text = str(reason or "").strip()
+        if not re.search(r"[\u4e00-\u9fff]", text):
+            text = "文件损坏或受保护，无法可靠计页"
+        return f"{Path(path).name}：{text}"
+
+    @staticmethod
+    def _volume_source_state(stream) -> tuple[dict | None, str]:
+        """计数前取本卷源文件签名；任一文件不可读则整卷失败。"""
+        state: dict[str, tuple[int, int]] = {}
+        for name, path in stream.entries:
+            try:
+                st = Path(path).stat()
+            except OSError as e:
+                return None, f"{Path(path).name}：无法读取（{humanize(e)}）"
+            state[name] = (int(st.st_size), int(st.st_mtime_ns))
+        return state, ""
+
+    def _count_volume_pages(self, stream, before: dict | None):
+        """单读者按路径顺序严格数本卷；计数前后签名不一致即拒绝。"""
+        from .core import archive
+
+        counts: dict[str, int] = {}
+        after: dict[str, tuple[int, int]] = {}
+        pages = 0
+        for name, path in stream.entries:
+            info = archive.page_count_info(Path(path))
+            if not info.get("ok"):
+                return None, None, ("corrupt", self._page_problem(Path(path), info.get("reason", "")))
+            try:
+                st = Path(path).stat()
+            except OSError:
+                return None, None, ("corrupt", f"{Path(path).name}：计数后无法读取")
+            sig = (int(st.st_size), int(st.st_mtime_ns))
+            if before is not None and before.get(name) != sig:
+                return None, None, (
+                    "source_changed",
+                    f"{Path(path).name}：计数前后文件发生变化，无法确认本卷内容",
+                )
+            after[name] = sig
+            counts[str(path)] = int(info["pages"])
+            pages += int(info["pages"])
+        return counts, pages, None
+
+    def _run_split_merge_by_volume(self, t: Task, out_dir: Path) -> None:
+        """逐卷惰性执行：本卷计数 → 对账 → 切片 → 合卷/元数据，卷间失败隔离。
+
+        与 B 阶段全库页流的关键差异：不构造覆盖全库的 ``PageStream``，未执行卷不占
+        全局页号；只有本卷计数与分件表声明一致才产出。失败卷写 ``volume_failures``，
+        其它卷继续；``g_start/g_end`` 按已成功卷实际页数累计。
+        """
+        from .core import archive, catalog
+        from .core import report
+
+        opts = t.options
+        dpi = int(opts.get("dpi", settings.DEFAULT_DPI))
+        quality = int(opts.get("jpeg_quality", settings.JPEG_QUALITY))
+        layout = str(opts.get("layout") or "by_volume")
+        skip_existing = bool(opts.get("skip_existing", True))
+        overwrite = bool(opts.get("overwrite", False))
+        merge_volume = bool(opts.get("merge_volume", False))
+        export_catalog = bool(opts.get("export_catalog", False))
+        export_meta = bool(opts.get("export_meta", False))
+        fmt, need_ocr, ext = _output_format(opts)
+
+        rows_raw = load_sheet_rows(opts)
+        if not rows_raw:
+            raise ValueError("分件表为空：请先导入或填写分件表")
+        root = Path(t.source_folder).resolve() if t.source_folder else None
+        if root is None:
+            raise ValueError("按卷执行需要源文件夹：请从扫描目录提交任务")
+        entries = [(f.name, Path(t.paths[f.name])) for f in t.files if f.name in t.paths]
+        if not entries:
+            raise ValueError("任务没有可处理的扫描件")
+
+        declared = _declared_for(entries, root, opts)
+        if declared is None:
+            raise ValueError("按卷执行需要有效的分件表声明页数：请重新扫描目录")
+        if not declared.get("ok"):
+            raise ValueError("分件表声明阻塞：" + "；".join(declared.get("blocked") or []))
+
+        planned = plan_split(entries, opts, out_dir, 0, root, counts=None, declared=declared)
+        if not planned["resolved"]["ok"]:
+            raise ValueError("分件表与案卷目录对不上：" + "；".join(
+                planned["resolved"].get("blocking_issues") or ["分件表校验未通过"]
+            ))
+        rows, groups = planned["rows"], planned["groups"]
+        volume_plan = planned["volume_plan"]
+        if volume_plan is None:
+            raise ValueError("按卷执行需要案卷目录结构")
+
+        rows_by_volume: dict[str, list[tuple[int, object, dict]]] = {}
+        for idx, (row, group) in enumerate(zip(rows, groups)):
+            rows_by_volume.setdefault(row.volume_no, []).append((idx, row, group))
+
+        # 任务行 = 分件表的件（与旧路径一致）；件名保持档号优先
+        t.files = [
+            FileState(name=row.file_no or f"件{i + 1:03d}", pages=max(0, row.pages),
+                      page_basis="declared")
+            for i, row in enumerate(rows)
+        ]
+        t.volumes = []
+        t.volume_failures = []
+        t.rel = {}
+        streams_by_dir = {stream.name: stream for stream in volume_plan.streams}
+        _log(
+            t, "info",
+            f"按卷执行：{len(declared['volumes'])} 卷，输出格式 {fmt}"
+            f"（{'做' if need_ocr else '跳过'} OCR）→ *{ext}",
+        )
+        bus.publish("task_update", t.summary())
+
+        claimed: set[str] = set()
+        success_pages = 0
+        success_volumes = 0
+        done_items = 0
+        skipped = 0
+        orient_pages = 0
+
+        def fail(
+            entry: dict,
+            kind: str,
+            reason: str,
+            *,
+            actual: int | None = None,
+            stage: str = "count",
+            item_ids: list[int] | None = None,
+            files: list[str] | None = None,
+        ) -> None:
+            """把一个卷整体标记失败：该卷件全部置错（已完成件保留），记录并广播。"""
+            entry.update(status="failed", kind=kind, reason=reason)
+            if actual is not None:
+                entry["actual_pages"] = actual
+            ids = list(item_ids or [])
+            affected = [t.files[i].name for i in ids]
+            for i in ids:
+                fs = t.files[i]
+                if fs.status not in _SKIP_OK:
+                    fs.status = "error"
+                    fs.error = reason
+            failure = _volume_failure(
+                entry["volume_id"], entry["volume"], reason, kind,
+                declared_pages=entry["declared_pages"], actual_pages=entry.get("actual_pages"),
+                stage=stage, affected_item_ids=affected, files=files,
+            )
+            t.volume_failures.append(failure)
+            _log(t, "error", f"卷 {entry['volume']} 失败：{reason}")
+            bus.publish("task_update", t.summary())
+
+        for volume_id, vinfo in enumerate(declared["volumes"], start=1):
+            if t.cancelled:
+                break
+            name = str(vinfo["name"])
+            stream = streams_by_dir.get(str(vinfo.get("dir")))
+            item_rows = rows_by_volume.get(name, [])
+            item_ids = [i for i, _row, _g in item_rows]
+            declared_pages = int(vinfo.get("declared_pages") or 0)
+            entry = {
+                "volume_id": volume_id,
+                "volume": name,
+                "declared_pages": declared_pages,
+                "actual_pages": None,
+                "status": "running",
+                "items": len(item_rows),
+                "pages_start": None,
+                "pages_end": None,
+                "reason": "",
+                "kind": "",
+            }
+            t.volumes.append(entry)
+
+            if stream is None:
+                fail(entry, "binding", f"分件表案卷「{name}」在磁盘上没有对应目录",
+                     item_ids=item_ids)
+                continue
+            files = [Path(p).name for _n, p in stream.entries]
+            before, err = self._volume_source_state(stream)
+            if err:
+                fail(entry, "corrupt", f"本卷源文件无法读取：{err}", item_ids=item_ids, files=files)
+                continue
+            counts, actual, problem = self._count_volume_pages(stream, before)
+            if problem:
+                kind, reason = problem
+                fail(entry, kind, f"本卷计数失败：{reason}", item_ids=item_ids, files=files)
+                continue
+            entry["actual_pages"] = actual
+            if actual != declared_pages:
+                kind = "short" if actual < declared_pages else "extra"
+                reason = (f"案卷「{name}」声明 {declared_pages} 页，实测 {actual} 页"
+                          f"（{'少' if actual < declared_pages else '多'} {abs(actual - declared_pages)} 页）")
+                fail(entry, kind, reason, actual=actual, item_ids=item_ids, files=files)
+                continue
+
+            # ---- 本卷件级切片（只在本卷页流坐标系内取页） ----
+            jobs: list[dict] = []
+            for idx, row, group in item_rows:
+                fs = t.files[idx]
+                gs, ge = int(row.start or 0), int(row.end or 0)
+                if gs < 1 or ge < gs or ge > actual:
+                    fail(entry, "binding",
+                         f"件「{fs.name}」页号 {gs}-{ge} 超出本卷实测 {actual} 页",
+                         actual=actual, stage="plan", item_ids=item_ids, files=files)
+                    jobs = []
+                    break
+                target = Path(group["out_path"])
+                if target.exists() and skip_existing and not overwrite:
+                    fs.status = "skipped"
+                    fs.pages_done = 0
+                    skipped += 1
+                    _log(t, "info", f"[{name}] 跳过（已存在）{target.name}")
+                    bus.publish("file_update", _file_evt(t, fs))
+                    continue
+                if _path_taken(claimed, target):
+                    target = _unique_claimed(target, claimed)
+                elif target.exists() and not overwrite:
+                    target = _unique_claimed(target, claimed)
+                else:
+                    _claim_path(claimed, target)
+                jobs.append({
+                    "row": row, "fs": fs, "idx": idx, "n": len(rows),
+                    "gs": gs, "ge": ge, "stem": group["name"],
+                    "target": target, "need_ocr": need_ocr,
+                })
+            if entry["status"] == "failed":
+                continue
+            if not jobs:
+                # 全部件已跳过：卷本身已对账通过，仍推进全局页号
+                entry.update(status="done", pages_start=success_pages + 1,
+                             pages_end=success_pages + actual)
+                success_pages += actual
+                success_volumes += 1
+                continue
+
+            volume_streams = _WorkerStreams(
+                [p for _n, p in stream.entries], dpi,
+                [counts[str(p)] for _n, p in stream.entries],
+            )
+            results: list[dict] = []
+            try:
+                futures = [
+                    self._worker_pool().submit(
+                        self._split_merge_item, t, job, volume_streams,
+                        dpi, quality, need_ocr, ext,
+                    )
+                    for job in jobs
+                ]
+                for fu in futures:
+                    results.append(fu.result())
+            except Exception as e:  # noqa: BLE001 - 卷级执行异常不能拖垮其它卷
+                fail(entry, "execution_error", f"本卷执行失败：{humanize(e)}",
+                     actual=actual, stage="items", item_ids=item_ids, files=files)
+                continue
+            finally:
+                volume_streams.close()
+
+            orient_pages += sum(int(r.get("orient") or 0) for r in results)
+            bad = [r for r in results if r.get("status") not in (set(_SKIP_OK) | {"cancelled"})]
+            cancelled = any(r.get("status") == "cancelled" for r in results)
+            if cancelled and t.cancelled:
+                entry.update(status="cancelled", actual_pages=actual)
+                break
+            if bad:
+                first = bad[0]
+                fs = t.files[int(first.get("idx", 0))]
+                fail(entry, "execution_error",
+                     f"本卷 {len(bad)} 件失败：{fs.name} {fs.error or '产出失败'}",
+                     actual=actual, stage="items", item_ids=item_ids, files=files)
+                continue
+
+            # 案卷合并：失败要进 volume_failures，不能只写日志（AUD-13）
+            if merge_volume:
+                items: list[tuple[str, Path]] = []
+                for i, _row, _g in item_rows:
+                    fs = t.files[i]
+                    if fs.status != "done" or not fs.outputs:
+                        continue
+                    out_path = Path(str(fs.outputs[-1].get("path") or ""))
+                    if out_path.exists():
+                        items.append((fs.name, out_path))
+                if items:
+                    sub = out_dir
+                    if layout == "by_volume" and name:
+                        sub = out_dir / catalog.safe_filename(name)
+                    label = catalog.safe_filename(name or "未分卷")
+                    target = sub / f"{label}_案卷.pdf"
+                    if target.exists() and overwrite:
+                        pass
+                    elif target.exists() and skip_existing:
+                        _log(t, "info", f"跳过案卷合并（已存在）{target.name}")
+                    else:
+                        if target.exists():
+                            target = archive.unique_path(target)
+                        try:
+                            archive.merge_volume_pdfs(items, target, title=name)
+                            _log(t, "info", f"案卷合并 {name}（{len(items)} 件）→ {target.name}")
+                        except Exception as e:  # noqa: BLE001
+                            fail(entry, "execution_error",
+                                 f"案卷合并失败：{humanize(e)}；本卷件级产物已保留",
+                                 actual=actual, stage="merge", item_ids=item_ids, files=files)
+                            continue
+
+            if export_meta:
+                sub = out_dir
+                if layout == "by_volume" and name:
+                    sub = out_dir / catalog.safe_filename(name)
+                meta_rows = [
+                    {"name": f.name, "pages": f.pages, "status": f.status,
+                     "outputs": [o["name"] for o in f.outputs]}
+                    for i, _row, _g in item_rows for f in [t.files[i]]
+                ]
+                try:
+                    report.write_files_xlsx(meta_rows, sub / "_元数据.xlsx", title="元数据")
+                    _log(t, "info", f"元数据 {name} → {sub.name}/_元数据.xlsx")
+                except Exception as e:  # noqa: BLE001
+                    fail(entry, "execution_error",
+                         f"元数据导出失败：{humanize(e)}", actual=actual,
+                         stage="meta", item_ids=item_ids, files=files)
+                    continue
+
+            # 只有本卷件、合卷、元数据全部成功，才推进全局页号并计入成功卷
+            done_items += sum(1 for r in results if r.get("status") == "done")
+            entry.update(status="done", pages_start=success_pages + 1,
+                         pages_end=success_pages + actual)
+            success_pages += actual
+            success_volumes += 1
+
+        if export_catalog and not t.cancelled:
+            try:
+                from .core import sheet as sheetmod
+
+                sheetmod.write_sheet_xlsx(
+                    rows, out_dir / "_卷内目录.xlsx",
+                    total_pages=success_pages, columns="catalog",
+                )
+                sheetmod.write_sheet_xlsx(
+                    rows, out_dir / "_分件清单.xlsx",
+                    total_pages=success_pages, columns="sheet",
+                )
+                _log(t, "info", "目录导出完成：_卷内目录.xlsx / _分件清单.xlsx")
+            except Exception as e:  # noqa: BLE001
+                reason = f"目录导出失败：{humanize(e)}；件级产物已保留"
+                t.error = reason
+                _log(t, "error", reason)
+                t.volume_failures.append(_volume_failure(
+                    0, "任务级输出", reason, "execution_error", stage="catalog",
+                    files=["_卷内目录.xlsx", "_分件清单.xlsx"],
+                ))
+
+        t.archive = {
+            "volumes": success_volumes,
+            "items": done_items,
+            "pages": success_pages,
+            "skipped": skipped,
+            "rotated": orient_pages,
+            "failed_volumes": len([v for v in t.volume_failures if int(v.get("volume_id") or 0) > 0]),
+        }
+        _log(t, "info",
+             f"按卷执行结束：成功 {success_volumes} 卷 / 失败 {len(t.volume_failures)} 卷"
+             f"；产出 {done_items} 件，跳过 {skipped} 件")
+
     def _split_merge_item(self, t: Task, job: dict, streams: _WorkerStreams,
                           dpi: int, quality: int, need_ocr: bool, ext: str) -> dict:
         """worker 池里的单件处理：线程专属页流 → 判向 → OCR → 流式组装。
@@ -1668,6 +2130,7 @@ class Pipeline:
             _assemble_output_stream(
                 _item_pages(), dpi, quality, target,
                 title=row.title or stem, need_ocr=need_ocr,
+                cancel_check=lambda: _raise_if_cancelled(t),
             )
             status = "done"
         except _Cancelled:
@@ -1945,8 +2408,9 @@ class Pipeline:
                 try:
                     src = Path(t.paths[f.name])
                     t0 = time.perf_counter()
-                    frames = raster.read_frames(src)
+                    frames = raster.read_frames(src, max_frames=None)
                     decode_ms = (time.perf_counter() - t0) * 1000.0
+                    self._ensure_complete_frames(src, len(frames), f)
                     f.pages = len(frames)
                     metrics.add_pages(len(frames), "decode", decode_ms / max(len(frames), 1))
                     f.stage_ms["decode"] = decode_ms
@@ -2001,12 +2465,14 @@ class Pipeline:
                 searchable.build_searchable_pdf_iter(
                     _merged_pages(), dpi, quality, out,
                     meta={"title": name, "producer": "ov-pdf-convert"},
+                    cancel_check=lambda: _raise_if_cancelled(t),
                 )
             else:
                 searchable.build_image_pdf_iter(
                     ((fr, deg) for fr, _l, deg in _merged_pages()),
                     dpi, quality, out,
                     meta={"title": name, "producer": "ov-pdf-convert"},
+                    cancel_check=lambda: _raise_if_cancelled(t),
                 )
         except _Cancelled:
             return  # 组装器未写正式产物（.part 机制），直接收尾
@@ -2058,6 +2524,10 @@ class Pipeline:
         bus.publish("task_update", t.summary())
         try:
             self._dispatch(t, f)
+        except _Cancelled:
+            f.status = "cancelled"
+            bus.publish("task_update", t.summary())
+            return
         except Exception as e:
             f.status = "error"
             f.error = humanize(e)
@@ -2230,6 +2700,20 @@ class Pipeline:
         metrics.add_pages(len(frames), "ocr", total_ms / max(len(frames), 1))
         return out, total_ms
 
+    def _ensure_complete_frames(self, src: Path, got: int, f: FileState) -> None:
+        """全量转换的页数自检：读出帧数必须等于任务快照/可计页数（AUD-05）。"""
+        from .core import archive
+
+        expected = int(f.pages or 0)
+        if expected <= 0:
+            info = archive.page_count_info(src)
+            expected = int(info.get("pages") or 0) if info.get("ok") else 0
+        if expected and got != expected:
+            raise ValueError(
+                f"{src.name}：读取到 {got} 帧，与可计页数 {expected} 帧不符；"
+                "文件可能损坏或被截断，已停止输出"
+            )
+
     def _image2pdf(self, t: Task, f: FileState, src: Path, out_dir: Path, stem: str) -> None:
         dpi = int(t.options.get("dpi", settings.DEFAULT_DPI))
         quality = int(t.options.get("jpeg_quality", settings.JPEG_QUALITY))
@@ -2237,8 +2721,10 @@ class Pipeline:
         _fmt, need_ocr, _ext = _output_format(t.options)
 
         t0 = time.perf_counter()
-        frames = raster.read_frames(src)
+        # AUD-05：完整转换必须读完所有帧，绝不能沿用 500 帧的有界预览截断
+        frames = raster.read_frames(src, max_frames=None)
         decode_ms = (time.perf_counter() - t0) * 1000.0
+        self._ensure_complete_frames(src, len(frames), f)
         f.pages = len(frames)
         metrics.add_pages(len(frames), "decode", decode_ms / max(len(frames), 1))
         f.stage_ms["decode"] = decode_ms
@@ -2282,11 +2768,13 @@ class Pipeline:
                 frames, page_lines, dpi, quality, out,
                 meta={"title": stem, "producer": "ov-pdf-convert"},
                 rotations=degs,
+                cancel_check=lambda: _raise_if_cancelled(t),
             )
         else:
             searchable.build_image_pdf(
                 frames, dpi, quality, out,
                 meta={"title": stem, "producer": "ov-pdf-convert"},
+                cancel_check=lambda: _raise_if_cancelled(t),
             )
         assemble_ms = (time.perf_counter() - t0) * 1000.0
         metrics.add_pages(len(frames), "assemble", assemble_ms / max(len(frames), 1))
@@ -2320,8 +2808,9 @@ class Pipeline:
     def _frames2png(self, t: Task, f: FileState, src: Path, out_dir: Path, stem: str) -> None:
         dpi = int(t.options.get("dpi", settings.DEFAULT_DPI))
         t0 = time.perf_counter()
-        frames = raster.read_frames(src)
+        frames = raster.read_frames(src, max_frames=None)
         decode_ms = (time.perf_counter() - t0) * 1000.0
+        self._ensure_complete_frames(src, len(frames), f)
         f.pages = len(frames)
         f.pages_done = len(frames)
         metrics.add_pages(len(frames), "decode", decode_ms / max(len(frames), 1))
@@ -2332,8 +2821,9 @@ class Pipeline:
     def _frames2tiff(self, t: Task, f: FileState, src: Path, out_dir: Path, stem: str) -> None:
         dpi = int(t.options.get("dpi", settings.DEFAULT_DPI))
         t0 = time.perf_counter()
-        frames = raster.read_frames(src)
+        frames = raster.read_frames(src, max_frames=None)
         decode_ms = (time.perf_counter() - t0) * 1000.0
+        self._ensure_complete_frames(src, len(frames), f)
         f.pages = len(frames)
         f.pages_done = len(frames)
         metrics.add_pages(len(frames), "decode", decode_ms / max(len(frames), 1))

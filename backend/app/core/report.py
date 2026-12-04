@@ -196,6 +196,88 @@ def write_files_xlsx(
     return out
 
 
+#: 失败卷汇总列：与设计稿 §2.3 对齐（问题/声明/实测/涉及件数/处理建议）
+FAILURE_COLUMNS: tuple[tuple[str, str, int, str], ...] = (
+    ("volume", "案卷", 26, "left"),
+    ("reason", "问题", 46, "left"),
+    ("declared", "声明页数", 10, "center"),
+    ("actual", "实测页数", 10, "center"),
+    ("items", "涉及件数", 10, "center"),
+    ("files", "涉及文件", 46, "left"),
+    ("advice", "处理建议", 40, "left"),
+)
+
+_VOLUME_KIND_ADVICE = {
+    "short": "核对分件表声明页数与扫描件，补齐缺页后重做该卷",
+    "extra": "核对是否多扫或错拼了文件，修正声明或源文件后重做该卷",
+    "corrupt": "检查源文件能否正常打开，替换损坏文件后重做该卷",
+    "source_changed": "源文件在校验后发生变化，确认文件已冻结后重新扫描并重做该卷",
+    "binding": "按目录名重新绑定案卷，确认分件表与目录一致后重做该卷",
+    "execution_error": "查看任务日志定位失败件，修复后重做该卷",
+}
+
+
+def write_volume_failures_xlsx(
+    failures: Sequence[Mapping[str, Any]],
+    out_path: str | Path,
+    *,
+    title: str = "失败卷汇总",
+) -> Path:
+    """失败卷汇总（案卷/问题/声明/实测/涉及件数/文件/建议），返回落盘路径。
+
+    一行一卷；``affected_item_ids`` 与 ``files`` 去重后合并展示，``kind`` 决定处理建议。
+    """
+    items = [dict(f) for f in (failures or []) if isinstance(f, Mapping)]
+    wb = Workbook()
+    ws = wb.active
+    ws.title = _sheet_title(title)
+    for col, (_key, header, width, _align) in enumerate(FAILURE_COLUMNS, start=1):
+        cell = ws.cell(row=1, column=col, value=header)
+        cell.font = _HEADER_FONT
+        cell.fill = _HEADER_FILL
+        cell.alignment = _CENTER
+        cell.border = _BORDER
+        ws.column_dimensions[get_column_letter(col)].width = width
+    ws.row_dimensions[1].height = 20
+
+    for i, item in enumerate(items):
+        r = i + 2
+        affected: list[str] = []
+        for raw in item.get("affected_item_ids") or []:
+            text = _as_text(raw)
+            if text and text not in affected:
+                affected.append(text)
+        files: list[str] = []
+        for raw in item.get("files") or []:
+            text = _as_text(raw)
+            if text and text not in files:
+                files.append(text)
+        if not files:
+            files = list(affected)
+        declared = item.get("declared_pages")
+        actual = item.get("actual_pages")
+        values = {
+            "volume": _as_text(item.get("volume")) or f"卷{i + 1}",
+            "reason": _as_text(item.get("reason")) or "未知原因",
+            "declared": declared if declared is not None else _EMPTY,
+            "actual": actual if actual is not None else _EMPTY,
+            "items": len(affected),
+            "files": "、".join(files),
+            "advice": _VOLUME_KIND_ADVICE.get(str(item.get("kind") or ""), "查看任务日志定位原因后重做该卷"),
+        }
+        for col, (key, _header, _width, align) in enumerate(FAILURE_COLUMNS, start=1):
+            _put(ws, r, col, values[key], align=align)
+    ws.freeze_panes = "A2"
+    ws.sheet_view.zoomScale = 100
+
+    out = Path(out_path)
+    if out.parent and not out.parent.exists():
+        out.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(out))
+    wb.close()
+    return out
+
+
 #: 元数据导出列（扫描完成即可导出，不必等转换）：案卷分组 + 卷内起止页
 META_COLUMNS: tuple[tuple[str, str, int, str], ...] = (
     ("seq", "序号", 6, "center"),
