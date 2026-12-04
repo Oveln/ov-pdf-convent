@@ -29,6 +29,7 @@ from playwright.sync_api import (
     Locator,
     Page,
     TimeoutError as PWTimeoutError,
+    expect,
     sync_playwright,
 )
 
@@ -504,14 +505,14 @@ def sample_dir(scene: str, names: list) -> Path:
 
 
 def pick_src(app, folder, wait: str | None = '扫描完成') -> None:
-    """Electron 桥路径选源目录：设定 mock 返回值 → 点「选择原图像存储文件夹」。
+    """Electron 桥路径选源目录：设定 mock 返回值 → 点「选择目录」。
 
     wait 给定时等待扫描成功 toast；预期扫描失败 / 目录为空时传 None，由调用方自行断言。
     """
     page = app.page
     assert page is not None
     page.evaluate('p => { window.__ovPickFolder = p }', str(folder))
-    page.get_by_role('button', name='选择原图像存储文件夹').click()
+    page.get_by_role('button', name='选择目录').click()
     if wait:
         toast(page, wait, kind='success', timeout=20_000)
 
@@ -595,8 +596,8 @@ def goto_tab(page: Page, key: str) -> None:
 
 
 def task_row(page: Page, tid: str) -> Locator:
-    """任务页里定位某任务行：# 单元格 title 以 ``<tid> ·`` 开头。"""
-    return page.locator(f'main table.dt tbody tr:has(td[title^="{tid} "])')
+    """任务页里定位某任务行：# 单元格 title 以 ``<tid>`` 开头。"""
+    return page.locator(f'main table.dt tbody tr:has(td[title^="{tid}"])')
 
 
 def task_status(page: Page, tid: str) -> str:

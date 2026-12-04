@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 
 import { Button } from '@/components/ui/button'
@@ -40,6 +40,8 @@ export default function App() {
   const [metrics, setMetrics] = useState<MetricsSnap | null>(null)
   const [sys, setSys] = useState<SystemInfo | null>(null)
   const [tasks, setTasks] = useState<TaskSummary[]>([])
+  /** 任务列表读取失败（/api/tasks 报错）：任务中心显示重试，不冒充空队列 */
+  const [tasksError, setTasksError] = useState(false)
   const [focusTask, setFocusTask] = useState<string | undefined>(undefined)
   const [outDir, setOutDir] = useState('')
   const [wsOk, setWsOk] = useState(false)
@@ -63,18 +65,23 @@ export default function App() {
   }
 
   // 初始快照 + 兜底轮询
+  const refreshTasks = useCallback(() => {
+    api
+      .tasks()
+      .then((list) => {
+        const live = new Set(list.map((t) => t.id))
+        for (const id of [...purgedRef.current]) {
+          if (!live.has(id)) purgedRef.current.delete(id)
+        }
+        setTasks(list.filter((t) => !purgedRef.current.has(t.id)))
+        setTasksError(false)
+      })
+      .catch(() => setTasksError(true))
+  }, [])
+
   useEffect(() => {
     const refresh = () => {
-      api
-        .tasks()
-        .then((list) => {
-          const live = new Set(list.map((t) => t.id))
-          for (const id of [...purgedRef.current]) {
-            if (!live.has(id)) purgedRef.current.delete(id)
-          }
-          setTasks(list.filter((t) => !purgedRef.current.has(t.id)))
-        })
-        .catch(() => {})
+      refreshTasks()
       api.metrics().then(setMetrics).catch(() => {})
       api.system().then(setSys).catch(() => {})
       api
@@ -85,7 +92,7 @@ export default function App() {
     refresh()
     const timer = setInterval(refresh, 10000)
     return () => clearInterval(timer)
-  }, [])
+  }, [refreshTasks])
 
   // WebSocket 实时事件
   useEffect(() => {
@@ -295,7 +302,14 @@ export default function App() {
           />
         )}
         {nav === 'tasks' && (
-          <TasksPage tasks={tasks} onPreview={goResults} onPurged={onPurged} onGoResults={goResults} />
+          <TasksPage
+            tasks={tasks}
+            loadError={tasksError}
+            onRetry={refreshTasks}
+            onPreview={goResults}
+            onPurged={onPurged}
+            onGoResults={goResults}
+          />
         )}
         {nav === 'results' && <ResultsPage tasks={tasks} focusTaskId={focusTask} />}
         {nav === 'settings' && <SettingsPage tasksRunning={running > 0} />}

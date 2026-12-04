@@ -1,183 +1,31 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import {
-  Ban,
-  Download,
-  Eye,
-  FileSpreadsheet,
-  FileText,
-  FolderOpen,
-  ListChecks,
-  LoaderCircle,
-  Play,
-  RefreshCw,
-  Trash,
-} from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 
-import { DenseTable, type DenseCol } from '@/components/dense/DenseTable'
-import { EmptyHint } from '@/components/dense/EmptyHint'
-import { PREF, readNumPref } from '@/components/dense/prefs'
 import { FolderBar } from '@/components/archive/FolderBar'
-import { errText } from '@/components/archive/format'
-import { FileActions } from '@/components/shell/FileActions'
+import { ReviewDialog } from '@/components/archive/ReviewDialog'
+import type { ReviewBlocker, ReviewRow } from '@/components/archive/ReviewDialog'
+import { ConvertFilesDialog } from '@/components/convert/ConvertFilesDialog'
+import { ConvertParamsDialog } from '@/components/convert/ConvertParamsDialog'
+import type { ConvertOpt } from '@/components/convert/ConvertParamsDialog'
+import { MoreMenu } from '@/components/shell/more-menu'
 import { PageToolbar } from '@/components/shell/PageToolbar'
-import { FirstRunGuide } from '@/components/shell/FirstRunGuide'
-import { Section } from '@/components/shell/Section'
+import { errText } from '@/components/archive/format'
+import { PREF, readNumPref } from '@/components/dense/prefs'
+import { orientationFrom, orientationLabel, orientationPatch } from '@/lib/orientation'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
+import { ConfirmDialog } from '@/components/ui/confirm'
 import { api, buildSnapshot } from '@/lib/api'
 import { loadTab, saveTab } from '@/lib/tabState'
-import type { OutputFormat, PreviewGroup, PreviewResult, ScanResult, TaskSummary } from '@/lib/types'
-import { OUTPUT_FORMAT_LABELS, STATUS_LABELS } from '@/lib/types'
+import type { PreviewResult, ScanResult, TaskSummary } from '@/lib/types'
 import { cn } from 'cn'
 
-const TARGET_KEYS = ['image2pdf', 'pdf2png', 'pdf2jpg', 'pdf2tiff', 'tiff2png', 'png2tiff'] as const
-type TargetKey = (typeof TARGET_KEYS)[number]
-
-/** 方向目录：image2pdf 的产物格式另选，所以这里不再写死「双层」 */
-const DIR_LABELS: Record<TargetKey, string> = {
-  image2pdf: '图像 → PDF',
-  pdf2png: 'PDF → PNG',
-  pdf2jpg: 'PDF → JPG',
-  pdf2tiff: 'PDF → TIFF',
-  tiff2png: 'TIFF → PNG',
-  png2tiff: 'PNG → TIFF',
-}
-const TARGET_ITEMS = TARGET_KEYS.map((k) => ({ value: k, label: DIR_LABELS[k] }))
-
-/** 方向 → 产物扩展名（与后端 pipeline._CONVERT_EXT 一致） */
-const EXT: Record<TargetKey, string> = {
-  image2pdf: '.pdf',
-  pdf2png: '.png',
-  pdf2jpg: '.jpg',
-  pdf2tiff: '.tiff',
-  tiff2png: '.png',
-  png2tiff: '.tiff',
-}
-/** 逐页出图的方向：默认每个源文件一个同名文件夹（`<原名>\p001.png`…）；勾「压缩成 ZIP」才打成 `<stem>.<ext>.zip` */
-const ZIP_DIRS = new Set<TargetKey>(['pdf2png', 'pdf2jpg', 'tiff2png'])
-//: 人工兜底的整批旋转角度（在自动转正之前生效）
-const ROT_ITEMS = [
-  { value: '0', label: '方向：不转' },
-  { value: '90', label: '方向：顺转 90°' },
-  { value: '180', label: '方向：180°' },
-  { value: '270', label: '方向：顺转 270°' },
-]
-
-const FMT_ITEMS = [
-  { value: 'searchable', label: OUTPUT_FORMAT_LABELS.searchable },
-  { value: 'pdf', label: OUTPUT_FORMAT_LABELS.pdf },
-]
-
-const COLS: DenseCol[] = [
-  { key: 'idx', label: '#', width: '44px', align: 'right' },
-  { key: 'name', label: '文件名' },
-  { key: 'rel', label: '相对路径' },
-  { key: 'kind', label: '类型', width: '64px' },
-  { key: 'pages', label: '页数', width: '56px', align: 'right' },
-  { key: 'size', label: '大小', width: '78px', align: 'right' },
-  { key: 'status', label: '状态', width: '76px' },
-  { key: 'out', label: '输出文件（相对输出目录）' },
-]
-
-/** 列表行：来自一次目录扫描 */
-interface Row {
-  key: string
-  name: string
-  rel: string
-  kind: string
-  size: number
-  pages: number
-  /** 预览 / 任务回填的输出路径（空 = 用本地推导） */
-  outPath: string
-  /** pending / 预览状态（new|skip|overwrite）/ 任务状态 */
-  status: string
-  issues: string[]
-}
-
-function extOf(name: string): string {
-  const i = name.lastIndexOf('.')
-  return i >= 0 ? name.slice(i + 1).toLowerCase() : ''
-}
-
-function stemOf(name: string): string {
-  const i = name.lastIndexOf('.')
-  return i > 0 ? name.slice(0, i) : name
-}
-
-/** 相对路径的目录部分（统一成 `\` 分隔） */
-function dirOf(rel: string): string {
-  const norm = (rel || '').replace(/\//g, '\\')
-  const i = norm.lastIndexOf('\\')
-  return i > 0 ? norm.slice(0, i) : ''
-}
-
-function fmtSize(n: number): string {
-  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
-  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`
-  return `${n} B`
-}
-
-function isTargetKey(v: string): v is TargetKey {
-  return (TARGET_KEYS as readonly string[]).includes(v)
-}
-
-/** 本地推导输出路径（与后端 plan_convert_groups 同规则，预览接口返回后以其为准） */
-function predictOut(
-  r: Row,
-  target: TargetKey,
-  opts: { keep: boolean; mergeOn: boolean; mergedName: string; zipOutput: boolean },
-): string {
-  if (target === 'image2pdf' && opts.mergeOn) return opts.mergedName || '合并文档'
-  const ext = EXT[target]
-  const stem = stemOf(r.name)
-  // 逐页出图：默认每个源文件一个同名文件夹、页名 p001…；勾 ZIP 时多页出 zip、单页仍单图
-  const name = ZIP_DIRS.has(target)
-    ? opts.zipOutput
-      ? r.pages > 1
-        ? `${stem}${ext}.zip`
-        : `${stem}${ext}`
-      : `${stem}\\p001${ext}`
-    : `${stem}${ext}`
-  const dir = opts.keep ? dirOf(r.rel) : ''
-  return dir ? `${dir}\\${name}` : name
-}
-
-function statusText(status: string): string {
-  if (!status || status === 'pending') return '待处理'
-  if (status === 'new') return '待处理'
-  if (status === 'skip') return '跳过'
-  if (status === 'skipped') return '跳过'
-  if (status === 'overwrite') return '覆盖'
-  if (status === 'merged') return '并入'
-  return STATUS_LABELS[status] ?? '待处理'
-}
-
-/** 状态列的悬停说明（列宽只有 84px，细节放 title） */
-function statusHint(status: string): string {
-  if (status === 'skip' || status === 'skipped') return '输出文件已存在，本次跳过（不算失败）'
-  if (status === 'overwrite') return '输出文件已存在，本次覆盖'
-  if (status === 'new') return '输出文件不存在，将新建'
-  if (status === 'merged') return '并入本批合并产物（只有第一行出文件）'
-  return ''
-}
-
-function statusTone(status: string): string {
-  if (status === 'running') return 'text-blue-600'
-  if (status === 'done') return 'text-emerald-600'
-  if (status === 'error') return 'text-red-600'
-  if (status === 'skip' || status === 'skipped') return 'text-amber-600'
-  if (status === 'overwrite') return 'text-emerald-600'
-  if (status === 'merged') return 'text-muted-foreground/70'
-  return 'text-muted-foreground'
-}
+// ─────────────────────────────────────────────────────────────
+// 通用转换页（设计 §4）：六方向固定单选（2 行 × 3 列，改方向不重扫磁盘，
+// 复用扫描元数据前端重算）；页面只留 4 个按钮 = 选择目录 / 更改输出 / 更多 /
+// 开始转换；DPI 等参数收进「转换参数」对话框；逐文件明细收进「查看文件」，
+// 页面只给默认批次摘要（文件数 / 页数 / 类型分布 / 异常数）。
+// ─────────────────────────────────────────────────────────────
 
 export interface ConvertPageProps {
   tasks: TaskSummary[]
@@ -185,37 +33,156 @@ export interface ConvertPageProps {
   onOutputDirChange: (d: string) => void
   onSubmitted: (taskId: string) => void
   onOpenResults: (taskId?: string) => void
-  /** 跳到「使用帮助」页（首次使用引导里的入口） */
+  /** 跳到「使用帮助」页（保留接口，本页已把提示条移除，设计 §4） */
   onOpenHelp?: () => void
 }
 
-/** 「停止」的二次确认窗口：4 秒内再点一次才真的取消任务 */
-const STOP_CONFIRM_MS = 4000
+/** 后端 `POST /api/tasks` 的 target 取值（与 pipeline 支持的六方向一一对应） */
+type ConvertTarget = 'image2pdf' | 'pdf2png' | 'pdf2jpg' | 'pdf2tiff' | 'tiff2png' | 'png2tiff'
 
-/** 选项行的一整份快照（切页签缓存 / 恢复都用它） */
-interface ConvertOpt {
-  dpi: string
-  quality: string
-  fmt: OutputFormat
-  merge: boolean
-  autoRotate: boolean
-  rotateDeg: string
-  keepStructure: boolean
-  skipExisting: boolean
-  overwrite: boolean
-  /** 逐页出图方向是否打 zip；默认 false = 每个源文件一个同名文件夹 */
-  zipOutput: boolean
+const TARGET_KEYS: ConvertTarget[] = [
+  'image2pdf',
+  'pdf2png',
+  'pdf2jpg',
+  'pdf2tiff',
+  'tiff2png',
+  'png2tiff',
+]
+
+const DIR_LABELS: Record<ConvertTarget, string> = {
+  image2pdf: '图像 → PDF',
+  pdf2png: 'PDF → PNG',
+  pdf2jpg: 'PDF → JPG',
+  pdf2tiff: 'PDF → TIFF',
+  tiff2png: 'TIFF → PNG',
+  png2tiff: 'PNG → TIFF',
 }
 
-/** 默认选项：DPI / 质量取设置页保存的本机偏好 */
+const TARGET_HINTS: Record<ConvertTarget, string> = {
+  image2pdf: '扫描图 / 图片合成 PDF（可选可搜索文字层）',
+  pdf2png: 'PDF 每页转 PNG 图',
+  pdf2jpg: 'PDF 每页转 JPG 图',
+  pdf2tiff: 'PDF 每页转 TIFF 图',
+  tiff2png: 'TIFF 每页转 PNG 图',
+  png2tiff: 'PNG 图合成 TIFF',
+}
+
+const EXT: Record<ConvertTarget, string> = {
+  image2pdf: '.pdf',
+  pdf2png: '.png',
+  pdf2jpg: '.jpg',
+  pdf2tiff: '.tiff',
+  tiff2png: '.png',
+  png2tiff: '.tiff',
+}
+
+/** 逐页出图（多页源 zip 或 _p001 序列）的方向 */
+const ZIP_DIRS = new Set<ConvertTarget>(['pdf2png', 'pdf2jpg', 'tiff2png'])
+
+function extOf(name: string): string {
+  const i = name.lastIndexOf('.')
+  return i <= 0 ? '' : name.slice(i).toLowerCase()
+}
+
+function stemOf(name: string): string {
+  const i = name.lastIndexOf('.')
+  return i <= 0 ? name : name.slice(0, i)
+}
+
+function dirOf(rel: string): string {
+  const i = rel.lastIndexOf('/')
+  const j = rel.lastIndexOf('\\')
+  const k = Math.max(i, j)
+  return k <= 0 ? '' : rel.slice(0, k)
+}
+
+interface Row {
+  key: string
+  name: string
+  /** 相对路径（正斜杠展示） */
+  rel: string
+  kind: string
+  size: number
+  pages: number
+  /** 页数未知（还在后台统计）：明细里显示「待统计」，不冒充 1 页 */
+  pagesUnknown: boolean
+  outPath: string
+  status: 'new' | 'skip' | 'overwrite' | 'done' | 'error' | 'merged' | 'queued' | 'running'
+  issues: string[]
+}
+
+/** 计划输出路径：与后端目录语义一致（平铺 / 保结构 / 合并 / zip / <stem>/p001 序列） */
+function predictOut(
+  r: { name: string; rel: string; pages: number },
+  target: ConvertTarget,
+  o: { keep: boolean; mergeOn: boolean; mergedName: string; zipOutput: boolean },
+): string {
+  const ext = EXT[target]
+  if (target === 'image2pdf' && o.mergeOn) return `${o.mergedName}${ext}`
+  const dir = o.keep ? dirOf(r.rel) : ''
+  const p = (s: string) => (dir ? `${dir}\\${s}` : s)
+  if (ZIP_DIRS.has(target) && o.zipOutput && r.pages > 1) {
+    return p(`${stemOf(r.name)}${ext}.zip`)
+  }
+  if (ZIP_DIRS.has(target) && !o.zipOutput) {
+    // 与后端一致（pipeline.py:543）：默认一个源文件一个同名文件夹，代表页 <stem>/p001.<ext>
+    return p(`${stemOf(r.name)}\\p001${ext}`)
+  }
+  return p(`${stemOf(r.name)}${ext}`)
+}
+
+const STATUS_TEXT: Record<Row['status'], string> = {
+  new: '待转换',
+  skip: '跳过',
+  overwrite: '覆盖',
+  done: '完成',
+  error: '失败',
+  merged: '已并入',
+  queued: '排队中',
+  running: '进行中',
+}
+
+function statusHint(s: Row['status']): string {
+  switch (s) {
+    case 'done':
+      return '已生成输出文件'
+    case 'error':
+      return '转换失败，详见本批日志'
+    case 'skip':
+      return '输出已存在，按同名处理跳过（不算失败）'
+    case 'overwrite':
+      return '输出已存在，本次将覆盖'
+    case 'merged':
+      return '本文件已并入合并产物，不单独出文件'
+    case 'queued':
+      return '已排队，等待处理'
+    case 'running':
+      return '正在转换'
+    default:
+      return '尚未开始'
+  }
+}
+
+function statusTone(s: Row['status']): 'positive' | 'critical' | 'attention' | undefined {
+  if (s === 'done') return 'positive'
+  if (s === 'error') return 'critical'
+  if (s === 'skip' || s === 'overwrite') return 'attention'
+  return undefined
+}
+
+function mergedFolderName(folder: string): string {
+  const parts = folder.split(/[\\/]/).filter(Boolean)
+  return parts[parts.length - 1] ?? '合并输出'
+}
+
+/** 与设置页无关的固定默认值（DPI / 质量取设置页默认值，设计 §4：DPI 移参数对话框） */
 function defaultOpt(): ConvertOpt {
   return {
     dpi: String(readNumPref(PREF.dpi, 300)),
     quality: String(readNumPref(PREF.quality, 80)),
     fmt: 'searchable',
     merge: false,
-    autoRotate: true,
-    rotateDeg: '0',
+    orientation: 'none', // 设计 §12：默认「不转」
     keepStructure: true,
     skipExisting: false,
     overwrite: true,
@@ -223,383 +190,362 @@ function defaultOpt(): ConvertOpt {
   }
 }
 
-/**
- * 通用转换：与批量合并页同一套操作流——
- * 路径行（原图像存储文件夹 / 输出根目录）→ 选项行（方向·格式·结构）→
- * 待转换清单（含预测输出路径）→ 预览 / 开始 / 停止 / 结果 / 导出。
- * 输出按原目录结构与原文件名落盘，只换扩展名（§6.1）。
- */
+/** 旧缓存里的 {autoRotate, rotateDeg} → 五选一（§12.1：缺省 auto_rotate 按 false） */
+function migrateOpt(raw: Partial<ConvertOpt> & { autoRotate?: boolean; rotateDeg?: string }): ConvertOpt {
+  const base = defaultOpt()
+  if (typeof raw.orientation === 'string') return { ...base, ...raw } as ConvertOpt
+  const { autoRotate, rotateDeg, ...rest } = raw
+  return {
+    ...base,
+    ...(rest as Partial<ConvertOpt>),
+    orientation: orientationFrom(autoRotate, rotateDeg === undefined ? undefined : Number(rotateDeg) || 0),
+  }
+}
+
+function buildOptions(o: ConvertOpt): object {
+  const orient = orientationPatch(o.orientation)
+  const base: Record<string, unknown> = {
+    dpi: Number(o.dpi) || 300,
+    keep_structure: o.keepStructure,
+    auto_rotate: orient.auto_rotate,
+    rotate_deg: orient.rotate_deg,
+    skip_existing: o.skipExisting,
+    overwrite: o.overwrite,
+    zip_output: o.zipOutput,
+  }
+  if (o.fmt === 'searchable') {
+    // 图像 → PDF：可搜索层 + JPEG 质量 + 整批合并开关
+    base.output_format = 'searchable'
+    base.jpeg_quality = Number(o.quality) || 80
+    base.merge = o.merge
+  }
+  return base
+}
+
+const TASK_STATUS: Record<string, string> = {
+  queued: '排队中',
+  running: '进行中',
+  done: '已完成',
+  error: '失败',
+  cancelled: '已取消',
+}
+
 export function ConvertPage({
   tasks,
   outputDir,
   onOutputDirChange,
   onSubmitted,
   onOpenResults,
-  onOpenHelp,
 }: ConvertPageProps) {
-  // 只读一次：loadTab 会摸 localStorage，别在每次渲染里都读
+  // 只读一次：loadTab 会摸 sessionStorage，别在每次渲染里都读
   const initRef = useRef<Record<string, unknown> | null | undefined>(undefined)
   if (initRef.current === undefined) initRef.current = loadTab('convert')
   const cached = initRef.current
-  const [folder, setFolder] = useState(() =>
-    typeof cached?.folder === 'string' ? cached.folder : '',
+
+  const [target, setTarget] = useState<ConvertTarget>(
+    (cached?.target as ConvertTarget) ?? 'image2pdf',
   )
+  /** 用户手动选过方向后，自动推荐不再覆盖 */
+  const [manualPick, setManualPick] = useState((cached?.manualPick as boolean) ?? false)
+  const [srcFolder, setSrcFolder] = useState((cached?.folder as string) ?? '')
   const [outFolder, setOutFolder] = useState(outputDir)
-  const [scan, setScan] = useState<ScanResult | null>(() => (cached?.scan as ScanResult) ?? null)
+  const [scan, setScan] = useState<ScanResult | null>((cached?.scan as ScanResult) ?? null)
+  /** 扫描失败的中文原因（ScanResult 本身没有 error 字段，失败时 scan 置空 + 这里留话） */
+  const [scanError, setScanError] = useState('')
   const [scanning, setScanning] = useState(false)
-  const targetId = useId()
-  const targetLabelId = useId()
-  const fmtId = useId()
-  const fmtLabelId = useId()
-  const [target, setTarget] = useState<TargetKey>(() => {
-    const t = cached?.target
-    return typeof t === 'string' && isTargetKey(t) ? t : 'image2pdf'
+  const [opt, setOpt] = useState<ConvertOpt>(() => {
+    const cachedOpt = initRef.current?.opt
+    return cachedOpt ? migrateOpt(cachedOpt as ConvertOpt) : defaultOpt()
   })
-  const [manualPick, setManualPick] = useState(() => cached?.manualPick === true)
-  const firstOpt = { ...defaultOpt(), ...((cached?.opt as Partial<ConvertOpt> | undefined) ?? {}) }
-  const [dpi, setDpi] = useState(() => firstOpt.dpi)
-  const [quality, setQuality] = useState(() => firstOpt.quality)
-  const [fmt, setFmt] = useState<OutputFormat>(() => firstOpt.fmt)
-  const [merge, setMerge] = useState(() => firstOpt.merge)
-  const [autoRotate, setAutoRotate] = useState(() => firstOpt.autoRotate)
-  const [rotateDeg, setRotateDeg] = useState(() => firstOpt.rotateDeg)
-  const [keepStructure, setKeepStructure] = useState(() => firstOpt.keepStructure)
-  const [skipExisting, setSkipExisting] = useState(() => firstOpt.skipExisting)
-  const [overwrite, setOverwrite] = useState(() => firstOpt.overwrite)
-  const [zipOutput, setZipOutput] = useState(() => firstOpt.zipOutput)
-  const [busy, setBusy] = useState(false)
-  const [taskId, setTaskId] = useState(() =>
-    typeof cached?.taskId === 'string' ? cached.taskId : '',
-  )
+  const [optOpen, setOptOpen] = useState(false)
+  const [filesOpen, setFilesOpen] = useState(false)
+  const [reviewOpen, setReviewOpen] = useState(false)
   const [preview, setPreview] = useState<PreviewResult | null>(null)
   const [previewing, setPreviewing] = useState(false)
-  /** 转换选项默认收起：把版面让给待转换清单，需要改参数时再展开 */
-  const [optOpen, setOptOpen] = useState<boolean>(() => cached?.optOpen === true)
-  const [confirmStop, setConfirmStop] = useState(false)
-  // in-flight 锁：setBusy 之后按钮才禁用，同一帧双击会建两个任务
+  const [previewStale, setPreviewStale] = useState(false)
+  const [taskId, setTaskId] = useState((cached?.taskId as string) ?? '')
+  const [submitting, setSubmitting] = useState(false)
+  const [stopConfirm, setStopConfirm] = useState(false)
+  const [clearConfirm, setClearConfirm] = useState(false)
+  const scanSeq = useRef(0)
   const submitLock = useRef(false)
-  const stopTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  /** 提交时的输入版本：完成态下再改任何输入，主区应重新出现「开始转换」（§4 可以连续跑多批） */
+  /** 提交时的输入版本（state；渲染期只读 state，不读 ref） */
+  const [submitRev, setSubmitRev] = useState(0)
 
-  // 选项快照：写回切页签缓存用（拆成依赖，避免每帧重存）
-  const optSnap = useMemo<ConvertOpt>(
-    () => ({ dpi, quality, fmt, merge, autoRotate, rotateDeg, keepStructure,
-             skipExisting, overwrite, zipOutput }),
-    [dpi, quality, fmt, merge, autoRotate, rotateDeg, keepStructure,
-     skipExisting, overwrite, zipOutput],
+  /** 输入版本号：来源 / 表 / 参数 / 输出任一变更 +1，与试算时记录的版本比对 → 「上次核对已失效」 */
+  const [inputRev, setInputRev] = useState(0)
+  const inputRevRef = useRef(0)
+  const previewRevRef = useRef(-1)
+  const bumpInput = useCallback(() => {
+    inputRevRef.current += 1
+    setInputRev(inputRevRef.current)
+  }, [])
+
+  const isImage2pdf = target === 'image2pdf'
+  const isZipDir = ZIP_DIRS.has(target)
+  const task = useMemo(
+    () => tasks.find((t) => t.id === taskId) ?? null,
+    [tasks, taskId],
   )
+  const running = task?.status === 'running' || task?.status === 'queued'
+  const finished = task?.status === 'done'
+  const failed = task?.status === 'error' || task?.status === 'cancelled'
 
-  // 切页签会把本页卸载（App.tsx 条件渲染）：状态写回 lib/tabState，回来时清单还在
+  /* ---------------- 持久化（切页签不丢） ---------------- */
   useEffect(() => {
     saveTab(
       'convert',
-      { target, manualPick, folder, scan, opt: optSnap, taskId, optOpen },
-      ['target', 'folder', 'opt', 'optOpen'],
+      { target, manualPick, folder: srcFolder, scan, opt, taskId },
+      ['target', 'manualPick', 'folder', 'opt', 'taskId'],
     )
-  }, [target, manualPick, folder, scan, optSnap, taskId, optOpen])
+  }, [target, manualPick, srcFolder, scan, opt, taskId])
 
-  useEffect(() => setOutFolder(outputDir), [outputDir])
-  useEffect(() => {
-    return () => {
-      if (stopTimer.current) clearTimeout(stopTimer.current)
-    }
-  }, [])
-
-  /** 扫到至少一个文件才算可用源（路径框改动未重扫由 sourceStale 拦住） */
-  const hasSource = !!scan && scan.files.length > 0
-  const task = useMemo(() => tasks.find((t) => t.id === taskId) ?? null, [tasks, taskId])
-  const running = !!task && (task.status === 'running' || task.status === 'queued')
-  /** 路径框已改但还没重新扫描（回车/点「扫描」才提交）：清单与页数还是旧目录的，不能开始 */
-  const sourceStale = !!scan && scan.folder !== folder.trim()
-
-  const rows = useMemo<Row[]>(
-    () =>
-      scan?.files.map((f, i) => ({
-        key: `s${i}:${f.path}`,
-        name: f.name,
-        rel: f.rel || f.name,
-        kind: f.kind || extOf(f.name),
-        size: f.size,
-        // ConvertPage 的扫描不使用 defer_pages，pages 恒为数字；null 只在类型上可能
-        pages: f.pages ?? 1,
-        outPath: '',
-        status: 'pending',
-        issues: [],
-      })) ?? [],
-    [scan],
-  )
-
-  /** 合并模式下的产物名：取源目录名（与后端同规则） */
-  const mergedName = useMemo(() => {
-    if (!scan?.folder) return '合并文档'
-    const segs = scan.folder.replace(/\//g, '\\').split('\\').filter(Boolean)
-    return segs[segs.length - 1] || '合并文档'
-  }, [scan])
-
-  const view = useMemo<Row[]>(() => {
-    const base = rows.map((r) => ({
-      ...r,
-      outPath: predictOut(r, target, { keep: keepStructure, mergeOn: merge, mergedName, zipOutput }),
-    }))
-    let next = base
-    if (preview?.groups?.length) {
-      const byName = new Map<string, PreviewGroup>()
-      const byStem = new Map<string, PreviewGroup>()
-      for (const g of preview.groups) {
-        if (g.name) byName.set(g.name, g)
-        if (g.file_no) byStem.set(g.file_no, g)
-      }
-      next = next.map((r, i) => {
-        const g = byName.get(r.name) ?? byStem.get(stemOf(r.name)) ?? preview.groups[i]
-        if (!g) return r
-        return {
-          ...r,
-          status: g.status,
-          outPath: g.out_path || r.outPath,
-          pages: g.pages > 0 ? g.pages : r.pages,
-          issues: g.issues ?? [],
-        }
-      })
-    }
-    // 任务状态只回填到与提交时同形状的清单：行数对不上说明清单已变（加/删文件），
-    // 旧状态按下标贴会错位（新行显示上一任务的状态）
-    if (task && task.files.length > 0 && task.files.length === next.length) {
-      next = next.map((r, i) => {
-        const f = task.files[i]
-        if (!f) return r
-        return {
-          ...r,
-          status: f.status || r.status,
-          outPath: f.outputs[0] ?? r.outPath,
-          pages: f.pages > 0 ? f.pages : r.pages,
-          issues: f.error ? [f.error] : r.issues,
-        }
-      })
-    }
-    // 合并模式：整批只出一份，只有第一行承载产物名，其余标「并入上一份」
-    if (target === 'image2pdf' && merge) {
-      next = next.map((r, i) => (i === 0 ? r : { ...r, outPath: '', status: 'merged' }))
-    }
-    return next
-  }, [rows, target, keepStructure, merge, mergedName, zipOutput, preview, task])
-
-  /** 输出路径展示：剥掉输出根前缀，只显示「相对输出目录」的部分（与清单列语义一致） */
-  const outRoots = useMemo(() => {
-    const list = [preview?.out_root, task?.out_dir, outFolder]
-      .map((p) => (p || '').trim())
-      .filter(Boolean) as string[]
-    return list.sort((a, b) => b.length - a.length)
-  }, [preview, task, outFolder])
-
-  const shortOut = useCallback(
-    (p: string): string => {
-      if (!p) return ''
-      for (const root of outRoots) {
-        if (p.toLowerCase().startsWith(root.toLowerCase())) {
-          return p.slice(root.length).replace(/^[\\/]+/, '')
-        }
-      }
-      return p
-    },
-    [outRoots],
-  )
-
-  const hasPdfSource = useMemo(
-    () => rows.some((r) => r.kind === 'pdf' || /\.pdf$/i.test(r.name)),
-    [rows],
-  )
-
-  // 按文件类型自动推荐方向；用户手动选过则不覆盖
-  useEffect(() => {
-    if (manualPick || rows.length === 0) return
-    setTarget(hasPdfSource ? 'pdf2png' : 'image2pdf')
-  }, [hasPdfSource, manualPick, rows.length])
-
-  const totalSize = useMemo(() => rows.reduce((s, r) => s + r.size, 0), [rows])
-  const totalPages = useMemo(
-    () => rows.reduce((s, r) => s + (r.pages > 0 ? r.pages : 0), 0),
-    [rows],
-  )
-
-  /* ---------------- 路径与扫描 ---------------- */
-  const scanFolder = useCallback(async (path: string) => {
-    const p = path.trim()
-    if (!p) return
+  /* ---------------- 扫描（换目录才扫；改方向不重扫磁盘） ---------------- */
+  const scanFolder = useCallback(async (p: string) => {
+    const seq = ++scanSeq.current
     setScanning(true)
+    setPreview(null)
+    setScanError('')
     try {
-      const r = await api.scanFolder(p, true)
-      setScan(r)
-      setPreview(null)
-      if (r.files.length === 0) {
-        toast.warning('没找到可处理的图像/PDF：支持 TIF/TIFF、PDF、PNG、JPG、BMP、WebP，请确认目录选对')
-      } else {
-        toast.success(
-          `扫描完成：${r.files.length} 个文件 / ${r.total_pages} 页 / ${r.folders.length} 个目录`,
-        )
-      }
+      const res = await api.scanFolder(p, true)
+      if (seq !== scanSeq.current) return // 迟到结果：目录已改，丢弃
+      setScan(res)
     } catch (e) {
-      toast.error(`扫描失败：${errText(e)}`)
+      if (seq !== scanSeq.current) return
+      setScan(null)
+      setScanError(errText(e))
     } finally {
-      setScanning(false)
+      if (seq === scanSeq.current) setScanning(false)
     }
   }, [])
 
-  const commitFolder = () => {
-    const p = folder.trim()
-    if (!p) {
+  const onSourceChange = useCallback(
+    (v: string) => {
+      setSrcFolder(v)
+      bumpInput()
+      if (!v.trim()) setScan(null)
+    },
+    [bumpInput],
+  )
+
+  const onSourceCommit = useCallback(() => {
+    const f = srcFolder.trim()
+    if (!f) {
       setScan(null)
-      setPreview(null)
       return
     }
-    if (scan?.folder === p) return
-    void scanFolder(p)
-  }
+    if (scan?.folder === f) return // 同目录未变化：不重复扫
+    setTaskId('')
+    void scanFolder(f)
+  }, [srcFolder, scan?.folder, scanFolder])
 
-  // ?folder=<绝对路径> 深链：带目录参数启动（或把文件夹拖到 exe 上）时直接扫该目录
-  useEffect(() => {
-    const params = new URLSearchParams(location.search)
-    const q = (params.get('folder') || '').trim()
-    if (!q) return
-    setFolder(q)
-    void scanFolder(q)
-    params.delete('folder')
-    const qs = params.toString()
-    history.replaceState(null, '', location.pathname + (qs ? `?${qs}` : ''))
-  }, [scanFolder])
-
-  const pickFolder = async () => {
-    const p = await api.pickFolder(folder.trim())
+  const pickSource = useCallback(async () => {
+    const p = await api.pickFolder(srcFolder.trim())
     if (!p) return
-    setFolder(p)
+    setSrcFolder(p)
+    setTaskId('')
+    bumpInput()
     await scanFolder(p)
-  }
+  }, [srcFolder, scanFolder, bumpInput])
 
-  const pickOutput = async () => {
+  const pickOutput = useCallback(async () => {
     const p = await api.pickFolder(outFolder.trim())
     if (!p) return
     setOutFolder(p)
-    await saveOutput(p)
-  }
-
-  const saveOutput = async (next: string) => {
-    const p = (next || '').trim()
-    // 空串：提示并回填当前已保存的输出根（否则点开始又会静默写回旧目录）
-    if (!p) {
-      toast.error('输出目录不能为空')
-      setOutFolder(outputDir)
-      return
-    }
-    if (p === outputDir) return
+    bumpInput()
     try {
       const r = await api.saveConfig(p)
       onOutputDirChange(r.output_dir)
       toast.success('输出目录已保存')
     } catch (e) {
-      // 非法路径留在框里，让用户就地改
       toast.error(`保存输出目录失败：${errText(e)}`)
     }
-  }
+  }, [outFolder, onOutputDirChange, bumpInput])
 
-  const clearAll = () => {
-    // 运行中清空 = 又一个「结束」式泄露：任务不会停，但本页失去「停止」入口且守卫失效
-    if (running) {
-      toast.error('任务运行中不能清空：清空不会停止任务，反而会让本页失去「停止」入口；请先等它结束或「停止」')
+  // 输出框被清空时给提示并回填原值（否则点开始又会静默写回旧目录）
+  const commitOutput = useCallback(async () => {
+    const next = outFolder.trim()
+    if (!next) {
+      toast.error('输出目录不能为空')
+      setOutFolder(outputDir)
       return
     }
-    setScan(null)
-    setFolder('')
-    setManualPick(false)
-    setPreview(null)
-    setTaskId('')
-  }
-
-  /* ---------------- 预览 ---------------- */
-  const buildOptions = useCallback((): Record<string, unknown> => {
-    const opts: Record<string, unknown> = {
-      dpi: Number(dpi) || 300,
-      keep_structure: keepStructure,
-      auto_rotate: autoRotate,
-      rotate_deg: Number(rotateDeg) || 0,
-      skip_existing: skipExisting,
-      overwrite,
-      zip_output: zipOutput,
+    if (next === outputDir) return
+    try {
+      const r = await api.saveConfig(next)
+      onOutputDirChange(r.output_dir)
+      toast.success('输出目录已保存')
+    } catch (e) {
+      // 非法路径留在框里，让用户就地改（回填会把刚输入的内容吞掉）
+      toast.error(`保存输出目录失败：${errText(e)}`)
     }
-    if (target === 'image2pdf') {
-      opts.jpeg_quality = Number(quality) || 80
-      opts.output_format = fmt
-      if (merge) opts.merge = true
-    }
-    return opts
-  }, [dpi, quality, target, fmt, merge, keepStructure, skipExisting, overwrite,
-      autoRotate, rotateDeg, zipOutput])
+  }, [outFolder, outputDir, onOutputDirChange])
 
-  const runPreview = async () => {
-    if (!scan) {
-      toast.error('请先选择并扫描原图像文件夹')
+  /* ---------------- 方向切换：只改 target，不重扫（设计 §4） ---------------- */
+  const pickTarget = useCallback(
+    (t: ConvertTarget) => {
+      setManualPick(true)
+      setTarget(t)
+      bumpInput()
+    },
+    [bumpInput],
+  )
+
+  // 自动推荐：有 PDF 源 → 默认 PDF → PNG，否则 图像 → PDF；手动选过就不再抢
+  useEffect(() => {
+    if (manualPick || !scan || scan.files.length === 0) return
+    const rec: ConvertTarget = scan.files.some((f) => extOf(f.name) === '.pdf')
+      ? 'pdf2png'
+      : 'image2pdf'
+    if (rec !== target) setTarget(rec)
+  }, [manualPick, scan, target])
+
+  /* ---------------- 行表：扫描结果 + 计划输出 + 试算/任务回填 ---------------- */
+  const mergedName = useMemo(() => mergedFolderName(srcFolder.trim()), [srcFolder])
+
+  const rows = useMemo<Row[]>(() => {
+    if (!scan) return []
+    return scan.files.map((f, i) => {
+      const rel = (f.rel || f.name).replace(/\\/g, '/')
+      const issues: string[] = []
+      if (f.pages !== null && f.pages <= 0) issues.push('文件页数异常，可能损坏')
+      return {
+        key: String(i),
+        name: f.name,
+        rel,
+        kind: f.kind || extOf(f.name) || '(无扩展名)',
+        size: f.size,
+        pages: f.pages ?? 1,
+        pagesUnknown: f.pages === null,
+        outPath: predictOut(
+          { name: f.name, rel, pages: f.pages ?? 1 },
+          target,
+          { keep: opt.keepStructure, mergeOn: isImage2pdf && opt.merge, mergedName, zipOutput: opt.zipOutput },
+        ),
+        status: 'new',
+        issues,
+      }
+    })
+  }, [scan, target, opt.keepStructure, opt.merge, opt.zipOutput, isImage2pdf, mergedName])
+
+  const view = useMemo<Row[]>(() => {
+    const g = rows.map((r) => ({ ...r }))
+    if (preview?.groups?.length) {
+      const byName = new Map(preview.groups.map((x) => [x.name ?? x.file_no ?? '', x]))
+      for (const r of g) {
+        const pg = byName.get(r.name) ?? byName.get(stemOf(r.name)) ?? byName.get(r.rel)
+        if (pg) {
+          if (pg.status === 'skip') r.status = 'skip'
+          else if (pg.status === 'overwrite') r.status = 'overwrite'
+          if (pg.out_path) r.outPath = pg.out_path
+          if (pg.issues?.length) r.issues = [...r.issues, ...pg.issues]
+        }
+      }
+    }
+    if (task && task.files.length === g.length) {
+      task.files.forEach((tf, i) => {
+        const r = g[i]
+        if (!r) return
+        r.status = (tf.status as Row['status']) ?? r.status
+        if (tf.error) r.issues = [...r.issues, tf.error]
+      })
+    }
+    // 整批合并：第 1 个文件承载产物，其余文件「已并入」不单独出文件
+    if (isImage2pdf && opt.merge && g.length > 1) {
+      for (let i = 1; i < g.length; i++) {
+        if (g[i].status === 'new') g[i].status = 'merged'
+      }
+    }
+    return g
+  }, [rows, preview, task, isImage2pdf, opt.merge])
+
+  const hasSource = !!scan && scan.files.length > 0
+  const errors = useMemo(() => view.filter((r) => r.status === 'error').length, [view])
+
+  /* ---------------- 「上次核对已失效」：输入版本 vs 试算版本 ---------------- */
+  useEffect(() => {
+    setPreviewStale(previewRevRef.current !== inputRevRef.current)
+  }, [inputRev, preview])
+
+  /* ---------------- 试算 / 提交 / 停止 ---------------- */
+  const runPreview = useCallback(async () => {
+    if (!srcFolder.trim() || !hasSource) {
+      toast.error('请先选择来源目录')
       return
     }
+    const rev = inputRevRef.current
     setPreviewing(true)
     try {
-      // 扫描快照：服务端按 size+mtime 复核后复用页数，预览不再整目录重扫
-      // （路径已改未重扫时快照是旧目录的，不传 → 服务端自己数页）
+      // 扫描快照：服务端按 size+mtime 复核后复用页数，核对不整目录重扫
       const r = await api.previewTask({
         target,
-        source_folder: folder.trim(),
-        options: buildOptions(),
-        snapshot: scan && scan.folder === folder.trim()
-          ? buildSnapshot(scan.files)
-          : undefined,
+        source_folder: srcFolder.trim(),
+        options: buildOptions(opt),
+        snapshot: buildSnapshot(scan?.files ?? []),
       })
+      previewRevRef.current = rev
       setPreview(r)
-      toast.success(
-        `预览：${r.total_groups} 份产物 / ${r.total_pages} 页${r.skipped ? ` / 跳过 ${r.skipped}` : ''}`,
-      )
       if (r.warnings?.length) toast.warning(r.warnings.slice(0, 3).join('；'))
     } catch (e) {
-      toast.error(`预览失败：${errText(e)}`)
+      toast.error('核对失败：' + errText(e))
     } finally {
       setPreviewing(false)
     }
-  }
+  }, [srcFolder, hasSource, target, opt, scan])
 
-  /* ---------------- 提交 ---------------- */
-  const submit = async () => {
+  /** 「核对输出」：打开对话框，没有有效试算就现场算一份 */
+  const openReview = useCallback(() => {
+    setReviewOpen(true)
+    if (!preview || previewStale) void runPreview()
+  }, [preview, previewStale, runPreview])
+
+  /** 主按钮禁用原因（按钮旁直接写出来，不靠 hover 提示，设计 §8） */
+  const startHint = running
+    ? undefined
+    : !srcFolder.trim()
+      ? '先选择来源目录'
+      : scanError
+        ? '来源目录读取失败：修正路径后重试'
+        : !hasSource
+          ? '来源目录没有可转换的文件'
+          : undefined
+
+  const submit = useCallback(async () => {
     if (submitLock.current) return
     if (running) {
       toast.error('当前批次正在运行：等它结束或先「停止」，再开始新一批（重复开始会重复整批任务）')
       return
     }
-    // 路径框改了但还没重扫：提交的目录与清单校验的数据不是同一份，先重扫再让用户开始
-    if (scan && scan.folder !== folder.trim()) {
+    // 路径框改了但还没重扫：提交的目录与摘要统计的不是同一份
+    if (scan && scan.folder !== srcFolder.trim()) {
       toast.error('路径已修改但还没重新扫描：正在重新扫描，完成后请核对清单再点「开始转换」')
-      void scanFolder(folder.trim())
+      void scanFolder(srcFolder.trim())
       return
     }
-    if (!hasSource) {
-      toast.error('请先选择文件夹')
+    if (!hasSource || startHint) {
+      toast.error(startHint ?? '当前状态不能开始')
       return
     }
     submitLock.current = true
-    setBusy(true)
+    setSubmitRev(inputRevRef.current)
+    setSubmitting(true)
     try {
-      const options = buildOptions()
-      // 扫描快照：服务端按 size+mtime 复核后复用页数，提交不再整目录重扫
       const r = await api.submitFolder(
-        folder.trim(),
+        srcFolder.trim(),
         target,
-        options,
+        buildOptions(opt),
         true,
-        scan && scan.folder === folder.trim() ? buildSnapshot(scan.files) : undefined,
+        buildSnapshot(scan?.files ?? []),
       )
       setTaskId(r.task_id)
-      // 不再弹「本次结果」面板：待转换清单本身就是逐行状态视图（任务进度实时回填到每行）
       if (r.deduped) {
-        // 后端幂等去重命中：同指纹批次已在排队/运行，直接转跟既有任务
         toast.info(`该批次已在运行（${r.task_id}），未重复提交`, {
           action: { label: '任务队列', onClick: () => onSubmitted(r.task_id) },
           duration: 8000,
         })
       } else {
-        toast.success(`已开始转换：${DIR_LABELS[target]}（${rows.length} 个文件）`, {
+        toast.success(`已开始转换：${r.task_id}`, {
           action: { label: '任务队列', onClick: () => onSubmitted(r.task_id) },
           duration: 8000,
         })
@@ -608,41 +554,62 @@ export function ConvertPage({
       toast.error(`提交失败：${errText(e)}`)
     } finally {
       submitLock.current = false
-      setBusy(false)
+      setSubmitting(false)
     }
-  }
+  }, [running, scan, srcFolder, hasSource, startHint, target, opt, scanFolder, onSubmitted])
 
-  /** 真正取消任务（停止 = 当前批次结束，已产出文件保留，不可续跑） */
-  const stopTask = async () => {
+  /** 停止 = 当前批次结束，已生成文件保留，不可续跑；先提示已提交请求，最终状态以服务端为准 */
+  const stopTask = useCallback(async () => {
+    setStopConfirm(false)
     if (!taskId) return
+    toast.info('停止请求已提交：以服务端实际结束状态为准')
     try {
       await api.cancel(taskId)
-      toast.success('已停止：当前批次结束，已产出文件保留，不可续跑')
     } catch (e) {
       toast.error(`停止失败：${errText(e)}`)
     }
-  }
+  }, [taskId])
 
-  /** 「停止」按钮：4 秒内再点一次才真的取消，避免误点把整批作废 */
-  const onStopClick = () => {
+  const openOutput = useCallback(async () => {
     if (!taskId) return
-    if (stopTimer.current) {
-      clearTimeout(stopTimer.current)
-      stopTimer.current = null
+    try {
+      await api.openFolder(taskId)
+    } catch (e) {
+      toast.error(`打开输出目录失败：${errText(e)}`)
     }
-    if (!confirmStop) {
-      setConfirmStop(true)
-      stopTimer.current = setTimeout(() => {
-        setConfirmStop(false)
-        stopTimer.current = null
-      }, STOP_CONFIRM_MS)
+  }, [taskId])
+
+  /** 清空本页：运行中禁止；只清本页引用，不删输出目录里的文件 */
+  const clearAll = useCallback(() => {
+    setClearConfirm(false)
+    if (running) return
+    setScan(null)
+    setSrcFolder('')
+    setPreview(null)
+    setTaskId('')
+    bumpInput()
+  }, [running, bumpInput])
+
+  /* ---------------- 导出 ---------------- */
+  const exportList = useCallback(async () => {
+    if (!scan?.files.length) {
+      toast.error('先选择来源目录')
       return
     }
-    setConfirmStop(false)
-    void stopTask()
-  }
+    try {
+      if (taskId) {
+        await api.exportTask(taskId)
+        toast.success('已导出任务清单')
+        return
+      }
+      await api.exportScan(scan.files)
+      toast.success(`已导出文件清单（${scan.files.length} 个文件）`)
+    } catch (e) {
+      toast.error(`导出清单失败：${errText(e)}`)
+    }
+  }, [scan, taskId])
 
-  const exportLog = async () => {
+  const exportLog = useCallback(async () => {
     if (!taskId) return
     try {
       const text = await api.taskLog(taskId)
@@ -656,501 +623,404 @@ export function ConvertPage({
     } catch (e) {
       toast.error(`导出日志失败：${errText(e)}`)
     }
-  }
+  }, [taskId])
 
-  /** 导出「文件名 → 页数」清单：有任务导任务清单，否则导当前扫描结果 */
-  const exportList = async () => {
-    try {
-      if (taskId) {
-        await api.exportTask(taskId)
-        toast.success('已导出任务清单')
-        return
-      }
-      if (!scan?.files.length) {
-        toast.error('先扫描原图像存储文件夹')
-        return
-      }
-      await api.exportScan(scan.files)
-      toast.success(`已导出扫描清单（${scan.files.length} 个文件）`)
-    } catch (e) {
-      toast.error(`导出清单失败：${errText(e)}`)
-    }
-  }
+  /* ---------------- 摘要与映射 ---------------- */
+  const totalPages = useMemo(() => rows.reduce((s, r) => s + (r.pages || 1), 0), [rows])
+  const skipped = view.filter((r) => r.status === 'skip').length
+  const overwritten = view.filter((r) => r.status === 'overwrite').length
 
-  const sourceHint = scan
-    ? `${scan.files.length} 个文件 · ${scan.total_pages} 页 · ${scan.folders.length} 个目录`
-    : ''
+  // 默认批次摘要（设计 §4）：文件数 / 页数 / 类型分布 / 异常数
+  const batchStat = useMemo(() => {
+    if (!hasSource) return ''
+    const kindCount = new Map<string, number>()
+    for (const r of rows) kindCount.set(r.kind, (kindCount.get(r.kind) ?? 0) + 1)
+    const kinds = [...kindCount.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)
+      .map(([k, n]) => `${k}×${n}`)
+      .join(' / ')
+    const more = kindCount.size > 4 ? ' 等' : ''
+    const errPart = errors > 0 ? ` · ${errors} 个异常` : ''
+    return `${rows.length} 个文件 · ${totalPages} 页 · ${kinds}${more}${errPart}`
+  }, [hasSource, rows, totalPages, errors])
 
-  const outHint = EXT[target]
-    ? `${DIR_LABELS[target]} · 产物 ${EXT[target]}${
-        ZIP_DIRS.has(target) ? (zipOutput ? '（多页打包 zip）' : '（每份源文件一个文件夹）') : ''
-      }`
-    : ''
+  const reviewRows = useMemo<ReviewRow[]>(
+    () =>
+      view.map((r) => ({
+        group: isImage2pdf && opt.merge ? '整批合并' : dirOf(r.rel) || '(根目录)',
+        code: r.name,
+        pageLabel: String(r.pages),
+        outPath: r.outPath,
+        status:
+          r.status === 'skip' ? 'skip' : r.status === 'overwrite' ? 'overwrite' : 'new',
+        issues: r.issues,
+      })),
+    [view, isImage2pdf, opt.merge],
+  )
 
-  /** 选项区收起时，段头摘要要让用户不用展开就知道当前参数 */
-  const optSummary = useMemo(() => {
-    const parts: string[] = [outHint]
-    if (target === 'image2pdf') parts.push(OUTPUT_FORMAT_LABELS[fmt])
-    parts.push(`${dpi || '300'} DPI`)
-    if (target === 'image2pdf') parts.push(`质量 ${quality || '80'}`)
-    parts.push(keepStructure ? '保持结构' : '平铺到输出根')
-    if (autoRotate) parts.push('自动转正')
-    if (rotateDeg !== '0') parts.push(`转 ${rotateDeg}°`)
-    if (target === 'image2pdf' && merge) parts.push('合并为一份')
-    if (ZIP_DIRS.has(target) && zipOutput) parts.push('打 ZIP')
-    if (skipExisting) parts.push('跳过已存在')
-    if (overwrite) parts.push('覆盖')
-    return parts.join(' · ')
-  }, [outHint, target, fmt, dpi, quality, keepStructure, autoRotate, rotateDeg, merge, zipOutput, skipExisting, overwrite])
+  const blockers = useMemo<ReviewBlocker[]>(() => {
+    const out: ReviewBlocker[] = []
+    if (scanError) out.push({ message: `扫描来源目录失败：${scanError}` })
+    const bad = reviewRows.filter((r) => r.issues.length > 0).length
+    if (bad > 0) out.push({ message: `${bad} 个文件有问题，处理后才能开始转换` })
+    return out
+  }, [scanError, reviewRows])
+
+  const reviewPending = !preview || previewStale
+  const previewOutRoot = preview?.out_root || task?.out_dir || outputDir
 
   return (
-    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+    <div className="flex min-h-0 flex-1 flex-col">
       <PageToolbar
         title="通用转换"
-        summary={
-          rows.length
-            ? `${DIR_LABELS[target]} · ${rows.length} 个文件 · ${fmtSize(totalSize)}`
-            : '点「选择」挑原图像文件夹，或直接输入路径后点「扫描」'
-        }
+        summary={batchStat || '把整目录的图片 / PDF / TIFF 在 6 种方向之间批量转换'}
         actions={
-          <>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={!hasSource || previewing}
-              onClick={() => void runPreview()}
-              title="不写盘、不做 OCR，只算出将产出什么"
-            >
-              {previewing ? (
-                <LoaderCircle className="size-4 animate-spin" />
-              ) : (
-                <Eye className="size-4" />
-              )}
-              预览
-            </Button>
-            <Button
-              size="sm"
-              variant="default"
-              disabled={busy || !hasSource || running || sourceStale}
-              title={
-                running
-                  ? '当前批次正在运行：等它结束或先「停止」，再开始新一批（重复开始会重复整批任务）'
-                  : sourceStale
-                    ? '路径已修改但还没重新扫描：先点「扫描」或按回车刷新清单，再开始'
-                    : undefined
-              }
-              onClick={() => void submit()}
-            >
-              {busy ? <LoaderCircle className="size-4 animate-spin" /> : <Play className="size-4" />}
-              开始转换
-            </Button>
-            <Button
-              size="sm"
-              variant={confirmStop ? 'destructive' : 'outline'}
-              disabled={!running && !confirmStop}
-              title={
-                confirmStop
-                  ? '再点一次确认停止：当前批次结束，已产出文件保留，不可续跑'
-                  : '停止：当前批次结束，已产出文件保留（不可续跑），需二次确认'
-              }
-              onClick={onStopClick}
-            >
-              <Ban className="size-4" />
-              {confirmStop ? '确认停止' : '停止'}
-            </Button>
-            <FileActions
-              actions={[
-                {
-                  label: '导出清单',
-                  icon: FileSpreadsheet,
-                  disabled: !taskId && !scan?.files.length,
-                  title: '导出「文件名 → 页数」Excel 清单',
-                  onSelect: () => void exportList(),
-                },
-                {
-                  label: '导出日志',
-                  icon: Download,
-                  disabled: !taskId,
-                  onSelect: () => void exportLog(),
-                },
-              ]}
-            />
-          </>
+          <MoreMenu
+            groups={[
+              {
+                title: '转换',
+                actions: [
+                  { label: '转换参数…', onSelect: () => setOptOpen(true) },
+                  {
+                    label: '查看文件…',
+                    onSelect: () => setFilesOpen(true),
+                    disabled: !hasSource,
+                  },
+                  {
+                    label: '核对输出…',
+                    onSelect: openReview,
+                    disabled: !hasSource || running,
+                  },
+                ],
+              },
+              {
+                title: '导出',
+                actions: [
+                  {
+                    label: '导出文件清单…',
+                    onSelect: () => void exportList(),
+                    disabled: !hasSource,
+                  },
+                  ...(taskId
+                    ? [
+                        {
+                          label: '导出本批日志…',
+                          onSelect: () => void exportLog(),
+                          disabled: !finished && !failed,
+                        },
+                      ]
+                    : []),
+                ],
+              },
+              {
+                title: '维护',
+                actions: [
+                  {
+                    label: '重新扫描来源',
+                    icon: RefreshCw,
+                    onSelect: () => {
+                      const f = srcFolder.trim()
+                      if (f) void scanFolder(f)
+                    },
+                    disabled: !srcFolder.trim() || running,
+                  },
+                  {
+                    label: '打开输出根目录',
+                    title: '在文件管理器里打开输出根目录本身（本批产物在其下的 <时间戳>_<任务号> 子目录里）',
+                    onSelect: () => api.openOutputDir().catch(() => toast.error('打开文件夹失败')),
+                  },
+                  ...(taskId && !running
+                    ? [
+                        {
+                          label: '任务详情',
+                          onSelect: () => onOpenResults(taskId),
+                        },
+                      ]
+                    : []),
+                  {
+                    label: '新建下一批',
+                    disabled: running,
+                    // 设计（ui-redesign.md :43）：清空本批来源/结果关联，回到准备态；输出目录/方向/参数保留
+                    title: '清空来源目录与本批结果关联，回到准备态（输出目录、方向与参数保留）',
+                    onSelect: () => {
+                      setSrcFolder('')
+                      setScan(null)
+                      setTaskId('')
+                      setPreview(null)
+                      bumpInput()
+                      toast.info('已回到准备态：选择来源目录后开始下一批')
+                    },
+                  },
+                  {
+                    label: '清空本页…',
+                    onSelect: () => setClearConfirm(true),
+                    disabled: running || (!scan && !srcFolder.trim()),
+                  },
+                ],
+              },
+            ]}
+          />
         }
       >
-        <div className="flex items-center gap-2">
-          <label id={targetLabelId} htmlFor={targetId} className="font-medium text-[13px]">转换方向</label>
-          <Select
-            items={TARGET_ITEMS}
-            value={target}
-            onValueChange={(v) => {
-              if (typeof v === 'string' && isTargetKey(v)) {
-                setTarget(v)
-                setManualPick(true)
-                setPreview(null)
-              }
-            }}
-          >
-            <SelectTrigger
-              id={targetId}
-              aria-labelledby={targetLabelId}
-              size="sm"
-              className="w-40 text-[13px] data-[size=sm]:rounded-[4px]"
+        {/* 六方向固定单选组：2 行 × 3 列（设计 §4） */}
+        <div
+          role="radiogroup"
+          aria-label="转换方向"
+          className="flex flex-wrap items-center gap-1"
+        >
+          {TARGET_KEYS.map((t) => (
+            <label
+              key={t}
+              title={TARGET_HINTS[t]}
+              className={cn(
+                'flex cursor-pointer items-center gap-1.5 rounded-[4px] border px-2 py-0.5 text-[13px]',
+                target === t
+                  ? 'border-primary bg-primary/5 font-medium text-foreground'
+                  : 'border-border text-muted-foreground hover:bg-accent',
+              )}
             >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {TARGET_ITEMS.map((it) => (
-                <SelectItem key={it.value} value={it.value}>
-                  {it.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+              <input
+                type="radio"
+                name="convert-target"
+                className="sr-only"
+                checked={target === t}
+                onChange={() => pickTarget(t)}
+              />
+              <span
+                aria-hidden
+                className={cn(
+                  'inline-block size-2.5 rounded-full border',
+                  target === t ? 'border-primary border-[3.5px]' : 'border-muted-foreground/40',
+                )}
+              />
+              {DIR_LABELS[t]}
+            </label>
+          ))}
         </div>
-
-        <label className="ml-1 flex items-center gap-2 text-[13px]">
-          <span className="font-medium">DPI</span>
-          <Input
-            type="number"
-            min={72}
-            max={600}
-            value={dpi}
-            onChange={(e) => setDpi(e.target.value)}
-            className="h-7 w-20 rounded-[4px] px-2 py-0 text-[13px] md:text-[13px]"
-          />
-        </label>
       </PageToolbar>
 
-      <FirstRunGuide onOpenHelp={onOpenHelp} />
-
       <FolderBar
-        source={folder}
-        sourceHint={sourceHint}
-        onSourceChange={(v) => {
-          setFolder(v)
-          if (!v.trim()) setScan(null)
-        }}
-        onSourceCommit={commitFolder}
-        onScan={() => {
-          // 「扫描」按钮强制重扫（含同目录）：目录里新添/删除了文件也能刷新统计
-          const f = folder.trim()
-          if (f) void scanFolder(f)
-        }}
-        onPickSource={() => void pickFolder()}
+        source={srcFolder}
+        sourceLabel="来源目录"
+        sourceHint="支持图片 / PDF / TIFF 混合目录；子目录默认一并纳入"
+        onSourceChange={onSourceChange}
+        onSourceCommit={onSourceCommit}
+        onPickSource={() => void pickSource()}
         scanning={scanning}
         output={outFolder}
-        outputLabel="输出根目录"
-        onOutputChange={setOutFolder}
-        onOutputCommit={() => void saveOutput(outFolder)}
+        onOutputChange={(v) => {
+          setOutFolder(v)
+          bumpInput()
+        }}
+        onOutputCommit={() => void commitOutput()}
         onPickOutput={() => void pickOutput()}
       />
 
-      {/* 转换选项可收起：默认收起把版面让给待转换清单；段头摘要显示当前关键参数 */}
-      <Section
-        title="转换选项"
-        summary={optSummary}
-        collapsible
-        open={optOpen}
-        onOpenChange={setOptOpen}
-        className="shrink-0 border-b"
-      >
-        <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 bg-card px-3 py-2 text-[13px] sm:px-4">
-          {target === 'image2pdf' && (
-            <>
-              <div className="flex items-center gap-2">
-                <label
-                  id={fmtLabelId}
-                  htmlFor={fmtId}
-                  className="font-medium"
-                  title="双层PDF = 图像层 + 不可见文本层（可搜索，做 OCR）；普通PDF 不做 OCR，速度快"
-                >
-                  输出格式
-                </label>
-                <Select
-                  items={FMT_ITEMS}
-                  value={fmt}
-                  onValueChange={(v) => {
-                    if (v === 'searchable' || v === 'pdf') setFmt(v)
-                  }}
-                >
-                  <SelectTrigger
-                    id={fmtId}
-                    aria-labelledby={fmtLabelId}
-                    size="sm"
-                    className="w-40 text-[13px] data-[size=sm]:rounded-[4px]"
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {FMT_ITEMS.map((it) => (
-                      <SelectItem key={it.value} value={it.value}>
-                        {it.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <label className="flex items-center gap-2">
-                <span className="font-medium">质量</span>
-                <Input
-                  type="number"
-                  min={50}
-                  max={95}
-                  value={quality}
-                  onChange={(e) => setQuality(e.target.value)}
-                  className="h-7 w-16 rounded-[4px] px-2 py-0 text-[13px] md:text-[13px]"
-                />
-              </label>
-            </>
-          )}
-
-          <label
-            className="flex shrink-0 items-center gap-1"
-            title="保留源目录层级：输出/<相对目录>/<原文件名>.<新扩展>；取消勾选则全部平铺到输出根"
-          >
-            <input
-              type="checkbox"
-              className="size-4 accent-primary"
-              checked={keepStructure}
-              onChange={(e) => {
-                setKeepStructure(e.target.checked)
-                setPreview(null)
-              }}
-            />
-            保持文件夹结构
-          </label>
-          <label
-            className="flex shrink-0 items-center gap-1"
-            title="按 EXIF 方向标签与文字方向自动把侧躺 90/270 的图转正（产物页面跟着正过来）；关掉则保持源方向"
-          >
-            <input
-              type="checkbox"
-              className="size-4 accent-primary"
-              checked={autoRotate}
-              onChange={(e) => {
-                setAutoRotate(e.target.checked)
-                setPreview(null)
-              }}
-            />
-            自动转正
-          </label>
-          <Select
-            items={ROT_ITEMS}
-            value={rotateDeg}
-            onValueChange={(v) => {
-              if (v) setRotateDeg(v)
-              setPreview(null)
-            }}
-          >
-            <SelectTrigger
-              size="sm"
-              className="w-32 text-[13px] data-[size=sm]:rounded-[4px]"
-              aria-label="手动旋转方向"
-              title="人工兜底：整批先顺时针再转这个角度（自动转正之前生效），用于 180° 倒置等自动判不出的情况"
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {ROT_ITEMS.map((it) => (
-                <SelectItem key={it.value} value={it.value}>
-                  {it.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          {target === 'image2pdf' && (
-            <label className="flex shrink-0 items-center gap-1" title="整批合成一份 PDF，名字取源文件夹名">
-              <input
-                type="checkbox"
-                className="size-4 accent-primary"
-                checked={merge}
-                onChange={(e) => {
-                  setMerge(e.target.checked)
-                  setPreview(null)
-                }}
-              />
-              合并为一个 PDF
-            </label>
-          )}
-          {ZIP_DIRS.has(target) && (
-            <label
-              className="flex shrink-0 items-center gap-1"
-              title="逐页出图（PDF→PNG/JPG、TIFF→PNG）：不勾选时每个源文件单独建一个同名文件夹（<原名>\p001.png…）；勾选后多页源打成一个 <原名>.png.zip（解压同样是 <原名>\p001.png…），单页源仍是一张图"
-            >
-              <input
-                type="checkbox"
-                className="size-4 accent-primary"
-                checked={zipOutput}
-                onChange={(e) => {
-                  setZipOutput(e.target.checked)
-                  setPreview(null)
-                }}
-              />
-              压缩成 ZIP
-            </label>
-          )}
-          <label className="flex shrink-0 items-center gap-1" title="产物已存在则跳过（状态=跳过）">
-            <input
-              type="checkbox"
-              className="size-4 accent-primary"
-              checked={skipExisting}
-              onChange={(e) => setSkipExisting(e.target.checked)}
-            />
-            跳过已存在
-          </label>
-          <label className="flex shrink-0 items-center gap-1" title="产物已存在则覆盖（优先于跳过）">
-            <input
-              type="checkbox"
-              className="size-4 accent-primary"
-              checked={overwrite}
-              onChange={(e) => setOverwrite(e.target.checked)}
-            />
-            覆盖
-          </label>
-        </div>
-      </Section>
-
-      <Section
-        title="待转换清单"
-        summary={
-          rows.length
-            ? `${rows.length} 个 · ${fmtSize(totalSize)}${preview ? ' · 已预览' : ''}`
-            : '支持 PNG / JPG / TIFF（多页）/ PDF'
-        }
-        actions={
-          <>
-            {scan && (
-              <Button
-                size="xs"
-                variant="ghost"
-                disabled={scanning}
-                onClick={() => void scanFolder(folder)}
-              >
-                <RefreshCw className="size-4" />
-                重新扫描
-              </Button>
-            )}
-            {rows.length > 0 && (
-              <Button
-                size="xs"
-                variant="ghost"
-                disabled={running}
-                title={running ? '任务运行中不能清空（会失去本页「停止」入口）' : '清空文件列表与扫描结果'}
-                onClick={clearAll}
-              >
-                <Trash className="size-4" />
-                清空
-              </Button>
-            )}
-          </>
-        }
-        className="min-h-0 flex-1 border-b"
-      >
-        <DenseTable
-          cols={COLS}
-          isEmpty={rows.length === 0}
-          empty={
-            <EmptyHint
-              icon={FolderOpen}
-              title="填「原图像存储文件夹」后点扫描，或点「选择」挑选"
-              hint="工作台直接读本机目录，页数由后端解析（PDF / 多页 TIFF 也准确）"
-            />
-          }
+      {/* 工作信息行：方向提示 + 参数摘要（设计 §3.4：信息不靠弹窗） */}
+      <div className="flex h-7 shrink-0 items-center gap-2 border-b bg-card px-2 text-[12px]">
+        <span className="text-muted-foreground" title={TARGET_HINTS[target]}>
+          {DIR_LABELS[target]}
+          {isImage2pdf && opt.merge ? '（整批合并为一个 PDF）' : ''}
+        </span>
+        <span className="text-border">·</span>
+        <span
+          className="min-w-0 flex-1 truncate text-muted-foreground"
+          title={`DPI ${opt.dpi} · ${opt.keepStructure ? '保持文件夹结构' : '平铺'} · 同名${
+            opt.overwrite ? '覆盖' : '跳过'
+          } · ${orientationLabel(opt.orientation)}${
+            isZipDir && opt.zipOutput ? ' · 多页源打 ZIP' : ''
+          }`}
         >
-          {view.map((r, i) => (
-            <tr key={r.key} data-state={r.status === 'error' ? 'error' : undefined}>
-              <td className="num text-muted-foreground text-right">{i + 1}</td>
-              <td title={r.outPath ? `源：${r.rel}\n输出：${r.outPath}` : r.rel}>
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <FileText className="text-muted-foreground size-3.5 shrink-0" />
-                  <span className="min-w-0 truncate">{r.name}</span>
-                </div>
-              </td>
-              <td className="text-muted-foreground" title={r.rel}>
-                {r.rel}
-              </td>
-              <td>
-                <span className="text-muted-foreground text-[11px]">
-                  {r.kind ? r.kind.toUpperCase() : '—'}
-                </span>
-              </td>
-              <td className="num text-right">{r.pages > 0 ? r.pages : '—'}</td>
-              <td className="num text-right">{fmtSize(r.size)}</td>
-              <td className={cn('whitespace-nowrap', statusTone(r.status))} title={statusHint(r.status)}>
-                {statusText(r.status)}
-              </td>
-              <td className="text-muted-foreground" title={r.outPath}>
-                <span className="truncate">
-                  {r.outPath ? (
-                    <>
-                      <span className="text-muted-foreground/60">→ </span>
-                      <span className="text-emerald-700/90">{shortOut(r.outPath)}</span>
-                    </>
-                  ) : (
-                    '—'
-                  )}
-                </span>
-              </td>
-            </tr>
-          ))}
-        </DenseTable>
-      </Section>
-
-      <div
-        data-slot="page-footer"
-        className="bg-card text-muted-foreground flex h-6 shrink-0 items-center gap-2 border-t px-2 text-[11px]"
-      >
-        <span>
-          共 <b className="num text-foreground">{rows.length}</b> 个文件
+          参数 DPI {opt.dpi} · {opt.keepStructure ? '保持文件夹结构' : '平铺'} · 同名
+          {opt.overwrite ? '覆盖' : '跳过'} · {orientationLabel(opt.orientation)}
         </span>
-        <span className="text-border">·</span>
-        <span className="num">
-          合计 <b className="text-foreground">{fmtSize(totalSize)}</b>
-        </span>
-        <span className="text-border">·</span>
-        <span className="num">{totalPages} 页</span>
-        <span className="text-border">·</span>
-        <span className="truncate">
-          方向 <b className="text-foreground">{DIR_LABELS[target]}</b>
-          {target === 'image2pdf' && ` · ${OUTPUT_FORMAT_LABELS[fmt]}`}
-          {manualPick ? '（手动）' : rows.length ? '（自动推荐）' : ''}
-        </span>
-        <span className="min-w-0 truncate" title={outFolder}>
-          输出 <span className="font-mono">{outFolder || '—'}</span>
-        </span>
-        <div className="ml-auto flex shrink-0 items-center gap-2">
-          {task && (
-            <span className="text-muted-foreground truncate">
-              {task.id} · {STATUS_LABELS[task.status] ?? task.status}
-            </span>
-          )}
-          {task && (
-            <Button
-              size="xs"
-              variant="ghost"
-              className="h-5 px-1.5"
-              title="打开本次任务的输出文件夹"
-              onClick={() => api.openFolder(task.id).catch(() => toast.error('打开文件夹失败'))}
-            >
-              <FolderOpen className="size-4" />
-              打开文件夹
-            </Button>
-          )}
-          <Button
-            size="xs"
-            variant="ghost"
-            className="h-5 px-1.5"
-            disabled={!task}
-            title="在「结果与预览」页查看本次任务的产物"
-            onClick={() => onOpenResults(taskId || undefined)}
-          >
-            <ListChecks className="size-4" />
-            结果
-          </Button>
-        </div>
+        {scanning && <span className="shrink-0 text-muted-foreground">正在读取目录并统计文件页数…</span>}
+        {scanError && (
+          <span className="shrink-0 text-destructive" title={scanError}>
+            扫描失败：{scanError}
+          </span>
+        )}
       </div>
 
+      {/* 主区：默认只显示批次摘要（设计 §4：不逐行渲染 2 万文件）；
+          完整明细（含计划输出与状态）在「更多 → 查看文件」对话框，100/页分页 */}
+      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto border-b bg-card px-4 py-4 text-[13px]">
+        {!hasSource ? (
+          <div className="m-auto max-w-md text-center text-muted-foreground">
+            {scanError
+              ? `扫描失败：${scanError}`
+              : '选择来源目录后自动扫描；这里会显示批次摘要，完整明细在「更多 → 查看文件」。'}
+          </div>
+        ) : (
+          <>
+            <div className="text-muted-foreground text-[12px]">批次摘要（完整明细在「更多 → 查看文件」）</div>
+            <div className="flex flex-wrap gap-x-8 gap-y-2">
+              <div>
+                <div className="num text-xl font-semibold">{rows.length}</div>
+                <div className="text-muted-foreground text-[12px]">文件</div>
+              </div>
+              <div>
+                <div className="num text-xl font-semibold">
+                  {rows.some((r) => r.pagesUnknown) ? '待统计' : totalPages}
+                </div>
+                <div className="text-muted-foreground text-[12px]">页</div>
+              </div>
+              <div>
+                <div className="num text-xl font-semibold">
+                  {rows.filter((r) => r.pagesUnknown).length}
+                </div>
+                <div className="text-muted-foreground text-[12px]">页数待统计</div>
+              </div>
+              <div>
+                <div className="text-xl font-semibold">
+                  {(() => {
+                    const kindCount = new Map<string, number>()
+                    for (const r of rows) kindCount.set(r.kind, (kindCount.get(r.kind) ?? 0) + 1)
+                    return [...kindCount.entries()]
+                      .sort((a, b) => b[1] - a[1])
+                      .slice(0, 4)
+                      .map(([k, n]) => `${k}×${n}`)
+                      .join(' / ') + (kindCount.size > 4 ? ' …' : '')
+                  })()}
+                </div>
+                <div className="text-muted-foreground text-[12px]">类型分布</div>
+              </div>
+              <div>
+                <div className={cn('num text-xl font-semibold', errors > 0 && 'text-destructive')}>
+                  {errors}
+                </div>
+                <div className="text-muted-foreground text-[12px]">异常文件</div>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* 底部执行区（设计 §8：页面直显主操作与阻塞原因） */}
+      <div
+        data-slot="page-footer"
+        className="flex min-h-[44px] shrink-0 flex-wrap items-center gap-2 bg-card px-2 py-1.5"
+      >
+        <div className="flex min-w-0 flex-1 flex-col text-[12.5px] leading-[16px]">
+          <span className="truncate text-muted-foreground" title={previewOutRoot}>
+            {hasSource
+              ? `${batchStat} · 输出：${previewOutRoot}`
+              : scanError
+                ? `扫描失败：${scanError}`
+                : '尚未选择来源目录'}
+          </span>
+          <span className="truncate text-muted-foreground">
+            {running
+              ? `任务 ${taskId} · ${TASK_STATUS[task!.status] ?? task!.status}（${task?.pages_done ?? 0}/${task?.pages_total ?? 0} 页）`
+              : finished
+                ? task?.error
+                  ? `任务 ${taskId} · 已完成（有告警）：${task.error}`
+                  : `任务 ${taskId} · 已完成，输出在输出目录`
+                : failed
+                  ? `任务 ${taskId} · ${TASK_STATUS[task!.status] ?? task!.status}：可在「更多 → 导出本批日志」查看原因`
+                  : (startHint ?? '准备就绪')}
+          </span>
+        </div>
+        {running ? (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => onOpenResults(taskId)}
+            title="转到任务详情查看进度与逐文件状态"
+          >
+            查看任务
+          </Button>
+        ) : null}
+        {finished && taskId && (
+          <Button size="sm" onClick={() => void openOutput()}>
+            打开本批输出
+          </Button>
+        )}
+        {(!finished || !taskId || inputRev !== submitRev) && (
+          <Button
+            size="sm"
+            disabled={!hasSource || !!startHint || running || submitting}
+            onClick={() => void submit()}
+            title={startHint || undefined}
+          >
+            {submitting ? '正在创建…' : '开始转换'}
+          </Button>
+        )}
+        {running && (
+          <Button variant="outline" size="sm" onClick={() => setStopConfirm(true)}>
+            停止本批
+          </Button>
+        )}
+      </div>
+
+      <ConvertParamsDialog
+        open={optOpen}
+        onClose={() => setOptOpen(false)}
+        opt={opt}
+        isImage2pdf={isImage2pdf}
+        isZipDir={isZipDir}
+        onApply={(o) => {
+          setOpt(o)
+          setOptOpen(false)
+          bumpInput()
+        }}
+      />
+
+      <ConvertFilesDialog
+        open={filesOpen}
+        onClose={() => setFilesOpen(false)}
+        rows={view.map((r) => ({
+          rel: r.rel,
+          pages: r.pages,
+          pagesLabel: r.pagesUnknown ? '待统计' : undefined,
+          outPath: r.outPath,
+          statusText: STATUS_TEXT[r.status],
+          statusTone: statusTone(r.status),
+          hint: statusHint(r.status) + (r.issues.length ? ` · ${r.issues.join('；')}` : ''),
+        }))}
+      />
+
+      <ReviewDialog
+        open={reviewOpen}
+        onClose={() => setReviewOpen(false)}
+        titles={
+          previewStale
+            ? '来源 / 方向 / 参数已变化，上次核对结果已失效'
+            : '按当前方向与参数预演转换：以下为计划生成的输出文件'
+        }
+        stats={{
+          items: isImage2pdf && opt.merge ? 1 : rows.length,
+          pages: totalPages,
+          skipped,
+          overwrite: overwritten,
+        }}
+        groups={reviewRows}
+        ready={!reviewPending && !previewing && blockers.length === 0}
+        invalid={previewStale}
+        blockers={blockers}
+        pending={reviewPending || previewing}
+        onRecheck={() => void runPreview()}
+      />
+
+      <ConfirmDialog
+        open={stopConfirm}
+        title="停止本批转换？"
+        message={'已生成文件保留；本批停止后不能续跑，重新开始会创建新批次。'}
+        confirmLabel="停止本批"
+        destructive
+        onConfirm={() => void stopTask()}
+        onClose={() => setStopConfirm(false)}
+      />
+      <ConfirmDialog
+        open={clearConfirm}
+        title="清空本页？"
+        message={'将清除来源目录、扫描结果与本页任务引用。\n输出目录中的已生成文件不会删除。'}
+        confirmLabel="清空"
+        destructive
+        onConfirm={clearAll}
+        onClose={() => setClearConfirm(false)}
+      />
     </div>
   )
 }

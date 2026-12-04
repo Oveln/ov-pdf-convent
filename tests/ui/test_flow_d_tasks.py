@@ -1,5 +1,12 @@
 # -*- coding: utf-8 -*-
-"""D 任务页 / 结果页：筛选、徽章、行内操作、取消、移除、清理、结果树预览。
+"""D 任务中心 / 结果页（task #8 重设计后结构）：筛选、徽章、行内「更多」菜单、取消、移除、清理、结果树预览。
+
+断言按新信息架构更新（设计 docs/设计/子界面重设计.md §5）：
+- 页名改「任务中心」；按批次一行；选中批次后底部唯一主操作「打开本批输出」。
+- 行内操作（查看/导出/停止/移除）收进行尾「更多」菜单；停止/移除/清理都走确认对话框，
+  不再是「4 秒内连点两次」的行内二次确认。
+- 清理默认只删记录，勾选「同时删除输出文件」才带永久删除文案。
+- 空态 0 操作按钮（筛选 / 搜索 / 清理全部隐藏）；读取失败显示重试，不冒充空队列。
 
 注意：8010 上存在 Lead 造出的「永久进行中」僵尸任务（输出目录不可写导致），
 因此所有计数断言都用**相对变化**或「行内容属性」，不断言任务总数绝对值。
@@ -20,7 +27,7 @@ CONCURRENCY_SLACK = 2
 def _chips(page) -> dict[str, int]:
     out: dict[str, int] = {}
     for text in page.locator('main .wb-page-toolbar button').all_inner_texts():
-        m = re.match(r'\s*(全部|进行中|已结束)\s*(\d+)', text)
+        m = re.match(r'\s*(全部|进行中|已结束|失败)\s*(\d+)', text)
         if m:
             out[m.group(1)] = int(m.group(2))
     return out
@@ -43,17 +50,29 @@ def _toolbar_btn(page, label: str):
     return page.locator('main .wb-page-toolbar button').filter(has_text=label).first
 
 
+def _open_row_menu(page, row) -> None:
+    """展开某个任务行的「更多」菜单（details/summary 原生实现）。"""
+    row.locator('details > summary').first.click()
+    page.wait_for_timeout(150)
+
+
+def _row_menu_item(page, text: str):
+    return page.locator('main table.dt details[open] button').filter(has_text=text).first
+
+
 @L.case('D0', '准备数据：提交 1 页转换任务并等它完成',
-       steps='转换页选含 sample1.png 的目录 → 点「开始转换」→ 任务页等已完成',
+       steps='转换页选含 sample1.png 的目录 → 点「开始转换」→ 任务中心等已完成',
        expect='任务进入已完成并带 1 个 PDF 输出（后续用例需要「已完成且有输出」的行）')
 def test_d0(app: L.App) -> None:
     page = app.page
     app.nav('convert')
-    L.pick_src(app, L.sample_dir('d-tasks', ['sample1.png']), wait='扫描完成：1 个文件 / 1 页')
-    L.wait_text(L.section(page, '待转换清单'), 'sample1.png', '待转换清单出现文件')
+    L.pick_src(app, L.sample_dir('d-tasks', ['sample1.png']), wait=None)
+    # r2 审核 F3：主区是批次摘要卡片（不再有逐行清单），等摘要出现即扫描完成
+    page.locator('main').get_by_text('1 个文件', exact=False).first.wait_for(
+        state='visible', timeout=15_000)
     L.button(page, '开始转换').click()
     L.toast(page, '已开始转换', kind='success', timeout=20_000)
-    # 转换页的 toast 不带任务 id；「本次结果」面板已移除，从底部状态栏取
+    # 转换页的 toast 带任务 id；底部执行区也有「任务 <id> · 状态」行
     tid = L.footer_task_id(page)
     STATE['prep_tid'] = tid
     app.nav('tasks')
@@ -65,13 +84,13 @@ def test_d0(app: L.App) -> None:
 def _check_chip(page, label: str) -> list[str]:
     """点某个 chip，并按**当场**读到的 chip 计数核对行数与底部计数。
 
-    任务页默认只显示最近 20 条已结束记录（历史折叠），且共享 8010 上别人可能随时提交新任务，
+    任务中心默认只显示最近 20 条已结束记录（历史折叠），且共享 8010 上别人可能随时提交新任务，
     所以行数只用「不超过折叠上限 + 允许并发误差」判定，筛选正确性由徽章集合本身断言。
     """
     _toolbar_btn(page, label).click()
     page.wait_for_timeout(400)
     chips = _chips(page)
-    n = chips[label]
+    n = chips.get(label, 0)
     badges = _badges(page)
     cap = min(n, 20)
     L.check(len(badges) <= cap + CONCURRENCY_SLACK,
@@ -85,16 +104,16 @@ def _check_chip(page, label: str) -> list[str]:
 
 
 @L.case('D1', '筛选 chips：全部 / 进行中 / 已结束',
-       steps='任务页依次点三个 chips，每次读底部计数与可见行的状态徽章',
+       steps='任务中心依次点三个 chips，每次读底部计数与可见行的状态徽章',
        expect='计数与 chip 上的数字一致；「已结束」下不出现进行中/排队中；「进行中」下只出现进行中/排队中；'
               '底部「显示 X / Y 条」的 Y 等于该 chip 计数')
 def test_d1(app: L.App) -> None:
     page = app.page
     app.nav('tasks')
-    L.has_text(page.inner_text('main .wb-page-toolbar'), '任务队列', '任务页标题')
+    L.has_text(page.inner_text('main .wb-page-toolbar'), '任务中心', '任务中心标题')
     chips = _chips(page)
     L.check({'全部', '进行中', '已结束'} <= set(chips), f'缺少筛选 chips：{chips}')
-    L.check(chips['全部'] > 0, '任务列表为空，无法验证筛选（需要至少一条任务）')
+    L.check(chips.get('全部', 0) > 0, '任务列表为空，无法验证筛选（需要至少一条任务）')
 
     _check_chip(page, '全部')
 
@@ -120,7 +139,7 @@ def test_d2(app: L.App) -> None:
     _toolbar_btn(page, '全部').click()
     page.wait_for_timeout(250)
     first_row = L.dtable_rows(page).first
-    tid = (first_row.locator('td').first.get_attribute('title') or '').split(' ')[0]
+    tid = (first_row.locator('td').nth(1).get_attribute('title') or '').split(' ')[0]
     L.check(bool(tid), '第一行没有任务 id')
     search = page.locator('main input[placeholder="搜索任务 id / 文件名"]')
     search.fill(tid[:8])
@@ -166,10 +185,12 @@ def test_d3(app: L.App) -> None:
     app.shot('d3-badges')
 
 
-@L.case('D4', '行内操作图标齐全（打开文件夹不点击）',
-       steps='找出一个已完成且带输出的任务行，检查行内按钮；再找进行中行检查取消按钮',
-       expect='已完成行有「预览结果」「打开输出文件夹」「打包下载全部结果」「导出清单」「从列表移除」；'
-              '进行中行有「取消任务」；「打开输出文件夹」只断言存在（点击会拉起资源管理器）')
+@L.case('D4', '行内操作收进「更多」菜单；选中批次后底部出现「打开本批输出」',
+       steps='找一个已完成且带输出的任务行展开「更多」菜单读菜单项；再找进行中行读「停止本批」；'
+             '最后点已完成行的批次单选钮，读底部操作区',
+       expect='已完成行菜单含 查看详情/打开输出文件夹/打包下载全部结果/导出清单（文件名 → 页数）/导出运行日志/从列表移除；'
+              '进行中行菜单含「停止本批…」且「从列表移除」禁用；'
+              '选中带输出的批次后底部出现唯一主操作「打开本批输出」（不点击，会拉起资源管理器）')
 def test_d4(app: L.App) -> None:
     page = app.page
     rows = L.dtable_rows(page)
@@ -181,12 +202,14 @@ def test_d4(app: L.App) -> None:
             break
     L.check(done_idx is not None, '没有找到「已完成且有输出」的任务行')
     done = rows.nth(done_idx)
-    # 取消/移除加了二次确认：title 是「取消任务：…需二次确认」这类长文案，用前缀匹配
-    for title in ('预览结果', '打开输出文件夹', '打包下载全部结果', '导出清单（文件名 → 页数）',
-                  '从列表移除'):
-        sel = f'a[title^="{title}"], button[title^="{title}"]'
-        L.check(done.locator(sel).count() > 0, f'已完成行缺少操作：{title}')
-    L.note('打开输出文件夹按钮存在但未点击（会拉起资源管理器）')
+    _open_row_menu(page, done)
+    menu_text = page.locator('main table.dt details[open]').first.inner_text()
+    for needle in ('查看详情…', '打开输出文件夹', '打包下载全部结果', '导出清单（文件名 → 页数）',
+                   '导出运行日志…', '从列表移除…'):
+        L.has_text(menu_text, needle, '已完成行更多菜单项')
+    page.keyboard.press('Escape')
+    page.wait_for_timeout(200)
+    L.note('「打开输出文件夹」在菜单里存在但未点击（会拉起资源管理器）')
 
     active = None
     for i in range(rows.count()):
@@ -194,26 +217,44 @@ def test_d4(app: L.App) -> None:
             active = rows.nth(i)
             break
     if active is not None:
-        L.check(active.locator('button[title^="取消任务"]').count() == 1, '进行中行缺少「取消任务」')
+        _open_row_menu(page, active)
+        menu_text = page.locator('main table.dt details[open]').first.inner_text()
+        L.has_text(menu_text, '停止本批…', '进行中行菜单含「停止本批…」')
+        page.keyboard.press('Escape')
+        page.wait_for_timeout(200)
     else:
-        L.note('当前没有进行中任务，跳过取消按钮检查')
+        L.note('当前没有进行中任务，跳过停止菜单检查')
+
+    # 选中批次：底部唯一主操作
+    done.locator('input[type=radio]').check()
+    page.wait_for_timeout(250)
+    footer = _footer(page)
+    L.has_text(footer, '已选：', '底部显示已选批次')
+    L.has_text(footer, '打开本批输出', '选中带输出的批次后出现「打开本批输出」')
+    L.check(page.locator('[data-testid="task-list-footer"] button', has_text='打开本批输出')
+            .first.is_enabled(), '「打开本批输出」应可用')
     app.shot('d4-row-actions')
 
 
-@L.case('D5', '取消任务：直接合并 40 页任务 → 任务页二次确认取消',
-       steps='分件页填源目录路径回车扫描 → 点「开始」→ 任务页等进行中 → 连点两次「取消任务」（二次确认）',
-       expect='扫描 toast 显示 40 个文件 / 40 页；开始后状态到进行中；第一次点进入确认态（按钮变红），'
-              '第二次点后 toast「已请求停止」，任务终态变「已取消」且出现「从列表移除」')
+@L.case('D5', '停止任务：直接合并 40 页任务 → 任务中心经确认对话框停止',
+       steps='分件页切「直接合并」→ 填源目录回车扫描 → 「开始合并」→ 任务中心等进行中 → '
+             '行内「更多 → 停止本批…」→ 确认对话框点「停止本批」',
+       expect='扫描后底部状态栏「共 40 个文件」；开始后状态到进行中；'
+              '确认对话框写明「已生成文件保留；本批停止后不能续跑」；'
+              '确认后 toast「停止请求已提交」，任务终态变「已取消」')
 def test_d5(app: L.App) -> None:
     page = app.page
     app.nav('split')
+    L.button(page, '直接合并').click()
+    page.wait_for_timeout(250)
     src = page.locator('input[placeholder*="扫描件"]').first
     src.fill(str(L.ARCHIVE))
     src.press('Enter')
-    L.toast(page, '扫描完成：40 个文件 / 40 页', timeout=20_000)
-    L.has_text(L.section_text(page, '合并清单'), '分组 1 个', '扫描后分组数')
+    # 等扫描落定（toast 可能被后台统计分支占用/吞掉，用底部状态栏判定；直接合并主区是裸表格无「合并清单」段）
+    L.wait_text(page.locator('main [data-slot="page-footer"]'), '共 40 个文件',
+                '扫描后底部状态栏', timeout=20_000)
 
-    L.button(page, '开始').click()
+    L.button(page, '开始合并').click()
     text = L.toast(page, '已开始直接合并', timeout=20_000)
     m = re.search(r'([0-9a-f]{12})', text)
     L.check(m is not None, f'toast 里没有任务 id：{text!r}')
@@ -226,19 +267,22 @@ def test_d5(app: L.App) -> None:
     app.shot('d5-running')
 
     row = L.task_row(page, tid)
-    # 行内取消有 4 秒二次确认（与分件页「停止」同款）：连点两次才真的取消
-    L.confirm_click(L.row_action(row, 'cancel'))
-    L.toast(page, '已请求停止', timeout=15_000)
+    _open_row_menu(page, row)
+    _row_menu_item(page, '停止本批…').click()
+    dlg = page.locator('[role="dialog"]')
+    dlg.wait_for(state='visible')
+    L.has_text(dlg.inner_text(), '已生成文件保留', '停止确认对话框文案')
+    L.has_text(dlg.inner_text(), '不能续跑', '停止确认对话框文案（不能续跑）')
+    dlg.get_by_role('button', name='停止本批').click()
+    L.toast(page, '停止请求已提交', timeout=15_000)
     st = L.wait_task_status(page, tid, ['已取消', '已完成'], timeout=90_000)
-    L.eq(st, '已取消', '取消后的终态')
-    L.check(L.task_row(page, tid).locator('button[title^="从列表移除"]').count() == 1,
-            '已取消任务应出现「从列表移除」')
+    L.eq(st, '已取消', '停止后的终态')
     app.shot('d5-cancelled')
 
 
-@L.case('D6', '从列表移除已取消的任务（保留输出文件，二次确认）',
-       steps='连点两次上一用例任务的「从列表移除」',
-       expect='toast「已从列表移除（输出文件保留）」，该行从表格消失')
+@L.case('D6', '从列表移除已取消的任务（只删记录，确认对话框）',
+       steps='行内「更多 → 从列表移除…」→ 确认对话框点「移除」',
+       expect='对话框写明「只删除本页记录，输出目录中的文件保留」；toast「已从列表移除（输出文件保留）」，该行消失')
 def test_d6(app: L.App) -> None:
     page = app.page
     tid = STATE.get('tid', '')
@@ -246,7 +290,12 @@ def test_d6(app: L.App) -> None:
     row = L.task_row(page, tid)
     L.check(row.count() == 1, f'找不到任务 {tid}')
     before = _row_count(page)
-    L.confirm_click(L.row_action(row, 'remove'))
+    _open_row_menu(page, row)
+    _row_menu_item(page, '从列表移除…').click()
+    dlg = page.locator('[role="dialog"]')
+    dlg.wait_for(state='visible')
+    L.has_text(dlg.inner_text(), '输出目录中的文件保留', '移除确认对话框文案（保留文件）')
+    dlg.get_by_role('button', name='移除').click()
     L.toast(page, '已从列表移除', kind='success')
     L.eq(L.task_row(page, tid).count(), 0, '移除后任务行数')
     # 共享 8010：移除的同一瞬间别人可能提交新任务，只断言「行数没有变多」
@@ -292,34 +341,53 @@ def test_d8(app: L.App) -> None:
     L.note(f'结果树文件节点 {files_before} 个；预览任务 {tid or "(第一个文件节点)"}')
 
 
-@L.case('D7', '清理已结束：确认条 → 清理 → 计数归零',
-       steps='点「清理已结束(N)」→ 读确认条（确认不勾「同时删除输出文件」）→ 点「确认清理」',
-       expect='确认条出现并写明条数；清理后 toast「已清理 N 条已结束记录（含输出文件）」不带「含输出文件」；'
+@L.case('D7', '清理已结束：确认对话框（默认只删记录）→ 清理 → 计数归零',
+       steps='点「清理已结束(N)」→ 读确认对话框（不勾「同时删除输出文件」）→ 点「确认清理」',
+       expect='对话框写明条数与「输出目录中的文件保留」；清理后 toast「已清理 N 条已结束记录」不带「含输出文件」；'
               '「已结束」chip 变 0，表里只剩进行中/排队中的僵尸任务或空态')
 def test_d7(app: L.App) -> None:
     page = app.page
     app.nav('tasks')
     chips = _chips(page)
-    finished = chips['已结束']
+    finished = chips.get('已结束', 0)
     L.check(finished > 0, f'没有已结束任务可清理：{chips}')
     before_rows = _row_count(page)
 
-    _toolbar_btn(page, '清理已结束').click()
-    bar = page.locator('main').get_by_text('将清理').first
-    bar.wait_for(state='visible', timeout=5_000)
-    bar_text = bar.inner_text()
-    L.has_text(bar_text, str(finished), '确认条条数')
-    chk = page.locator('main input[type=checkbox]').first
-    L.check(not chk.is_checked(), '「同时删除输出文件」默认应为不勾选')
-    app.shot('d7-confirm-bar')
+    _toolbar_btn(page, '已结束').click()
+    done_row = None
+    for row in page.locator('main table.dt tbody tr').all():
+        if row.locator('td:nth-child(3)').inner_text().strip() not in ACTIVE:
+            done_row = row
+            break
+    L.check(done_row is not None, '没有找到可清理的已结束任务行')
+    done_row.locator('input[type="radio"]').check()
+    L.has_text(_footer(page), '已选：', '清理前选中批次')
 
-    L.button(page, '确认清理').click()
+    _toolbar_btn(page, '清理已结束').click()
+    dlg = page.locator('[role="dialog"]')
+    dlg.wait_for(state='visible', timeout=5_000)
+    dlg_text = dlg.inner_text()
+    L.has_text(dlg_text, str(finished), '确认对话框条数')
+    L.has_text(dlg_text, '输出目录中的文件保留', '默认只删记录（文件保留）')
+    # 「永久删除」只出现在勾选框说明里（勾上才删文件），确认正文不出现
+    for line in dlg_text.splitlines():
+        if '永久删除' in line:
+            L.has_text(line, '同时删除输出文件', '「永久删除」应只在勾选框说明行里')
+    L.eq(sum('永久删除' in ln for ln in dlg_text.splitlines()), 1,
+         '「永久删除」只应出现一次（勾选框说明）')
+    chk = dlg.locator('input[type=checkbox]').first
+    L.check(not chk.is_checked(), '「同时删除输出文件」默认应为不勾选')
+    app.shot('d7-confirm-dialog')
+
+    dlg.get_by_role('button', name='确认清理').click()
     text = L.toast(page, '已清理', kind='success', timeout=30_000)
     L.has_text(text, f'{finished} 条', '清理条数')
     L.not_has_text(text, '含输出文件', '未勾选时不应连带删文件')
-    page.wait_for_timeout(500)
+    L.not_has_text(_footer(page), '已选：', '清理后底部选中状态复位')
+    L.eq(page.locator('main table.dt tbody tr[data-state="selected"]').count(), 0,
+         '清理后任务行选中标记复位')
 
-    L.eq(_chips(page)['已结束'], 0, '清理后「已结束」计数')
+    L.eq(_chips(page).get('已结束', 0), 0, '清理后「已结束」计数')
     remaining = _badges(page)
     for b in remaining:
         L.check(b in ACTIVE, f'清理后仍残留已结束任务：{b}')

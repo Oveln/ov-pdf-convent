@@ -30,6 +30,14 @@ def _out_input(page):
     return page.locator('main input[placeholder*="输出"]').first
 
 
+def _open_daily(page):
+    """三组默认收起：展开「日常默认值」组后再读写里面的输入框。"""
+    daily = page.locator('details[data-testid=daily-defaults]')
+    if not daily.evaluate('(el) => el.open'):
+        daily.locator('summary').click()
+    return daily
+
+
 def _statusbar_path(page) -> str:
     txt = page.get_by_test_id('app-statusbar').inner_text()
     m = re.search(r'输出：(.*)', txt)
@@ -37,29 +45,37 @@ def _statusbar_path(page) -> str:
 
 
 @L.case('E1', '设置页内容与「输出目录」的落点说明',
-       steps='进设置页，核对常用默认值与高级设置折叠状态',
-       expect='常用默认值仍显示，输出目录只保留简短入口提示，并行线程数默认收起且展开后显示当前服务端值')
+       steps='进设置页，核对三组（日常默认值 / 引擎与设备 / 性能与诊断）的展开状态与摘要',
+       expect='三组默认收起（审核 r2-a-2）；展开日常默认值可见 DPI / JPEG 质量 / 暗色主题；'
+              '引擎与设备、性能与诊断摘要外显'
+              '（引擎名、并行线程数「读取中…」→数值）；设置页无输出目录输入框、无命名模板项')
 def test_e1(app: L.App) -> None:
     page = app.page
     app.nav('settings')
+    daily = page.locator('details[data-testid=daily-defaults]')
+    L.eq(daily.count(), 1, '日常默认值区数量')
+    L.check(not daily.evaluate('(el) => el.open'), '日常默认值应默认收起（三组一致）')
+    daily.locator('summary').click()
     main = page.inner_text('main')
     for label in ('默认 DPI', '默认 JPEG 质量', '暗色主题'):
         L.has_text(main, label, '设置行')
+    L.has_text(main, '三组可展开', '工具条摘要说明三组结构')
     L.eq(page.locator('main input[placeholder*="输出"]').count(), 0, '设置页的输出目录输入框数量')
     L.eq(page.locator('main input[type=checkbox]').count(), 1, '仅保留主题复选框')
     L.eq(page.get_by_role('textbox', name='默认命名模板').count(), 0, '命名只在作业页设置')
     advanced = page.locator('details[data-testid=advanced-settings]')
-    L.eq(advanced.count(), 1, '高级设置区数量')
-    L.check(not advanced.evaluate('(el) => el.open'), '高级设置应默认收起')
-    L.check(advanced.locator('summary [data-testid=disclosure-chevron]').is_visible(),
-            '高级设置摘要应显示可展开指示')
-    manager = page.locator('details[data-testid=engine-manager]')
-    L.check(not manager.evaluate('(el) => el.open'), '引擎管理区应默认收起')
-    L.check(manager.locator('summary [data-testid=disclosure-chevron]').is_visible(),
-            '引擎管理摘要应显示可展开指示')
+    L.eq(advanced.count(), 1, '性能与诊断区数量')
+    L.check(not advanced.evaluate('(el) => el.open'), '性能与诊断应默认收起')
+    L.check(advanced.locator('summary svg').first.is_visible(), '性能与诊断摘要应有展开指示')
+    manager = page.locator('details[data-testid=engine-settings]')
+    L.eq(manager.count(), 1, '引擎与设备区数量')
+    L.check(not manager.evaluate('(el) => el.open'), '引擎与设备应默认收起')
+    L.check(manager.locator('summary svg').first.is_visible(), '引擎与设备摘要应有展开指示')
     workers = advanced.locator('input[type=number]')
-    L.check(not workers.is_visible(), '并行线程数应默认隐藏在高级设置中')
+    L.check(not workers.is_visible(), '并行线程数应默认隐藏在性能与诊断组中')
     expect(workers).to_be_enabled()
+    # 摘要外显线程数：先「读取中…」，读库成功后是数字
+    expect(advanced.locator('summary')).not_to_contain_text('读取中', timeout=10_000)
     saved_workers = workers.input_value()
     expect(advanced.locator('summary')).to_contain_text('并行线程数 ' + saved_workers)
     advanced.locator('summary').click()
@@ -73,6 +89,8 @@ def test_e1(app: L.App) -> None:
        expect='刷新后两项仍是新值；localStorage 里 ov.dpi=200 / ov.jpeg_quality=70；设置页仍无命名模板项')
 def test_e2(app: L.App) -> None:
     page = app.page
+    app.nav('settings')
+    _open_daily(page)
     dpi = _input(page, '默认 DPI')
     dpi.fill('200')
     dpi.press('Tab')
@@ -83,6 +101,7 @@ def test_e2(app: L.App) -> None:
 
     page.reload(wait_until='networkidle')
     app.nav('settings')
+    _open_daily(page)
     L.eq(_input(page, '默认 DPI').input_value(), '200', '刷新后 DPI')
     L.eq(_input(page, '默认 JPEG 质量').input_value(), '70', '刷新后质量')
     ls = page.evaluate('() => ({dpi: localStorage.getItem("ov.dpi"), q: localStorage.getItem("ov.jpeg_quality"),'
@@ -96,6 +115,8 @@ def test_e2(app: L.App) -> None:
        expect='负数不写入；localStorage 仍是上一个合法值 200，刷新后输入框回到 200')
 def test_e3(app: L.App) -> None:
     page = app.page
+    app.nav('settings')
+    _open_daily(page)
     dpi = _input(page, '默认 DPI')
     dpi.fill('-5')
     dpi.press('Tab')
@@ -103,6 +124,7 @@ def test_e3(app: L.App) -> None:
     L.eq(page.evaluate('() => localStorage.getItem("ov.dpi")'), '200', '输入 -5 后的 localStorage')
     page.reload(wait_until='networkidle')
     app.nav('settings')
+    _open_daily(page)
     L.eq(_input(page, '默认 DPI').input_value(), '200', '刷新后的 DPI 值')
     L.note('负数被忽略且不写库（符合预期），但输入框失焦后仍显示 -5，直到刷新才纠正')
     app.shot('e3-invalid-dpi')
@@ -123,13 +145,22 @@ def test_e5(app: L.App) -> None:
         sessionStorage.clear();
     }""")
     page.reload(wait_until='networkidle')
+
+    def _params(page):
+        L.button(page, '参数').click()
+        dlg = page.locator('[role="dialog"]')
+        dlg.wait_for(state='visible')
+        return dlg
+
     app.nav('split')
     L.button(page, '分件合并').click()
-    L.open_section(page, '合并选项')
-    name = page.locator('main input[title^="支持占位"]').first
+    dlg = _params(page)
+    name = dlg.locator('input[title^="支持占位"]').first
     expect(name).to_have_value('{file_no}')
-    merged = page.locator('main label', has_text='每卷合并').locator('input[type=checkbox]').first
+    merged = dlg.locator('label', has_text='每卷合并').locator('input[type=checkbox]').first
     expect(merged).not_to_be_checked()
+    page.keyboard.press('Escape')
+    expect(dlg).to_have_count(0)
     page.wait_for_timeout(400)
     ls = page.evaluate("""() => ({
         pattern: localStorage.getItem('ov.name_pattern'),
@@ -142,14 +173,19 @@ def test_e5(app: L.App) -> None:
     L.eq(ls['layout'], 'flat', '已退役的旧布局键原样保留')
     L.eq(ls['merge'], '1', '已退役的旧每卷合并键原样保留')
 
-    # 自定义模板（不同于新默认）仍可调整并保留
-    name.fill('{volume_no}-{file_no}')
-    merged.check()
+    # 自定义模板（不同于新默认）仍可调整并保留（参数对话框草稿制：填后需「应用」才落状态）
+    dlg = _params(page)
+    dlg.locator('input[title^="支持占位"]').first.fill('{volume_no}-{file_no}')
+    dlg.locator('label', has_text='每卷合并').locator('input[type=checkbox]').first.check()
+    dlg.get_by_role('button', name='应用').click()
+    expect(dlg).to_have_count(0)
     app.nav('settings')
     app.nav('split')
-    L.open_section(page, '合并选项')
-    expect(name).to_have_value('{volume_no}-{file_no}')
-    expect(merged).to_be_checked()
+    dlg = _params(page)
+    expect(dlg.locator('input[title^="支持占位"]').first).to_have_value('{volume_no}-{file_no}')
+    expect(dlg.locator('label', has_text='每卷合并').locator('input[type=checkbox]').first).to_be_checked()
+    page.keyboard.press('Escape')
+    expect(dlg).to_have_count(0)
 
     # 迁移版本已存在：刷新后把全局值换成非历史默认的字符串应原样保留、不 trim、不改写
     page.evaluate("""() => {
@@ -165,14 +201,21 @@ def test_e5(app: L.App) -> None:
     app.shot('e5-job-options')
 
 
-@L.case('E4', '恢复默认值',
-       steps='点「恢复默认」→ 读 toast 与各控件值',
-       expect='toast「默认值已恢复」；DPI=300、质量=80（命名模板已不在此页设置）')
+@L.case('E4', '恢复输出默认值（范围只 DPI / JPEG 质量，确认对话框）',
+       steps='点「恢复输出默认值」→ 确认对话框写明范围 → 点「恢复」→ 读 toast 与各控件值',
+       expect='toast「已恢复输出默认值：DPI 300 · JPEG 质量 80」；DPI=300、质量=80；'
+              '引擎 / 线程 / 主题不受影响')
 def test_e4(app: L.App) -> None:
     page = app.page
     app.nav('settings')
-    L.button(page, '恢复默认').click()
-    L.toast(page, '默认值已恢复', kind='success')
+    _open_daily(page)  # 恢复输出默认值按钮在「日常默认值」组里，先展开
+    L.button(page, '恢复输出默认值').click()
+    dlg = page.locator('[role="dialog"]')
+    dlg.wait_for(state='visible')
+    L.has_text(dlg.inner_text(), '恢复输出默认值？', '确认对话框标题')
+    L.has_text(dlg.inner_text(), '不受影响', '范围说明')
+    dlg.get_by_role('button', name='恢复').click()
+    L.toast(page, '已恢复输出默认值', kind='success')
     page.wait_for_timeout(300)
     L.eq(_input(page, '默认 DPI').input_value(), '300', 'DPI')
     L.eq(_input(page, '默认 JPEG 质量').input_value(), '80', '质量')

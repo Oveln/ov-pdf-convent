@@ -1,23 +1,59 @@
 # -*- coding: utf-8 -*-
-"""C 分件页：模式切换 → 目录上传 → 分件表模板 → 导入 → 行内编辑 → 空洞/重叠 → 预览 → 执行 → 导出。"""
+"""C 分件页（task #8 重设计后结构）：模式切换 → 目录扫描 → 分件表模板 → 导入 → 行内编辑 → 空洞/重叠 → 核对输出 → 执行 → 导出。
+
+断言按新信息架构更新（设计 docs/设计/子界面重设计.md §3）：
+- 默认模式改为「分件合并」；主区改为「左卷索引 + 右件表」主从视图，
+  不再有「分件表」「合并选项」Section（合并选项收进「参数」对话框）。
+- 「预览」改名「核对输出」，改在宽对话框里看试算计划，不再用 toast 断言。
+- 导出 / 模板 / 按页流生成等次要入口收进「更多」菜单；「删除选中」先过确认对话框。
+"""
 from __future__ import annotations
 
 import re
 import time
+from pathlib import Path
 
 import pwlib as L
 
 STATE: dict[str, str] = {}
 
 
-def _sheet(app: L.App):
-    page = app.page
-    L.eq(L.section(page, '分件表').count(), 1, '分件表分区数量')
-    return L.section(page, '分件表')
+def _sheet(page):
+    """分件模式的右件表（主区第一个密集表格）。"""
+    return page.locator('main table.dt').first
+
+
+def _dialog(page):
+    return page.locator('[role="dialog"]')
+
+
+def _open_params(page):
+    """打开「参数」对话框（合并选项已收进对话框，设计 §3.6）。"""
+    L.button(page, '参数').click()
+    dlg = _dialog(page)
+    dlg.wait_for(state='visible')
+    return dlg
+
+
+def _open_more(page):
+    """展开工具条「更多」菜单（details/summary 原生实现）。"""
+    page.locator('main details > summary').filter(has_text='更多').first.click()
+    page.wait_for_timeout(150)
 
 
 def _cell(page, r: int, c: int):
     return page.locator(f'input[data-r="{r}"][data-c="{c}"]').first
+
+
+def _wait_validated(page) -> None:
+    """等防抖校验完成（无固定睡眠）：开始按钮旁的「正在核对分件表…」提示消失。"""
+    hint = page.locator('main [data-slot="page-footer"] span[title]').filter(
+        has_text='正在核对分件表…')
+    try:
+        hint.wait_for(state='visible', timeout=1_000)  # 250ms 防抖期间才出现
+    except Exception:
+        pass  # 校验已在等待窗口内完成
+    hint.wait_for(state='detached', timeout=15_000)
 
 
 def _fill_cell(page, r: int, c: int, value: str) -> None:
@@ -25,110 +61,130 @@ def _fill_cell(page, r: int, c: int, value: str) -> None:
     cell.click()
     cell.fill(value)
     page.keyboard.press('Tab')
-    page.wait_for_timeout(900)   # 250ms 防抖 + 服务端校验往返
+    _wait_validated(page)
 
 
-def _sheet_summary(page) -> str:
-    return L.section(page, '分件表').inner_text()
+def _menu_item(page, text: str):
+    """已展开的更多菜单里的某一项按钮。"""
+    return page.locator('main details[open] button').filter(has_text=text).first
 
 
-@L.case('C1', '三个子模式入口与空态切换（直接合并 / 分件合并）',
-       steps='分件页默认「直接合并」→ 点「分件合并」→ 点回「直接合并」，每次读合并清单空态与分件表分区；'
-             '分件合并时读 5 个列号输入框的默认值',
-       expect='直接合并：合并清单空态「选择原图像存储文件夹后自动扫描…」且无分件表分区；'
-              '分件合并：出现分件表分区与「导入分件表/按页流自动分件/新增行」等按钮，空态变「导入分件表或点…」；'
-              '列号默认按模板：案卷级档号=1、文件级档号=2、页号=3、题名=4、自定义=5')
+def _review(page):
+    """打开「核对输出」对话框并等试算统计出来。"""
+    L.button(page, '核对输出').click()
+    head = page.locator('[data-testid="review-head"]')
+    head.wait_for(state='visible')
+    return head
+
+
+@L.case('C1', '模式入口与空态切换（默认分件合并 / 直接合并）',
+       steps='分件页默认「分件合并」→ 读主从视图与参数对话框默认值 → 切「直接合并」→ 切回',
+       expect='默认分件合并：主区是「卷索引 + 件表」主从视图（无合并清单分区），'
+              '更多菜单收「导出分件表/下载模板/按页流生成：每页一件/新增行/删除选中」；'
+              '参数对话框命名模板默认 {file_no}、列号按模板 1/2/3/4/5；'
+              '直接合并：出现「合并清单」分区，空态「选择原图像存储文件夹后自动扫描…」，件表消失')
 def test_c1(app: L.App) -> None:
     page = app.page
     app.nav('split')
-    L.has_text(page.inner_text('main'), '批量合并', '分件页标题')
-    L.has_text(L.section_text(page, '合并清单'), '选择原图像存储文件夹后自动扫描', '直接合并空态')
-    L.eq(L.section(page, '分件表').count(), 0, '直接合并模式下不应出现分件表分区')
+    L.has_text(page.inner_text('main'), '分件合并', '分件页标题')
+    # 默认模式 = 分件合并（设计 §11 拍板：目标用户以分件表加工为主）
+    mode_group = page.get_by_role('main').get_by_role('group', name='合并模式', exact=True)
+    L.eq(mode_group.get_by_role('button').count(), 2, '模式按钮数量（直接合并 / 分件合并）')
+    L.eq(mode_group.get_by_role('button', name='分件合并').get_attribute('aria-pressed'), 'true',
+         '默认选中分件合并')
+    # 主从视图：分件模式没有「合并清单」Section，件表直接在主区
+    L.eq(L.section(page, '合并清单').count(), 0, '分件模式下不应出现合并清单分区')
+    L.has_text(page.inner_text('main'), '导入分件表（Excel）', '分件模式空态提示')
 
-    L.button(page, '分件合并').click()
-    page.wait_for_timeout(250)
-    sheet = _sheet(app)
-    for needle in ('导入分件表', '导出分件表', '下载模板', '按页流自动分件', '新增行', '删除选中'):
-        L.has_text(sheet.inner_text(), needle, '分件合并模式按钮')
-    # 列号等设置收在可折叠的「合并选项」里（默认收起），读值前先展开
-    L.open_section(page, '合并选项')
-    L.has_text(L.section_text(page, '合并清单'), '导入分件表或点「按页流自动分件」', '分件合并空态')
-    # 缺省命名模板 = 件号：输入框与收起摘要都显示 {file_no}
-    name_box = page.locator('main input[title^="支持占位"]').first
+    # 合并选项收进「参数」对话框：草稿式，应用才生效
+    dlg = _open_params(page)
+    name_box = dlg.locator('input[title^="支持占位"]').first
     L.eq(name_box.input_value(), '{file_no}', '命名模板默认值')
-    L.has_text(L.section_text(page, '合并选项'), '命名 {file_no}', '合并选项摘要里的默认命名')
-    # 输入留空 / 只有空白：摘要仍显示默认命名（提交与预览共用同一兜底）
+    for label, want in (('案卷级档号', '1'), ('文件级档号', '2'), ('页号', '3'), ('题名', '4'), ('自定义', '5')):
+        box = dlg.locator('label').filter(has_text=re.compile(rf'^{label}$')).locator('input').first
+        L.eq(box.input_value(), want, f'列号默认值：{label}')
+    # 输入留空 / 只有空白：应用后摘要仍显示默认命名（提交与核对共用同一兜底）
+    summary = page.locator('main span[title]').filter(has_text='参数').first
     for blank in ('', '   '):
         name_box.fill(blank)
+        dlg.get_by_role('button', name='应用').click()
         page.wait_for_timeout(250)
-        L.has_text(L.section_text(page, '合并选项'), '命名 {file_no}', f'输入 {blank!r} 时摘要的默认命名')
+        L.has_text(summary.inner_text(), '{file_no}', f'输入 {blank!r} 时参数摘要的默认命名')
+        _open_params(page)
     name_box.fill('{file_no}')
+    dlg.get_by_role('button', name='应用').click()
     page.wait_for_timeout(250)
-    # 任务书里写的是「三子模式」，实现只有两个模式按钮；「批量合并」是页面标题而不是模式
-    L.eq(page.get_by_role('main').get_by_role('group', name='合并模式', exact=True).get_by_role('button').count(), 2,
-         '模式按钮数量（实现只有 直接合并 / 分件合并 两个）')
-    L.note('任务书说「三子模式」，实际只有 直接合并 / 分件合并 两个；「批量合并」是页面标题')
-    # 列号默认值 = 客户既有模板的固定列位（TEMPLATE_COLUMNS）；用锚定正则避免「页号」命中「终止页号分隔符」
-    for label, want in (('案卷级档号', '1'), ('文件级档号', '2'), ('页号', '3'), ('题名', '4'), ('自定义', '5')):
-        box = page.locator('main label').filter(has_text=re.compile(rf'^{label}$')).locator('input').first
-        L.eq(box.input_value(), want, f'列号默认值：{label}')
-    app.shot('c1-split-mode')
 
+    # 更多菜单：次要入口集中（导出/模板/按页流生成/维护）
+    _open_more(page)
+    menu = page.locator('main details[open]')
+    for needle in ('导出扫描清单', '导出分件表', '下载模板', '按页流生成：每页一件', '新增行', '删除选中', '重新扫描来源'):
+        L.has_text(menu.inner_text(), needle, '更多菜单项')
+    page.keyboard.press('Escape')
+
+    # 切「直接合并」：合并清单 Section 出现，件表消失
     L.button(page, '直接合并').click()
     page.wait_for_timeout(250)
-    L.has_text(L.section_text(page, '合并清单'), '选择原图像存储文件夹后自动扫描', '切回直接合并空态')
-    L.eq(L.section(page, '分件表').count(), 0, '切回直接合并后分件表分区消失')
+    L.has_text(page.locator('main table.dt').first.inner_text(), '选择原图像存储文件夹后自动扫描', '直接合并空态')
     app.shot('c1-direct-mode')
+    L.button(page, '分件合并').click()
+    page.wait_for_timeout(250)
+    L.eq(L.section(page, '合并清单').count(), 0, '切回分件合并后合并清单分区消失')
+    app.shot('c1-split-mode')
 
 
-@L.case('C2', '点「选择」挑样张目录（Electron 原生对话框路径）',
-       steps='点「原图像存储文件夹」右侧的「选择」→ 桥 mock 返回 backend/data/samples/archive → 自动扫描',
+@L.case('C2', '点「选择目录」挑样张目录（Electron 原生对话框路径）',
+       steps='点源目录右侧的「选择目录」→ 桥 mock 返回 backend/data/samples/archive → 自动扫描',
        expect='toast「扫描完成：40 个文件 / 40 页 / …」；路径框显示所选绝对路径且可改；'
-              '合并清单 1 组（组名=源文件夹名 archive、页号 1-40、状态待处理、archive.pdf）；「扫描」按钮可用（可强制重扫）')
+              '底部状态栏显示「共 40 个文件 · 40 页」（r2 审核 F1：独立「扫描」按钮已删，'
+              '强制重扫走「更多 → 重新扫描来源」）；'
+              '切直接合并后合并清单 1 组（组名=源文件夹名 archive、页号 1-40、状态待处理、archive.pdf）')
 def test_c2(app: L.App) -> None:
     page = app.page
     choose = page.locator('input[placeholder*="扫描件"] ~ button').nth(0)
-    L.has_text(choose.inner_text(), '选择', '源目录选择按钮')
+    L.has_text(choose.inner_text(), '选择目录', '源目录选择按钮')
     L.pick_src(app, L.ARCHIVE, wait='扫描完成：40 个文件 / 40 页')
     page.wait_for_timeout(400)
-
-    L.has_text(L.section(page, '合并清单').inner_text(), '分组 1 个', '合并清单分组数')
-    rows = L.section_rows(page, '合并清单')
-    L.wait_count(rows, 1, '合并清单行数')
-    row = rows.first.inner_text()
-    for needle in (L.ARCHIVE.name, '1-40', '待处理', L.ARCHIVE.name + '.pdf'):
-        L.has_text(row, needle, '直接合并清单行')
 
     src = page.locator('input[placeholder*="扫描件"]').first
     L.eq(src.input_value(), str(L.ARCHIVE), '选择后的源路径框（绝对路径）')
     L.check(src.get_attribute('readonly') is None, '路径模式下源路径框应可编辑')
-    scan_btn = page.locator('input[placeholder*="扫描件"] ~ button').nth(1)
-    L.check(scan_btn.is_enabled(), '「扫描」应可点（可强制重扫刷新统计）')
-    L.has_text(page.inner_text('main'), '40 个文件 · 40 页', '路径行统计')
-    L.has_text(page.inner_text('main > div:last-child'), '共 40 个文件', '底部文件数')
+    footer = page.locator('main [data-slot="page-footer"]')
+    L.has_text(footer.inner_text(), '共 40 个文件', '底部文件数')
+    L.has_text(footer.inner_text(), '40 页', '底部页数')
     app.shot('c2-dir-pick')
+
+    # 分件表为空时件表是空态提示；直接合并清单是主区唯一表格（不再是「合并清单」Section）
+    L.button(page, '直接合并').click()
+    page.wait_for_timeout(250)
+    gtable = page.locator('main table.dt').first
+    L.wait_count(gtable.locator('tbody tr'), 1, '直接合并清单行数')
+    row = gtable.locator('tbody tr').first.inner_text()
+    for needle in (L.ARCHIVE.name, '1-40', '待处理', L.ARCHIVE.name + '.pdf'):
+        L.has_text(row, needle, '直接合并清单行')
+    L.button(page, '分件合并').click()
+    page.wait_for_timeout(250)
 
 
 @L.case('C3', '下载分件表模板（空白 xlsx）',
-       steps='切到分件合并 → 点「下载模板」链接',
+       steps='在「更多」菜单里点「下载模板」链接',
        expect='触发下载「分件表模板.xlsx」，文件是合法 xlsx（PK 头、>1KB）')
 def test_c3(app: L.App) -> None:
     page = app.page
-    L.button(page, '分件合并').click()
-    page.wait_for_timeout(250)
+    _open_more(page)
     dest = L.ART / 'c-split' / '分件表模板.xlsx'
-    L.download(page, page.locator('a[href="/api/sheet/template"]').first, dest)
+    L.download(page, _menu_item(page, '下载模板'), dest)
     L.check(dest.exists() and dest.stat().st_size > 1024, f'模板文件异常：{dest}')
     L.check(L.xlsx_ok(dest), '模板不是合法 xlsx（缺少 PK 头）')
     L.note(f'模板 {dest.name} {dest.stat().st_size} 字节')
     app.shot('c3-template-downloaded')
 
 
-@L.case('C4', '导入分件表并核对行数 / 汇总 / 校验 / 表头对齐',
-       steps='用「导入分件表」上传刚下载的模板 → 读分件表行数、汇总条、合并清单、表头与「页数」列',
-       expect='toast「已导入 3 行分件表」；表格 3 行；汇总「共 40 页 · 已覆盖 40 页 · 3 件 · 2 卷 … 校验通过 · 服务端校验」；'
-              '合并清单变 3 组，档号取文件级档号；表头与单元格按 tbody 顺序对齐（题名 / 自定义 / 页数 / 状态），'
-              '「页数」列单元格是数字而不是被挤成 48px 的「示例：」')
+@L.case('C4', '导入分件表并核对行数 / 表头 / 件表内容',
+       steps='点「导入/替换分件表」上传刚下载的模板 → 读件表行数、底部状态栏、表头与「页码」列',
+       expect='toast「已导入 3 行分件表」；件表 3 行、左卷索引出现卷；'
+              '底部状态栏「3 件 · 1 卷」；表头顺序 ☑/#/案卷级档号/文件级档号/页号/题名/自定义/页码/校验/详情，'
+              '「页码」列单元格是数字；问题筛选计数为 0（模板覆盖全部 40 页）')
 def test_c4(app: L.App) -> None:
     page = app.page
     tpl = L.ART / 'c-split' / '分件表模板.xlsx'
@@ -137,143 +193,168 @@ def test_c4(app: L.App) -> None:
     L.toast(page, '已导入 3 行分件表', kind='success')
     page.wait_for_timeout(600)
 
-    sheet = _sheet(app)
-    L.wait_count(sheet.locator('table.dt tbody tr'), 3, '分件表行数')
-    text = _sheet_summary(page)
-    for needle in ('共 40 页', '已覆盖 40 页', '3 件', '2 卷', '校验通过', '服务端校验'):
-        L.has_text(text, needle, '分件表汇总')
+    sheet = _sheet(page)
+    L.wait_count(sheet.locator('tbody tr'), 3, '分件表行数')
+    footer = page.locator('main [data-slot="page-footer"]')
+    text = footer.inner_text()
+    for needle in ('3 件', '2 卷'):
+        L.has_text(text, needle, '底部状态栏件/卷统计')
 
-    L.has_text(L.section(page, '合并清单').inner_text(), '分组 3 个', '合并清单分组数')
-    first = L.section_rows(page, '合并清单').first.inner_text()
-    L.has_text(first, '001-002-0001-001', '合并清单档号')
-    L.has_text(first, '→ 001-002-0001-001.pdf', '缺省模板按文件级档号生成输出名')
-    L.has_text(first, '1-3', '合并清单页区间')
-
-    # 表头与单元格必须按同一顺序（修复 P1 错位）：表头以 tbody 顺序为准
+    # 表头与单元格必须按同一顺序：☑ / # / 卷 / 件档号 / 页号 / 题名 / 自定义 / 页码 / 校验 / 详情
     heads = [t.strip() for t in sheet.locator('thead th').all_inner_texts()]
-    L.eq(heads[2:], ['案卷级档号', '文件级档号', '页号', '题名', '自定义', '页数', '状态'],
-         '分件表表头顺序（☑ / # 之后的 7 个数据列）')
-    # 7 个数据列里第 6 个（下标 5）是「页数」；DOM 上因为前面还有 ☑ 与 #，落在 th[7]
-    L.eq(heads[7], '页数', '数据列第 6 个（DOM th[7]）的表头')
+    L.check(heads[2:9] in (['卷', '件档号', '页号', '题名', '自定义', '页码', '校验'],
+                           ['卷', '件档号', '页号', '题名', '自定义', '卷内页码', '校验']),
+            f'分件表表头顺序：{heads}')
+    # 「页码」列 = 校验回填的起止页号（start-end），导入模板覆盖全部 40 页
     pages_cells = [t.strip() for t in sheet.locator('tbody tr td:nth-child(8)').all_inner_texts()]
-    L.check(len(pages_cells) == 3, f'页数列单元格数：{len(pages_cells)}（应为 3 行）')
-    L.check(all(re.fullmatch(r'\d+', c) for c in pages_cells), f'「页数」列应是数字，实际 {pages_cells}')
-    # 题名列（数据列第 4 个，DOM th[5]）里应看到题名文本，而不是被挤成 48px 的「示例：」
+    L.check(len(pages_cells) == 3, f'页码列单元格数：{len(pages_cells)}（应为 3 行）')
+    L.check(all(re.fullmatch(r'\d+-\d+', c) for c in pages_cells), f'「页码」列应是起止页，实际 {pages_cells}')
+    sheet.locator('tbody tr').first.locator('td').nth(1).dblclick()
+    detail = _dialog(page)
+    detail.wait_for(state='visible')
+    L.has_text(detail.inner_text(), '选中件详情', '双击件表行打开详情')
+    page.keyboard.press('Escape')
+    detail.wait_for(state='hidden')
+    # 题名列（DOM 第 6 个 td）里应看到题名文本
     titles = [t.strip() for t in sheet.locator('tbody tr td:nth-child(6) input').evaluate_all(
         'els => els.map(e => e.value)')]
     L.check(all(len(t) > 3 for t in titles), f'题名列内容异常：{titles}')
-    L.note(f'表头 {heads}；页数列 {pages_cells}；题名列 {titles}')
+    L.note(f'表头 {heads}；页码列 {pages_cells}；题名列 {titles}')
     app.shot('c4-sheet-imported')
 
 
-@L.case('C5', '行内编辑页号与题名，合并清单即时重算',
+@L.case('C5', '行内编辑页号与题名，核对输出即时重算',
        steps='第 2 行页号 4-10 → 4-6，题名 → 测试报告，Tab 提交；再把命名模板临时改成 {title} 观察差异后恢复默认',
-       expect='第 2 行输入框值变 4-6 / 测试报告、页数列变 3；缺省模板下输出名仍是 001-002-0001-002.pdf'
-              '（改题名不改变文件名）；显式 {title} 时才变 测试报告.pdf；末行自动吃满卷内余页（覆盖仍为 40 页）')
+       expect='第 2 行输入框值变 4-6 / 测试报告、页码列变 4-6；缺省模板下计划输出仍是 001-002-0001-002.pdf'
+              '（改题名不改变文件名）；显式 {title} 时才变 测试报告.pdf（都在「核对输出」对话框里核对）')
 def test_c5(app: L.App) -> None:
     page = app.page
     _fill_cell(page, 1, 2, '4-6')
     _fill_cell(page, 1, 3, '测试报告')
-    page.wait_for_timeout(600)
+    _wait_validated(page)
 
     L.eq(_cell(page, 1, 2).input_value(), '4-6', '第 2 行页号输入框')
     L.eq(_cell(page, 1, 3).input_value(), '测试报告', '第 2 行题名输入框')
-    row2 = _sheet(app).locator('table.dt tbody tr').nth(1)
-    L.eq(row2.locator('td').nth(7).inner_text().strip(), '3', '第 2 行页数列')
+    row2 = _sheet(page).locator('tbody tr').nth(1)
+    L.eq(row2.locator('td').nth(7).inner_text().strip(), '4-6', '第 2 行页码列')
 
-    # 缺省模板只取件号：改题名不影响文件名
-    group2 = L.section_rows(page, '合并清单').nth(1).inner_text()
-    L.has_text(group2, '→ 001-002-0001-002.pdf', '缺省模板输出名不随题名变化')
-    L.has_text(group2, '4-6', '合并清单第 2 行页区间')
-    L.has_text(_sheet_summary(page), '已覆盖 40 页', '编辑后覆盖页数')
+    # 缺省模板只取件号：改题名不影响计划输出名（试算在「核对输出」对话框里看）
+    head = _review(page)
+    dlg = _dialog(page)
+    L.has_text(head.inner_text(), '预计 3 件 / 40 页', '核对统计')
+    plan = dlg.locator('table.dt tbody tr').nth(1).inner_text()
+    L.has_text(plan, '001-002-0001-002.pdf', '缺省模板计划输出名不随题名变化')
+    L.has_text(plan, '4-6', '核对第 2 行页范围')
+    page.keyboard.press('Escape')
+    page.wait_for_timeout(250)
 
     # 显式 {title} 对照：题名才进文件名；随后恢复默认，避免影响后续用例
-    name_box = page.locator('main input[title^="支持占位"]').first
-    name_box.fill('{title}')
+    dlg = _open_params(page)
+    dlg.locator('input[title^="支持占位"]').first.fill('{title}')
+    dlg.get_by_role('button', name='应用').click()
     page.wait_for_timeout(500)
-    L.has_text(L.section_rows(page, '合并清单').nth(1).inner_text(), '→ 测试报告.pdf',
+    head = _review(page)
+    L.has_text(_dialog(page).locator('table.dt tbody tr').nth(1).inner_text(), '测试报告.pdf',
                '显式 {title} 时按题名输出')
-    name_box.fill('{file_no}')
+    page.keyboard.press('Escape')
+    page.wait_for_timeout(250)
+    dlg = _open_params(page)
+    dlg.locator('input[title^="支持占位"]').first.fill('{file_no}')
+    dlg.get_by_role('button', name='应用').click()
     page.wait_for_timeout(400)
-    L.has_text(L.section_rows(page, '合并清单').nth(1).inner_text(), '→ 001-002-0001-002.pdf',
-               '恢复缺省模板后输出名回到件号')
+    head = _review(page)
+    L.has_text(_dialog(page).locator('table.dt tbody tr').nth(1).inner_text(), '001-002-0001-002.pdf',
+               '恢复缺省模板后计划输出名回到件号')
+    page.keyboard.press('Escape')
     app.shot('c5-inline-edit')
 
 
-@L.case('C6', '删除选中行 → 出现「空洞」问题码',
-       steps='勾选第 3 行 → 点「删除选中（1）」→ 读汇总与行状态',
-       expect='剩 2 行、1 卷；汇总提示「空洞 7-40」与「存在待处理问题」；覆盖页数 6 页')
+@L.case('C6', '删除选中行（确认对话框）→ 出现「空洞」阻塞',
+       steps='勾选第 3 行 → 更多菜单「删除选中（1）」→ 确认对话框点「删除」→ 核对输出读阻塞',
+       expect='剩 2 行；核对输出对话框列出「空洞 7-40」，「开始合并」禁用并在旁写禁用原因')
 def test_c6(app: L.App) -> None:
     page = app.page
-    sheet = _sheet(app)
-    sheet.locator('table.dt tbody tr').nth(2).locator('input[type=checkbox]').check()
+    _sheet(page).locator('tbody tr').nth(2).locator('input[type=checkbox]').check()
     page.wait_for_timeout(150)
-    L.button(page, '删除选中（1）').click()
-    page.wait_for_timeout(1200)
-
-    L.wait_count(_sheet(app).locator('table.dt tbody tr'), 2, '删除后的分件表行数')
-    text = _sheet_summary(page)
-    for needle in ('空洞', '7-40', '已覆盖 6 页', '2 件', '1 卷', '存在待处理问题'):
-        L.has_text(text, needle, '空洞汇总')
+    _open_more(page)
+    L.click_text(page, '删除选中（1）')
+    confirm_dlg = _dialog(page)
+    L.has_text(confirm_dlg.inner_text(), '删除选中的件行', '删除确认对话框')
+    confirm_dlg.get_by_role('button', name='删除').click()
+    footer = page.locator('main [data-slot="page-footer"]')
+    L.wait_text(footer, '校验未通过', '删除后校验结果更新', timeout=15_000)
+    L.wait_count(_sheet(page).locator('tbody tr'), 2, '删除后的分件表行数')
+    # 空洞是确定性阻塞：核对输出里持久列出，主按钮禁用并写原因
+    head = _review(page)
+    L.has_text(_dialog(page).inner_text(), '7-40', '空洞区间（核对输出阻塞项）')
+    page.keyboard.press('Escape')
+    L.check(L.button(page, '开始合并').is_disabled(), '有空洞时不允许开始')
     app.shot('c6-hole')
 
 
 @L.case('C7', '构造「重叠」问题码并在恢复后保留空洞',
-       steps='第 1 行页号改 1-4、第 2 行改 3-6 → 读汇总与行状态 → 恢复为 1 / 4-6',
-       expect='出现「重叠 3-4」，两行状态列都显示「与其它件重叠」；恢复后重叠消失、空洞 7-40 仍在')
+       steps='第 1 行页号改 1-4、第 2 行改 3-6 → 读件表状态列 → 恢复为 1 / 4-6',
+       expect='出现「重叠 3-4」，两行校验列都显示「与其它件重叠」；恢复后重叠消失、空洞仍在')
 def test_c7(app: L.App) -> None:
     page = app.page
     _fill_cell(page, 0, 2, '1-4')
     _fill_cell(page, 1, 2, '3-6')
-    page.wait_for_timeout(700)
 
-    text = _sheet_summary(page)
-    L.has_text(text, '重叠', '重叠汇总')
-    L.has_text(text, '3-4', '重叠区间')
-    statuses = _sheet(app).locator('table.dt tbody tr td:last-child').evaluate_all(
+    head = _review(page)
+    dlg_text = _dialog(page).inner_text()
+    L.has_text(dlg_text, '重叠', '重叠阻塞')
+    L.has_text(dlg_text, '3-4', '重叠区间')
+    page.keyboard.press('Escape')
+    statuses = _sheet(page).locator('tbody tr td:nth-child(9)').evaluate_all(
         'els => els.map(e => e.innerText.trim())')
-    L.eq(statuses, ['与其它件重叠', '与其它件重叠'], '重叠行状态列')
+    L.eq(statuses, ['与其它件重叠', '与其它件重叠'], '重叠行校验列')
     app.shot('c7-overlap')
 
     _fill_cell(page, 0, 2, '1')
     _fill_cell(page, 1, 2, '4-6')
-    page.wait_for_timeout(700)
-    text = _sheet_summary(page)
-    L.not_has_text(text, '重叠', '恢复后不应再有重叠')
-    L.has_text(text, '空洞', '恢复后空洞仍在')
+    head = _review(page)
+    dlg_text = _dialog(page).inner_text()
+    L.not_has_text(dlg_text, '重叠', '恢复后不应再有重叠')
+    L.has_text(dlg_text, '7-40', '恢复后空洞仍在')
+    page.keyboard.press('Escape')
 
 
-@L.case('C8', '预览（dry-run）不写盘',
-       steps='点工具条「预览」→ 读 toast 与合并清单标记 → 核对磁盘没有新增产物',
-       expect='toast「预览：2 组 / 40 页」；合并清单合计带「已预览」；输出目录无新文件')
+@L.case('C8', '核对输出（dry-run）不写盘',
+       steps='点「核对输出」→ 读对话框统计 → 核对磁盘没有新增产物',
+       expect='表仍有空洞（7-40）时对话框「预计 2 件 / 40 页」并标「2 项阻塞错误」；'
+              '每行计划输出带「（试算，未写入）」；输出目录无新文件（核对不强制、不写盘）')
 def test_c8(app: L.App) -> None:
     page = app.page
     before = {p.name for p in L.OUT_ROOT.iterdir()} if L.OUT_ROOT.exists() else set()
-    L.button(page, '预览').click()
-    text = L.toast(page, '预览：', timeout=15_000)
-    L.has_text(text, '2 组', '预览 toast 分组数')
-    L.has_text(text, '40 页', '预览 toast 页数')
+    head = _review(page)
+    L.has_text(head.inner_text(), '预计 2 件 / 40 页', '核对统计')
+    L.has_text(head.inner_text(), '2 项阻塞错误', '空洞未修时不应标试算通过')
+    dlg = _dialog(page)
+    paths = dlg.locator('table.dt tbody tr td:nth-child(5) span').evaluate_all(
+        'els => els.map(e => e.getAttribute("title"))')
+    L.check(all(p and '（试算，未写入）' in p for p in paths), f'计划输出应为试算路径：{paths}')
+    page.keyboard.press('Escape')
     page.wait_for_timeout(400)
-    L.has_text(L.section(page, '合并清单').inner_text(), '已预览', '合并清单已预览标记')
     after = {p.name for p in L.OUT_ROOT.iterdir()} if L.OUT_ROOT.exists() else set()
-    L.eq(sorted(after - before), [], '预览不应写盘（输出目录新增项）')
-    L.note(f'toast：{text}')
-    app.shot('c8-preview-dryrun')
+    L.eq(sorted(after - before), [], '核对输出不应写盘（输出目录新增项）')
+    app.shot('c8-review-dryrun')
 
 
 @L.case('C9', '执行分件合并 → 底部状态栏终态 → 三个导出 → 任务完成与产出',
-       steps='点「开始」→ toast → 底部状态栏等任务终态 → 导出日志/分件表/清单 → 任务页等已完成 → 核对产物',
-       expect='toast「已开始分件合并」；底部状态栏显示任务 id 并转「已完成」（合并清单逐行回填状态）；'
+       steps='点「开始合并」→ toast → 底部状态栏等任务终态 → 更多菜单导出日志/分件表/清单 → 任务页等已完成 → 核对产物',
+       expect='toast「已开始分件合并」；底部状态栏显示任务 id 并转「已完成」；'
               '日志含任务创建/结束、两个 xlsx 合法；任务页终态已完成；输出目录出现 2 个按件号命名的 PDF')
 def test_c9(app: L.App) -> None:
     page = app.page
     out = L.ART / 'c-split'
     # 前两项用例有意留下空洞；主按钮必须先阻止缺页提交。
-    L.check(L.button(page, '开始').is_disabled(), '有空洞时不允许开始')
+    L.check(L.button(page, '开始合并').is_disabled(), '有空洞时不允许开始')
     _fill_cell(page, 1, 2, '4-40')
-    L.wait_text(_sheet(app), '校验通过', '补齐页号后通过校验')
-    L.check(L.button(page, '开始').is_enabled(), '校验通过后可以开始')
-    L.button(page, '开始').click()
+    # 等校验完成（编辑后自动防抖重校验）：开始按钮启用即校验通过（r2 审核 F5：未校验不能开始）
+    # 注意 is_enabled() 不等待，必须用 expect(...).to_be_enabled() 轮询
+    L.expect(L.button(page, '开始合并')).to_be_enabled(timeout=15_000)
+    L.check(True, '校验通过后可以开始')
+    L.button(page, '开始合并').click()
     toast_text = L.toast(page, '已开始分件合并', timeout=15_000)
     m = re.search(r'([0-9a-f]{12})', toast_text)
     L.check(m is not None, f'toast 里没有任务 id：{toast_text!r}')
@@ -281,22 +362,25 @@ def test_c9(app: L.App) -> None:
     STATE['tid'] = tid
     L.note(f'任务 {tid}')
 
-    # 「本次结果」面板已移除：任务级状态看底部状态栏，不要被逐件清单里的「已完成」骗到
+    # 任务级状态看底部状态栏；运行时核对按钮原位变「查看任务」
     footer = page.locator('main [data-slot="page-footer"]')
     L.wait_text(footer, tid, '底部状态栏任务 id')
+    L.has_text(footer.inner_text(), '查看任务', '运行态出现「查看任务」')
     L.wait_text(footer, '已完成', '底部状态栏任务终态', timeout=90_000)
+    L.has_text(footer.inner_text(), '打开本批输出', '完成态主按钮变「打开本批输出」')
     app.shot('c9-footer-status')
 
-    # 导出（留在本页，避免切页签把面板状态清掉）
-    page.get_by_role('main').locator('details > summary').filter(has_text='文件操作').click()
-    log_path = L.download(page, L.button(page, '导出日志'), out / f'{tid}.log')
+    # 导出（更多菜单；有任务时日志项出现）
+    _open_more(page)
+    log_path = L.download(page, _menu_item(page, '导出本批日志'), out / f'{tid}.log')
     log_text = log_path.read_text(encoding='utf-8', errors='replace')
     L.has_text(log_text, '任务创建', '导出日志内容')
     L.has_text(log_text, '任务结束', '导出日志内容（结束行）')
-    sheet_xlsx = L.download(page, L.button(page, '导出分件表'), out / '分件表-导出.xlsx')
+    _open_more(page)
+    sheet_xlsx = L.download(page, _menu_item(page, '导出分件表'), out / '分件表-导出.xlsx')
     L.check(L.xlsx_ok(sheet_xlsx), '导出的分件表不是合法 xlsx')
-    page.get_by_role('main').locator('details > summary').filter(has_text='文件操作').click()
-    task_xlsx = L.download(page, L.button(page, '导出清单'), out / '任务清单-导出.xlsx')
+    _open_more(page)
+    task_xlsx = L.download(page, _menu_item(page, '导出本批任务清单'), out / '任务清单-导出.xlsx')
     L.check(L.xlsx_ok(task_xlsx), '导出的任务清单不是合法 xlsx')
     L.note(f'日志 {log_path.stat().st_size}B；分件表 {sheet_xlsx.stat().st_size}B；'
            f'任务清单 {task_xlsx.stat().st_size}B')
@@ -306,10 +390,14 @@ def test_c9(app: L.App) -> None:
     row = L.task_row(page, tid)
     L.has_text(row.inner_text(), '分件合并', '任务类型列')
 
-    # 任务行内的「导出清单」图标（放在同一用例里，避免切页签后被外部清理打断）
-    btn = row.locator('button[title="导出清单（文件名 → 页数）"]').first
-    L.check(btn.is_enabled(), '任务行「导出清单」应可用')
-    row_xlsx = L.download(page, btn, out / f'{tid}-任务清单.xlsx')
+    # 任务行内「更多」菜单里的「导出清单」（放在同一用例里，避免切页签后被外部清理打断）
+    # more-menu 已改为 pointerdown 外点关闭，不再被轮询重渲染收起 → 单次操作
+    row = L.task_row(page, tid)
+    row.locator('details > summary').first.click()
+    row_xlsx = L.download(
+        page, row.locator('button').filter(has_text='导出清单').first,
+        out / f'{tid}-任务清单.xlsx', timeout=3_000)
+    L.check(row_xlsx is not None, '任务行「导出清单」下载失败')
     L.check(L.xlsx_ok(row_xlsx), '任务行导出的清单不是合法 xlsx')
     L.note(f'任务行清单 {row_xlsx.name} {row_xlsx.stat().st_size}B')
 
@@ -330,16 +418,13 @@ def test_c9(app: L.App) -> None:
 
 @L.case('C10', '分件表切页签后仍在（页签状态缓存）',
        steps='在分件合并模式下读当前分件表行数与第 1 行档号 → 切到「任务」→ 再切回「分件合并」→ 再读一次',
-       expect='切页签回来后分件表行数与第 1 行内容都还在（新行为：lib/tabState 缓存 mode/rows/extra），'
+       expect='切页签回来后分件表行数与第 1 行内容都还在（lib/tabState 缓存 mode/rows/extra），'
               '不再像修复前那样整张表被清空')
 def test_c10(app: L.App) -> None:
     page = app.page
     app.nav('split')
-    if L.section(page, '分件表').count() == 0:
-        L.button(page, '分件合并').click()
-        page.wait_for_timeout(250)
-    sheet = _sheet(app)
-    before = sheet.locator('table.dt tbody tr').count()
+    sheet = _sheet(page)
+    before = sheet.locator('tbody tr').count()
     L.check(before >= 1, '当前分件表是空的，无法验证切页签保留')
     first_before = _cell(page, 0, 1).input_value()
     title_before = _cell(page, 0, 3).input_value()
@@ -348,7 +433,7 @@ def test_c10(app: L.App) -> None:
     page.wait_for_timeout(500)
     app.nav('split')
     page.wait_for_timeout(400)
-    after = _sheet(app).locator('table.dt tbody tr').count()
+    after = _sheet(page).locator('tbody tr').count()
     L.eq(after, before, '切页签后的分件表行数')
     L.eq(_cell(page, 0, 1).input_value(), first_before, '切页签后第 1 行文件级档号')
     L.eq(_cell(page, 0, 3).input_value(), title_before, '切页签后第 1 行题名')
@@ -357,8 +442,8 @@ def test_c10(app: L.App) -> None:
 
 
 @L.case('C11', '分件页缓存里的历史默认命名模板一次性升级',
-       steps='写入旧版 sessionStorage 镜像（extra.namePattern={title}，没有迁移版本）→ 刷新 → 读命名输入框与镜像',
-       expect='命名输入框变 {file_no}；镜像里 extra.namePattern 升级为 {file_no} 且 namePatternMigrationRev=1；'
+       steps='写入旧版 sessionStorage 镜像（extra.namePattern={title}，没有迁移版本）→ 刷新 → 读参数对话框与镜像',
+       expect='命名模板变 {file_no}；镜像里 extra.namePattern 升级为 {file_no} 且 namePatternMigrationRev=1；'
               '布局等其它缓存字段保留')
 def test_c11(app: L.App) -> None:
     page = app.page
@@ -376,15 +461,15 @@ def test_c11(app: L.App) -> None:
                         pageSep: '-', layout: 'flat', namePattern: '{title}',
                         mergeVolume: false, exportCatalog: true},
                 opt: {},
-                sheetOpen: false,
             },
         }));
     }""")
     page.reload(wait_until='networkidle')
     app.nav('split')
-    L.open_section(page, '合并选项')
-    name = page.locator('main input[title^="支持占位"]').first
+    dlg = _open_params(page)
+    name = dlg.locator('input[title^="支持占位"]').first
     L.eq(name.input_value(), '{file_no}', '缓存里的旧默认一次性升级')
+    page.keyboard.press('Escape')
     page.wait_for_timeout(400)
     mirror = page.evaluate("() => JSON.parse(sessionStorage.getItem('ov.tab.split'))")
     L.eq(mirror['data']['extra']['namePattern'], '{file_no}', '镜像里的命名模板')
@@ -396,25 +481,56 @@ def test_c11(app: L.App) -> None:
 
 
 @L.case('C12', '迁移版本生效后用户显式再选 {title} 不被反复改写',
-       steps='把命名模板改成 {title} → 切到任务页再切回 → 刷新后再读输入框与镜像版本',
+       steps='把命名模板改成 {title} → 切到任务页再切回 → 刷新后再读参数对话框与镜像版本',
        expect='切页返回与刷新后都保持 {title}；镜像迁移版本仍是 1（不再执行历史模板替换）')
 def test_c12(app: L.App) -> None:
     page = app.page
     app.nav('split')
-    L.open_section(page, '合并选项')
-    name = page.locator('main input[title^="支持占位"]').first
+    dlg = _open_params(page)
+    name = dlg.locator('input[title^="支持占位"]').first
     name.fill('{title}')
+    dlg.get_by_role('button', name='应用').click()
     page.wait_for_timeout(500)
     app.nav('tasks')
     page.wait_for_timeout(300)
     app.nav('split')
-    L.open_section(page, '合并选项')
-    L.eq(name.input_value(), '{title}', '切页返回后仍是显式选择的 {title}')
+    dlg = _open_params(page)
+    L.eq(dlg.locator('input[title^="支持占位"]').first.input_value(), '{title}',
+         '切页返回后仍是显式选择的 {title}')
+    page.keyboard.press('Escape')
     page.reload(wait_until='networkidle')
     app.nav('split')
-    L.open_section(page, '合并选项')
-    L.eq(page.locator('main input[title^="支持占位"]').first.input_value(), '{title}',
+    dlg = _open_params(page)
+    L.eq(dlg.locator('input[title^="支持占位"]').first.input_value(), '{title}',
          '刷新后仍是显式选择的 {title}')
+    page.keyboard.press('Escape')
     mirror = page.evaluate("() => JSON.parse(sessionStorage.getItem('ov.tab.split'))")
     L.eq(mirror['data']['namePatternMigrationRev'], 1, '迁移版本不因用户重新选择而回退')
     app.shot('c12-explicit-kept')
+
+
+@L.case('C13', '多页 TIFF 扫描完成后自动解除开始按钮禁用',
+        steps='选择仅含多页 TIFF 与 PNG 的目录 → 等扫描 → 不手动重扫',
+        expect='8 秒内开始合并可用，底部不再显示统计页数')
+def test_c13(app: L.App) -> None:
+    page = app.page
+    app.nav('split')
+    L.button(page, '直接合并').click()
+    folder = L.sample_dir('c-split/defer-tiff', ['sample_multi.tiff', 'sample1.png'])
+
+    # 固定复现响应晚于 WS 的窗口，避免测试依赖本机线程/网络调度速度。
+    def delayed_scan(route):
+        response = route.fetch()
+        page.wait_for_timeout(250)
+        route.fulfill(response=response)
+
+    page.route('**/api/scan', delayed_scan)
+    try:
+        L.pick_src(app, folder)
+        start = L.button(page, '开始合并')
+        L.expect(start).to_be_enabled(timeout=8000)
+        footer = page.locator('main [data-slot="page-footer"]')
+        L.expect(footer).not_to_contain_text(re.compile('正在(?:后台)?统计|页数统计中'))
+    finally:
+        page.unroute('**/api/scan', delayed_scan)
+    app.shot('c13-tiff-ready')

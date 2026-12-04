@@ -161,7 +161,13 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
                 <b>加文件夹名为前缀（多层级）</b>：用各级文件夹名 + 连接符拼成输出名，例如 <Code>001_002_0001.pdf</Code>。
               </li>
               <li>
-                <b>跳过合并文件</b>：目标已存在就跳过（不重复 OCR，二次跑很快）；<b>合并覆盖</b>则直接覆盖。两个都不勾时自动加 <Code>_2</Code> 后缀。
+                <b>页面方向（参数对话框）</b>：默认<b>不转</b>（完全不动方向，图纸、已校正的扫描件用这个）；
+                文书（文档类扫描件）建议选<b>自动转正</b>（按文字方向把侧躺页转正）。也可整批固定转
+                90° / 180° / 270°。
+              </li>
+              <li>
+                <b>同名处理（参数对话框）</b>：<b>跳过</b>（目标已存在就跳过，不重复 OCR，二次跑很快）、
+                <b>覆盖</b>（直接覆盖旧文件）或<b>自动加后缀</b>（同名自动加 <Code>_2</Code>、<Code>_3</Code> 另存）。
               </li>
               <li>
                 <b>生成元数据</b>：每个输出目录额外产一份 <Code>_元数据.xlsx</Code>（文件名 / 页数 / 起始页 / 结束页）。
@@ -209,7 +215,7 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
 
             <P className="mt-2 font-medium">档号命名与输出结构</P>
             <P>
-              默认命名模板 <Code>{'{file_no}'}</Code>（可在「合并选项」改成
+              默认命名模板 <Code>{'{file_no}'}</Code>（可在「参数」对话框改成
               <Code>{'{title}'}</Code>、<Code>{'{file_no}_{title}'}</Code> 等），渲染后做文件名安全化（{' '}
               <Code>\ / : * ? &quot; &lt; &gt; |</Code> 替换为 <Code>_</Code>），再去掉空字段与多余下划线。
               件号为空时实际文件名为 <Code>未命名</Code>（同目录重名按需加 <Code>_2</Code> 后缀）。
@@ -217,10 +223,10 @@ export function HelpPage({ appVersion, buildChannel, frozen, onOpenOutput }: Hel
             <pre className="bg-muted/60 text-foreground/90 mb-2 overflow-auto rounded-[3px] border px-2 py-1.5 font-mono text-[11px] leading-[1.6]">
 {`out/
   <volume_no>/<file_no>.pdf              每件一份双层 PDF（默认命名 {file_no}）
-  <volume_no>/<volume_no>_案卷.pdf      勾选「每卷合并」时产出（带每件书签）
-  _卷内目录.xlsx                        勾选「导出目录」时产出
+  <volume_no>/<volume_no>_案卷.pdf      参数里选「每卷合并」时产出（带每件书签）
+  _卷内目录.xlsx                        参数里选「导出目录」时产出
   _分件清单.xlsx                        输出清单（始终产出）
-  _元数据.xlsx                          勾选「生成元数据」时每个输出目录一份`}
+  _元数据.xlsx                          参数里选「生成元数据」时每个输出目录一份`}
             </pre>
             <P>
               布局选「平铺」时，所有件的 PDF 直接落在 <Code>out/</Code> 根目录；选「按案卷」时按案卷级档号建子目录。

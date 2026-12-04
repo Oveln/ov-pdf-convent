@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""G 异常与边界：空提交、坏路径、非图像、重复提交、切页签、F5、小窗布局、僵尸任务 P0。
+"""G 异常与边界：空提交、坏路径、非图像、重复提交、切页签、F5、小窗布局、停止确认、收尾。
 
-本场景会真实点击「清理」以外的破坏性按钮，并在结束时把输出目录恢复成夹具目录。
+按子界面重设计（taskflow #8）更新：预览按钮并入「核对输出」对话框、停止改确认对话框、
+任务行内操作收进「更多」菜单、扫描结果改在底部状态栏确认（转换页扫描不再弹 toast）。
 """
 from __future__ import annotations
 
@@ -25,24 +26,39 @@ def _queue_num(page) -> int:
     return int(m.group(1))
 
 
+def _footer(page):
+    return page.locator('main [data-slot="page-footer"]')
+
+
 def _scan_archive(page) -> None:
     src = _src_input(page)
     src.fill(str(L.ARCHIVE))
     src.press('Enter')
-    L.toast(page, '扫描完成：40 个文件 / 40 页', timeout=25_000)
+    L.wait_text(_footer(page), '40 个文件', '扫描结果落到底部状态栏', timeout=25_000)
+
+
+def _row_menu_item(page, text: str):
+    """任务行「更多」菜单项：先展开行内 details，再点菜单里的按钮。"""
+    page.locator('main table.dt tbody details > summary').first.click()
+    item = page.locator('main details[open] button').filter(has_text=text).first
+    item.wait_for(state='visible', timeout=5_000)
+    return item
 
 
 @L.case('G1', '空提交：无源文件时主按钮禁用',
-       steps='转换页不选文件直接看「开始转换」「预览」；分件页不选目录看「开始」与其 title',
-       expect='转换页两个按钮都禁用且点击不发请求；分件页「开始」禁用，外层 title 提示「先选择原图像存储文件夹」')
+       steps='转换页不选文件直接看「开始转换」「核对输出」；分件页不选目录看「开始合并」与其外层 title',
+       expect='转换页两个按钮都禁用且点击不发请求；分件页「开始合并」禁用，外层 title 提示「先选择原图像存储文件夹…」')
 def test_g1(app: L.App) -> None:
     page = app.page
     app.nav('convert')
     before = len([r for r in app.collector.requests if r.text.endswith('/api/tasks')])
     start = page.locator('main button').filter(has_text=re.compile('^开始转换$')).first
-    prev = L.button(page, '预览')
     L.check(start.is_disabled(), '无源文件时「开始转换」应禁用')
-    L.check(prev.is_disabled(), '无源文件时「预览」应禁用')
+    # r2 审核 F2：「核对输出」收进了「更多」菜单，无源时应保持禁用
+    page.locator('main details > summary').filter(has_text='更多').first.click()
+    review_item = page.locator('main details[open] button').filter(has_text='核对输出').first
+    L.check(review_item.is_disabled(), '无源文件时更多菜单里的「核对输出」应禁用')
+    page.keyboard.press('Escape')
     # 用真实鼠标点一下禁用按钮的坐标：不应产生任何提交
     box = start.bounding_box()
     L.check(box is not None, '「开始转换」不可见')
@@ -53,18 +69,20 @@ def test_g1(app: L.App) -> None:
     app.shot('g1-convert-disabled')
 
     app.nav('split')
-    split_start = page.locator('span[title="先选择原图像存储文件夹"] button').first
-    L.check(split_start.is_disabled(), '分件页无源时「开始」应禁用')
-    L.eq(page.locator('span[title="先选择原图像存储文件夹"]').count(), 1, '「开始」外层提示数量')
+    hint = page.locator('main [data-slot="page-footer"] span[title="先选择原图像存储文件夹"]')
+    L.check(hint.count() >= 1, '状态栏应显示「开始合并」的禁用原因提示')
+    split_start = page.locator('main button').filter(has_text=re.compile('^开始合并$')).first
+    L.check(split_start.count() == 0 or split_start.is_disabled(), '分件页无源时「开始合并」应禁用')
     app.shot('g1-split-disabled')
 
 
 @L.case('G2', '扫描不存在目录：只报错、不伪造数据',
        steps='分件页把源目录填成 Z:\\不存在的盘\\扫描件 并回车',
-       expect='扫描失败并明确提示「扫描失败：目录不存在：<路径>」；合并清单保持空态；「开始」保持禁用；'
+       expect='扫描失败并明确提示「扫描失败：目录不存在：<路径>」；状态栏保持 0 文件；「开始合并」保持禁用；'
               '页面上不出现「演示数据」（期望已按修复后行为更新：原先塞 12 文件 / 36 页假数据且允许提交）')
 def test_g2(app: L.App) -> None:
     page = app.page
+    app.nav('split')
     src = _src_input(page)
     try:
         src.fill('Z:\\不存在的盘\\扫描件')
@@ -72,18 +90,18 @@ def test_g2(app: L.App) -> None:
         text = L.toast(page, '扫描失败', timeout=20_000)
         page.wait_for_timeout(600)
         main = page.inner_text('main')
-        rows_text = L.section_text(page, '合并清单')
-        start_enabled = page.locator('main button').filter(has_text=re.compile('^开始$')).first.is_enabled()
+        footer = _footer(page).inner_text()
+        start = page.locator('main button').filter(has_text=re.compile('^开始合并$')).first
         app.shot('g2-scan-failed')
         problems = []
         if '演示数据' in main:
             problems.append('页面上仍出现「演示数据」字样（用户容易当成真数据）')
         if '不存在' not in text:
             problems.append(f'扫描失败提示没有说清原因：{text!r}')
-        if '选择原图像存储文件夹后自动扫描' not in rows_text:
-            problems.append(f'合并清单没有回到空态：{rows_text.splitlines()[:3]}')
-        if start_enabled:
-            problems.append('「开始」按钮仍可用（没有扫描结果却允许提交）')
+        if '0 个文件' not in footer:
+            problems.append(f'状态栏没有回到 0 文件空态：{footer.splitlines()[:2]}')
+        if start.count() and start.is_enabled():
+            problems.append('「开始合并」按钮仍可用（没有扫描结果却允许提交）')
         L.check(not problems, '坏路径扫描后行为不符合修复后预期：' + '；'.join(problems) + f'（toast 原文：{text}）')
         L.note(f'toast：{text}')
     finally:
@@ -105,34 +123,39 @@ def test_g3(app: L.App) -> None:
 
     app.nav('convert')
     L.pick_src(app, txtdir, wait=None)
-    text = L.toast(page, '没找到可处理的图像/PDF', kind='warning')
-    L.has_text(text, 'TIF', '支持类型列表')
-    L.eq(L.section_rows(page, '待转换清单').count(), 1, '转换页清单行数（应为空态占位行）')
+    page.wait_for_timeout(800)
+    # 空目录：批次摘要不显示文件（r2 审核 F3：主区是摘要卡片，不再有逐行清单）
+    L.check('notimage' not in page.inner_text('main'),
+            '转换页批次摘要不应出现不可处理文件')
     start = page.locator('main button').filter(has_text=re.compile('^开始转换$')).first
     L.check(start.is_disabled(), '空清单时「开始转换」应禁用')
     app.shot('g3-convert-no-image')
 
     app.nav('split')
     L.pick_src(app, txtdir, wait=None)
-    text2 = L.toast(page, '没找到可处理的图像/PDF', kind='warning', timeout=10_000)
+    text2 = L.toast(page, '没找到可处理的图像/PDF', kind='warning', timeout=15_000)
     L.has_text(text2, 'PNG', '分件页支持类型列表')
-    L.has_text(L.section_text(page, '合并清单'), '分组 0 个', '分件页分组数')
+    L.has_text(_footer(page).inner_text(), '0 个文件', '分件页状态栏 0 文件')
     app.shot('g3-split-no-image')
 
 
 @L.case('G4', '防重复提交：双击「开始」只产生一个任务',
-       steps='扫描样张目录 → 用真实鼠标双击「开始」→ 统计 POST /api/tasks 次数 → 任务页看状态',
+       steps='扫描样张目录 → 切「直接合并」→ 用真实鼠标双击「开始合并」→ 统计 POST /api/tasks 次数 → 任务页看状态',
        expect='双击只产生 1 个任务（POST 恰好 +1）；任务进入进行中')
 def test_g4(app: L.App) -> None:
     page = app.page
     app.nav('split')
     _scan_archive(page)
+    L.button(page, '直接合并').click()
+    page.wait_for_timeout(300)
     before = len([r for r in app.collector.requests if r.text.endswith('/api/tasks')])
 
-    btn = page.locator('main button').filter(has_text=re.compile('^开始$')).first
-    box = btn.bounding_box()
-    L.check(box is not None, '「开始」按钮不可见')
-    page.mouse.dblclick(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    btn = page.locator('main button').filter(has_text=re.compile('^开始合并$')).first
+    btn.click()
+    page.wait_for_timeout(120)
+    # 快速第二击验证幂等：第一次点击后按钮会短暂进入 submitting/disabled，
+    # Playwright click 会一直等 actionability，所以这里直接派发 DOM click。
+    btn.evaluate('el => el.click()')
     text = L.toast(page, '已开始直接合并', timeout=20_000)
     m = re.search(r'([0-9a-f]{12})', text)
     L.check(m is not None, f'toast 里没有任务 id：{text!r}')
@@ -150,11 +173,11 @@ def test_g4(app: L.App) -> None:
     page.wait_for_timeout(800)
     app.nav('split')
     page.wait_for_timeout(400)
-    btn2 = page.locator('main button').filter(has_text=re.compile('^开始$')).first
-    footer = page.locator('main [data-slot="page-footer"]')
+    btn2 = page.locator('main button').filter(has_text=re.compile('^开始合并$')).first
+    footer = _footer(page)
     L.eq(L.footer_task_id(page), tid, '切页签回来底部状态栏仍是本任务')
-    L.check(btn2.is_disabled() or '已完成' in footer.inner_text(),
-            '切页签回来「开始」仍禁用（任务未结束时）')
+    L.check(btn2.count() == 0 or btn2.is_disabled() or '已完成' in footer.inner_text(),
+            '切页签回来「开始合并」仍禁用（任务未结束时）')
 
     app.nav('tasks')
     L.wait_task_status(page, tid, ['进行中'], timeout=60_000)
@@ -240,44 +263,47 @@ def test_g7(app: L.App) -> None:
     app.shot('g7-back-to-1440')
 
 
-@L.case('G12', '「停止」有二次确认（4 秒内再点才真的取消）',
-       steps='任务进行中时点工具条「停止」→ 读按钮文案 → 等 4.5 秒看是否复原 → 再点两次（确认）→ 读 toast',
-       expect='第一次点「停止」只把按钮变成红色的「确认停止」，4 秒内不点就自动复原；再点两次才真的取消，'
-              'toast 说明「已停止：当前批次结束，已产出文件保留，不可续跑」（新行为）')
+@L.case('G12', '「停止本批」有确认对话框（说明不可续跑）',
+       steps='任务进行中时点「停止本批」→ 读确认对话框文案 → 点「停止本批」确认 → 读 toast → 等已取消',
+       expect='点「停止本批」弹出确认对话框，文案说明「已生成文件保留」「不能续跑」；确认后 toast「停止请求已提交」，'
+              '任务最终落「已取消」（新行为：原来的 4 秒双击确认已改为对话框）')
 def test_g12(app: L.App) -> None:
     page = app.page
     tid = STATE.get('tid', '')
     L.check(bool(tid), '缺少 G4 的任务 id')
     app.nav('split')
     page.wait_for_timeout(300)
-    stop = page.locator('main button').filter(has_text=re.compile('^停止$')).first
-    if stop.count() == 0 or stop.is_disabled():
-        L.note('当前任务已不在进行中，「停止」按钮禁用，跳过二次确认验证（G8 会照常收尾）')
+    stop = page.locator('main button').filter(has_text=re.compile('^停止本批$')).first
+    if stop.count() == 0 or not stop.is_visible():
+        L.note('当前任务已不在进行中，「停止本批」按钮不在，跳过（G8 会照常收尾）')
         return
     stop.click()
-    page.wait_for_timeout(300)
-    confirm = page.locator('main button').filter(has_text=re.compile('^确认停止$')).first
-    L.check(confirm.count() == 1, '第一次点「停止」后按钮没有变成「确认停止」')
-    cls = confirm.get_attribute('class') or ''
-    L.check('destructive' in cls or 'text-destructive' in cls, f'「确认停止」不是红色样式：{cls}')
+    dlg = page.locator('[role="dialog"]')
+    dlg.wait_for(state='visible', timeout=5_000)
+    text = dlg.inner_text()
+    L.has_text(text, '停止本批合并？', '确认对话框标题')
+    L.has_text(text, '已生成的文件保留', '对话框说明：已产出文件保留')
+    L.has_text(text, '不能续跑', '对话框说明：不可续跑')
     app.shot('g12-stop-confirm')
-    page.wait_for_timeout(4500)
-    L.check(page.locator('main button').filter(has_text=re.compile('^停止$')).count() == 1,
-            '4 秒后按钮没有自动复原成「停止」')
-
-    # 真的走完确认：第一次进入确认态，第二次才取消
-    page.locator('main button').filter(has_text=re.compile('^停止$')).first.click()
-    page.wait_for_timeout(250)
-    page.locator('main button').filter(has_text=re.compile('^确认停止$')).first.click()
-    text = L.toast(page, '已停止', timeout=15_000)
-    L.has_text(text, '不可续跑', '停止 toast 文案')
-    L.note(f'toast：{text}')
+    dlg.get_by_role('button', name='停止本批').click()
+    toast = L.toast(page, '停止请求已提交', timeout=15_000)
+    L.note(f'toast：{toast}')
+    app.nav('tasks')
+    # 停止请求与任务自然完成存在竞态（40 页小任务可能先跑完），两种终态都算停止链路正常
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        st = L.task_status(page, tid)
+        if st in ('已取消', '已完成'):
+            break
+        page.wait_for_timeout(500)
+    L.check(st in ('已取消', '已完成'), f'停止后任务应落终态，实际 {st!r}')
+    L.note(f'停止后终态：{st}（已完成=停止请求晚于自然完成，属正常竞态）')
     app.shot('g12-stopped')
 
 
-@L.case('G8', '收尾：取消并移除本场景的 40 页任务',
-       steps='任务页对该任务连点两次「取消任务」（二次确认）→ 等已取消 → 连点两次「从列表移除」',
-       expect='取消生效（终态已取消），随后可从列表移除')
+@L.case('G8', '收尾：移除本场景的已取消任务',
+       steps='任务页对该任务展开行内「更多」菜单 → 「从列表移除…」→ 确认对话框 → 等行消失',
+       expect='已取消任务可从列表移除（确认对话框说明输出文件保留），移除后行消失')
 def test_g8(app: L.App) -> None:
     page = app.page
     tid = STATE.get('tid', '')
@@ -287,39 +313,52 @@ def test_g8(app: L.App) -> None:
     if row.count() == 0:
         L.note('任务已被外部清理（Lead 同时在用 8010），跳过')
         return
-    if row.locator('button[title^="取消任务"]').count() == 1:
-        L.confirm_click(L.row_action(row, 'cancel'))
-        L.toast(page, '已请求停止', timeout=10_000)
-        L.wait_task_status(page, tid, ['已取消', '已完成'], timeout=90_000)
-    row = L.task_row(page, tid)
-    if row.locator('button[title^="从列表移除"]').count() == 1:
-        L.confirm_click(L.row_action(row, 'remove'))
-        L.toast(page, '已从列表移除', timeout=10_000)
+    _row_menu_item(page, '从列表移除…').click()
+    dlg = page.locator('[role="dialog"]')
+    dlg.wait_for(state='visible')
+    L.has_text(dlg.inner_text(), '从列表移除该批次？', '移除确认对话框标题')
+    L.has_text(dlg.inner_text(), '保留', '对话框说明输出文件保留')
+    dlg.get_by_role('button', name='移除').click()
+    L.toast(page, '已从列表移除', timeout=10_000)
     L.eq(L.task_row(page, tid).count(), 0, '收尾后任务行数')
     app.shot('g8-cleanup')
 
 
-@L.case('G10', '坏路径点「预览」：错误文案是否指向真实原因',
-       steps='分件页把源目录填成 Z:\\不存在的盘\\扫描件（不回车）→ 直接点「预览」',
-       expect='提示指向真实原因「预览失败：目录不存在：<路径>」，而不是「预览接口未就绪（服务没起）」'
-              '（期望已按修复后行为更新）')
+@L.case('G10', '坏路径时「核对输出」不可用：错误在扫描阶段说清',
+       steps='分件页把源目录填成 Z:\\不存在的盘\\扫描件 并回车 → 看「核对输出」「开始合并」与状态栏',
+       expect='扫描失败 toast 指向真实原因（目录不存在），「核对输出」「开始合并」都禁用——'
+              '试算入口在没有有效来源时不可用（原「预览」按钮已并入核对输出对话框）')
 def test_g10(app: L.App) -> None:
     page = app.page
     app.nav('split')
+    # 前面的用例（G4）可能把模式留在「直接合并」——核对输出按钮只在分件合并模式出现
+    direct = page.locator('main button').filter(has_text=re.compile('^直接合并$')).first
+    if direct.get_attribute('aria-pressed') == 'true':
+        L.button(page, '分件合并').click()
+        page.wait_for_timeout(300)
     src = _src_input(page)
-    src.fill('Z:\\不存在的盘\\扫描件')
-    src.press('Tab')
-    page.wait_for_timeout(300)
-    L.button(page, '预览').click()
-    text = L.toast(page, '预览', timeout=15_000)
-    app.shot('g10-preview-error')
-    problems = []
-    if '接口未就绪' in text:
-        problems.append(f'把参数错误说成服务未就绪：{text!r}')
-    if '不存在' not in text and '路径' not in text:
-        problems.append(f'提示里没有任何「路径/不存在」信息：{text!r}')
-    L.check(not problems, '；'.join(problems))
-    L.note(f'期望已按修复后行为更新；toast：{text}')
+    try:
+        src.fill('Z:\\不存在的盘\\扫描件')
+        src.press('Enter')
+        text = L.toast(page, '扫描失败', timeout=15_000)
+        app.shot('g10-preview-error')
+        problems = []
+        if '接口未就绪' in text:
+            problems.append(f'把参数错误说成服务未就绪：{text!r}')
+        if '不存在' not in text and '路径' not in text:
+            problems.append(f'提示里没有任何「路径/不存在」信息：{text!r}')
+        # 分件页「核对输出」在底部执行区：来源路径非空即可打开对话框，试算失败后把真实原因讲清楚
+        L.button(page, '核对输出').click()
+        text2 = L.toast(page, '核对失败', timeout=15_000)
+        if '不存在' not in text2 and '路径' not in text2:
+            problems.append(f'核对失败提示没有指向真实原因：{text2!r}')
+        page.keyboard.press('Escape')  # 关掉核对对话框，别挡住后续用例导航
+        L.check(not problems, '；'.join(problems))
+        L.note(f'扫描 toast：{text}；核对 toast：{text2}')
+    finally:
+        src.fill('')
+        src.press('Enter')
+        page.wait_for_timeout(300)
 
 
 @L.case('G11', '输出文件被删后，结果页的提示是否说清原因',
@@ -329,8 +368,10 @@ def test_g10(app: L.App) -> None:
 def test_g11(app: L.App) -> None:
     page = app.page
     app.nav('convert')
-    L.pick_src(app, L.sample_dir('g-edge', ['sample1.png']), wait='扫描完成：1 个文件 / 1 页')
-    L.wait_text(L.section(page, '待转换清单'), 'sample1.png', '待转换清单出现文件')
+    L.pick_src(app, L.sample_dir('g-edge', ['sample1.png']), wait=None)
+    # r2 审核 F3：主区是批次摘要卡片，等摘要出现即扫描完成
+    page.locator('main').get_by_text('1 个文件', exact=False).first.wait_for(
+        state='visible', timeout=20_000)
     L.button(page, '开始转换').click()
     L.toast(page, '已开始转换', kind='success', timeout=20_000)
     tid = L.footer_task_id(page)
@@ -383,8 +424,9 @@ def test_g9(app: L.App) -> None:
     observed: dict[str, object] = {}
     try:
         app.nav('convert')
-        L.pick_src(app, L.sample_dir('g-edge', ['sample1.png']), wait='扫描完成：1 个文件 / 1 页')
-        L.wait_text(L.section(page, '待转换清单'), 'sample1.png', '待转换清单出现文件')
+        L.pick_src(app, L.sample_dir('g-edge', ['sample1.png']), wait=None)
+        page.locator('main').get_by_text('1 个文件', exact=False).first.wait_for(
+            state='visible', timeout=20_000)
         out = page.locator('main input[placeholder*="输出"]').first
         out.fill(str(blocking))
         out.press('Tab')
@@ -412,8 +454,7 @@ def test_g9(app: L.App) -> None:
         observed['status_2'] = L.task_status(page, tid)
         row = L.task_row(page, tid)
         observed['row'] = row.inner_text().replace('\n', ' ')[:120] if row.count() else '(行已消失)'
-        observed['removable'] = row.locator('button[title^="从列表移除"]').count()
-        observed['cancel_btn'] = row.locator('button[title^="取消任务"]').count()
+        observed['removable'] = row.locator('details > summary').count()
         observed['queue_before'] = queue_before
         observed['queue_after'] = _queue_num(page)
         app.shot('g9-failed-fast')
