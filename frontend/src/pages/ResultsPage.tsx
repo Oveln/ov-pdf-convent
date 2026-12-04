@@ -85,7 +85,7 @@ export function ResultsPage({ tasks, focusTaskId }: ResultsPageProps) {
               disabled={!sel}
               onClick={() => {
                 if (!sel) return
-                api.openFolder(sel.taskId).catch(() => toast.error('打开文件夹失败'))
+                api.openFolder(sel.taskId).catch(() => toast.error('没有打开输出文件夹：请确认输出目录仍存在后重试。'))
               }}
             >
               <FolderOpen className="size-4" />

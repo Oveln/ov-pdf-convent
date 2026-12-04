@@ -10,7 +10,7 @@ import { ConvertParamsDialog } from '@/components/convert/ConvertParamsDialog'
 import type { ConvertOpt } from '@/components/convert/ConvertParamsDialog'
 import { MoreMenu } from '@/components/shell/more-menu'
 import { PageToolbar } from '@/components/shell/PageToolbar'
-import { errText } from '@/components/archive/format'
+import { stepFailed, friendlyError } from '@/lib/errors'
 import { PREF, readNumPref } from '@/components/dense/prefs'
 import { orientationFrom, orientationLabel, orientationPatch } from '@/lib/orientation'
 import { Button } from '@/components/ui/button'
@@ -314,7 +314,7 @@ export function ConvertPage({
     } catch (e) {
       if (seq !== scanSeq.current) return
       setScan(null)
-      setScanError(errText(e))
+      setScanError(friendlyError(e))
     } finally {
       if (seq === scanSeq.current) setScanning(false)
     }
@@ -359,7 +359,7 @@ export function ConvertPage({
       onOutputDirChange(r.output_dir)
       toast.success('输出目录已保存')
     } catch (e) {
-      toast.error(`保存输出目录失败：${errText(e)}`)
+      toast.error(stepFailed('输出目录', '保存', e))
     }
   }, [outFolder, onOutputDirChange, bumpInput])
 
@@ -367,7 +367,7 @@ export function ConvertPage({
   const commitOutput = useCallback(async () => {
     const next = outFolder.trim()
     if (!next) {
-      toast.error('输出目录不能为空')
+      toast.error('输出目录不能为空：本次没有保存。请填写一个可写文件夹后重试。')
       setOutFolder(outputDir)
       return
     }
@@ -378,7 +378,7 @@ export function ConvertPage({
       toast.success('输出目录已保存')
     } catch (e) {
       // 非法路径留在框里，让用户就地改（回填会把刚输入的内容吞掉）
-      toast.error(`保存输出目录失败：${errText(e)}`)
+      toast.error(stepFailed('输出目录', '保存', e))
     }
   }, [outFolder, outputDir, onOutputDirChange])
 
@@ -471,7 +471,7 @@ export function ConvertPage({
   /* ---------------- 试算 / 提交 / 停止 ---------------- */
   const runPreview = useCallback(async () => {
     if (!srcFolder.trim() || !hasSource) {
-      toast.error('请先选择来源目录')
+      toast.error('请先选择来源目录：本次没有核对输出。选好目录并扫描后再点「核对输出」。')
       return
     }
     const rev = inputRevRef.current
@@ -488,7 +488,7 @@ export function ConvertPage({
       setPreview(r)
       if (r.warnings?.length) toast.warning(r.warnings.slice(0, 3).join('；'))
     } catch (e) {
-      toast.error('核对失败：' + errText(e))
+      toast.error(`核对输出：试算没有完成，计划清单没有更新。${friendlyError(e)}`)
     } finally {
       setPreviewing(false)
     }
@@ -504,22 +504,22 @@ export function ConvertPage({
   const startHint = running
     ? undefined
     : !srcFolder.trim()
-      ? '先选择来源目录'
+      ? '先选择来源目录。'
       : scanError
-        ? '来源目录读取失败：修正路径后重试'
+        ? '来源目录读取失败：修正路径后重试。'
         : !hasSource
-          ? '来源目录没有可转换的文件'
+          ? '来源目录里没有可转换的文件。'
           : undefined
 
   const submit = useCallback(async () => {
     if (submitLock.current) return
     if (running) {
-      toast.error('当前批次正在运行：等它结束或先「停止」，再开始新一批（重复开始会重复整批任务）')
+      toast.error('当前批次正在运行：本次没有开始新一批。请等它结束或先点「停止」（重复开始会重复整批任务）。')
       return
     }
     // 路径框改了但还没重扫：提交的目录与摘要统计的不是同一份
     if (scan && scan.folder !== srcFolder.trim()) {
-      toast.error('路径已修改但还没重新扫描：正在重新扫描，完成后请核对清单再点「开始转换」')
+      toast.error('路径已修改但还没重新扫描：本次没有提交任务。正在重新扫描，完成后请核对清单再点「开始转换」。')
       void scanFolder(srcFolder.trim())
       return
     }
@@ -551,7 +551,7 @@ export function ConvertPage({
         })
       }
     } catch (e) {
-      toast.error(`提交失败：${errText(e)}`)
+      toast.error(stepFailed('任务', '提交', e))
     } finally {
       submitLock.current = false
       setSubmitting(false)
@@ -566,7 +566,7 @@ export function ConvertPage({
     try {
       await api.cancel(taskId)
     } catch (e) {
-      toast.error(`停止失败：${errText(e)}`)
+      toast.error(stepFailed('任务', '停止', e))
     }
   }, [taskId])
 
@@ -575,7 +575,7 @@ export function ConvertPage({
     try {
       await api.openFolder(taskId)
     } catch (e) {
-      toast.error(`打开输出目录失败：${errText(e)}`)
+      toast.error(stepFailed('输出目录', '打开', e))
     }
   }, [taskId])
 
@@ -593,7 +593,7 @@ export function ConvertPage({
   /* ---------------- 导出 ---------------- */
   const exportList = useCallback(async () => {
     if (!scan?.files.length) {
-      toast.error('先选择来源目录')
+      toast.error('还没有扫描结果：本次没有导出清单。请先选择来源目录并扫描。')
       return
     }
     try {
@@ -605,7 +605,7 @@ export function ConvertPage({
       await api.exportScan(scan.files)
       toast.success(`已导出文件清单（${scan.files.length} 个文件）`)
     } catch (e) {
-      toast.error(`导出清单失败：${errText(e)}`)
+      toast.error(stepFailed('文件清单', '导出', e))
     }
   }, [scan, taskId])
 
@@ -621,7 +621,7 @@ export function ConvertPage({
       a.click()
       URL.revokeObjectURL(url)
     } catch (e) {
-      toast.error(`导出日志失败：${errText(e)}`)
+      toast.error(stepFailed('运行日志', '导出', e))
     }
   }, [taskId])
 
@@ -728,7 +728,7 @@ export function ConvertPage({
                   {
                     label: '打开输出根目录',
                     title: '在文件管理器里打开输出根目录本身（本批产物在其下的 <时间戳>_<任务号> 子目录里）',
-                    onSelect: () => api.openOutputDir().catch(() => toast.error('打开文件夹失败')),
+                    onSelect: () => api.openOutputDir().catch(() => toast.error('没有打开输出文件夹：请确认输出目录仍存在后重试。')),
                   },
                   ...(taskId && !running
                     ? [
@@ -986,7 +986,7 @@ export function ConvertPage({
         onClose={() => setReviewOpen(false)}
         titles={
           previewStale
-            ? '来源 / 方向 / 参数已变化，上次核对结果已失效'
+            ? '来源 / 方向 / 参数已变化，上次核对结果已失效，请重新核对。'
             : '按当前方向与参数预演转换：以下为计划生成的输出文件'
         }
         stats={{

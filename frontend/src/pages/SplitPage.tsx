@@ -49,6 +49,7 @@ import {
 import type { PanelRow, RowOpts } from '@/components/archive/panel'
 import { directRows, overlayPreview, sheetRows } from '@/components/archive/panel'
 import { errText } from '@/components/archive/format'
+import { friendlyError, stepFailed, withStop } from '@/lib/errors'
 import { MoreMenu } from '@/components/shell/more-menu'
 import type { MenuGroup } from '@/components/shell/more-menu'
 import {
@@ -375,7 +376,7 @@ export function SplitPage({
       pending_count: files.filter((f) => f.pages == null).length,
       total_pages: files.reduce((sum, f) => sum + (f.pages ?? 0), 0) })
     if (missingAfter) {
-      toast.warning('仍有文件页数待核对，请重新扫描后再开始合并')
+      toast.warning('还有文件的页数没有核对完：本次没有开始合并。请等扫描结束后再点「开始」。')
       void scanFolderRef.current(d.folder)
     }
   }, [setScan])
@@ -571,10 +572,11 @@ export function SplitPage({
       }
       setPreview(null)
       if (r.complete === false) {
-        toast.error(r.truncated ? '扫描不完整：文件数量超过扫描上限，请缩小目录范围' :
-          `扫描不完整：${r.skipped_dirs?.map((d) => d.path).join('、') ?? '目录不可读'}`)
+        toast.error(r.truncated
+          ? '扫描不完整：文件数量超过扫描上限，清单只更新了一部分。请缩小目录范围后重新扫描。'
+          : `扫描不完整：这些目录读不出来（${r.skipped_dirs?.map((d) => d.path).join('、') ?? '权限或路径不可读'}），清单里没有它们。请检查目录权限后重新扫描。`)
       } else if (r.files.length === 0) {
-        toast.warning('没找到可处理的图像/PDF：支持 TIF/TIFF、PDF、PNG、JPG、BMP、WebP，请确认目录选对')
+        toast.warning('没找到可处理的图像/PDF：这次没有生成清单。请确认目录选对（支持 TIF/TIFF、PDF、PNG、JPG、BMP、WebP）后重新扫描。')
       } else if (r.pages_pending) {
         toast.success(
           `扫描完成：${r.files.length} 个文件 / ${r.folders.length} 个目录 · 页数待实测（执行到该卷时核对）`,
@@ -590,7 +592,9 @@ export function SplitPage({
       setScan(null)
       setPreview(null)
       setScanError(errText(e))
-      toast.error('扫描失败：' + errText(e))
+      toast.error(
+        `目录 ${folder}：扫描失败，清单没有更新。请确认目录存在且可读取后重新扫描。${friendlyError(e)}`,
+      )
     } finally {
       if (seq === scanSeq.current) setScanning(false)
     }
@@ -649,7 +653,7 @@ export function SplitPage({
       onOutputDirChange(r.output_dir)
       toast.success('输出目录已保存')
     } catch (e) {
-      toast.error(`保存输出目录失败：${errText(e)}`)
+      toast.error(stepFailed('输出目录', '保存', e))
     }
   }
 
@@ -657,7 +661,7 @@ export function SplitPage({
   const commitOutput = async () => {
     const next = outFolder.trim()
     if (!next) {
-      toast.error('输出目录不能为空')
+      toast.error('输出目录不能为空：本次没有保存。请填写一个可写文件夹后重试。')
       setOutFolder(outputDir)
       return
     }
@@ -668,7 +672,7 @@ export function SplitPage({
       toast.success('输出目录已保存')
     } catch (e) {
       // 非法路径留在框里，让用户就地改（回填会把刚输入的内容吞掉）
-      toast.error(`保存输出目录失败：${errText(e)}`)
+      toast.error(stepFailed('输出目录', '保存', e))
     }
   }
 
@@ -763,7 +767,7 @@ export function SplitPage({
 
   const autoSplit = () => {
     if (totalPages <= 0) {
-      toast.error('先扫描原图像存储文件夹')
+      toast.error('还没有可用的扫描结果：本次没有生成分件行。请先扫描原图像存储文件夹。')
       return
     }
     applyRows(autoRows(totalPages))
@@ -776,7 +780,7 @@ export function SplitPage({
   /** 「按页流生成：每页一件」入口：覆盖已有表时先确认（设计 §8） */
   const onAutoSplitClick = () => {
     if (totalPages <= 0) {
-      toast.error('先扫描原图像存储文件夹')
+      toast.error('还没有可用的扫描结果：本次没有生成分件行。请先扫描原图像存储文件夹。')
       return
     }
     if (rowsRef.current.length > 0) setConfirmAutoSplit(true)
@@ -796,7 +800,7 @@ export function SplitPage({
       setSearch('')
       toast.success(`已导入 ${next.length} 行分件表`)
     } catch (e) {
-      toast.error(`导入失败：${errText(e)}`)
+      toast.error(stepFailed(`分件表 ${file.name}`, '导入', e))
     }
   }
 
@@ -808,13 +812,13 @@ export function SplitPage({
 
   const exportSheet = async () => {
     if (rowsRef.current.length === 0) {
-      toast.error('分件表为空')
+      toast.error('分件表为空：本次没有导出。请先导入或填写分件表后重试。')
       return
     }
     try {
       await api.exportSheet(rowsRef.current.map(toSheetRow), totalPages, { columns: 'sheet' })
     } catch (e) {
-      toast.error(`导出失败：${errText(e)}`)
+      toast.error(stepFailed('分件表', '导出', e))
     }
   }
 
@@ -855,7 +859,7 @@ export function SplitPage({
 
   const runPreview = async () => {
     if (!hasSource) {
-      toast.error('请先选择原图像存储文件夹')
+      toast.error('请先选择原图像存储文件夹：本次没有核对输出。选好文件夹并扫描后再点「核对输出」。')
       return
     }
     const rev = inputRevRef.current
@@ -873,7 +877,7 @@ export function SplitPage({
       setPreviewRev(rev)
       if (r.warnings?.length) toast.warning(r.warnings.slice(0, 3).join('；'))
     } catch (e) {
-      toast.error('核对失败：' + errText(e))
+      toast.error(`分件表核对失败，问题清单没有更新。${friendlyError(e)}`)
     } finally {
       setPreviewing(false)
     }
@@ -911,45 +915,45 @@ export function SplitPage({
   const startHint = running
     ? undefined
     : !hasSource
-      ? '先选择原图像存储文件夹'
+      ? '先选择原图像存储文件夹。'
       : sourceStale
-        ? '路径已修改但还没重新扫描：按回车或「更多 → 重新扫描来源」刷新清单，再开始'
+        ? '路径已修改但还没重新扫描：按回车或「更多 → 重新扫描来源」刷新清单，再开始。'
         : !scan || scan.files.length === 0
-          ? '先扫描原图像存储文件夹（没有扫描结果不能开始）'
+          ? '先扫描原图像存储文件夹（没有扫描结果不能开始）。'
           : scan.complete === false
-            ? '扫描不完整，请检查文件数量限制或目录权限后重扫'
+            ? '扫描不完整：请检查文件数量限制或目录权限后重新扫描。'
           : pagesPending
             ? `正在统计 ${pendingCount} 个 PDF/TIFF 页数…`
             : splitInvalid
-              ? '分件表校验未通过：修正问题行后才能开始'
+              ? '分件表校验未通过：修正问题行后才能开始。'
               : mode === 'split' && rows.length === 0
-                ? '先导入分件表'
+                ? '先导入分件表。'
                 : mode === 'split' && validating
                   ? '正在核对分件表…'
                 : mode === 'split' && validateError
-                  ? `校验请求失败：${validateError}`
+                  ? `分件表校验请求失败：${withStop(validateError)}`
                   : mode === 'split' && validation === null
-                    ? '分件表还没核对完成：校验通过后才能开始（导入/编辑后自动进行）'
+                    ? '分件表还没核对完成：校验通过后才能开始（导入/编辑后自动进行）。'
                     : undefined
 
   const submit = async () => {
     if (submitLock.current) return
     if (running) {
-      toast.error('当前批次正在运行：等它结束或先「停止」，再开始新一批（重复开始会重复整批任务）')
+      toast.error('当前批次正在运行：本次没有开始新一批。请等它结束或先点「停止」（重复开始会重复整批任务）。')
       return
     }
     // 路径框改了但还没重扫：分件表是按旧页流切的，提交新目录会静默产出错页序的档案
     if (scan && scan.folder !== srcFolder.trim()) {
-      toast.error('路径已修改但还没重新扫描：正在重新扫描，完成后请核对分件表与清单再点「开始」')
+      toast.error('路径已修改但还没重新扫描：本次没有提交任务。正在重新扫描，完成后请核对分件表与清单再点「开始」。')
       void scanFolder(srcFolder.trim())
       return
     }
     if (!hasSource) {
-      toast.error('请先选择原图像存储文件夹')
+      toast.error('请先选择原图像存储文件夹：本次没有提交任务。选好文件夹并扫描后再点「开始」。')
       return
     }
     if (!scan || scan.files.length === 0) {
-      toast.error('扫描结果为空：请选一个能读到扫描件的文件夹')
+      toast.error('扫描结果为空：本次没有提交任务。请选一个能读到扫描件的文件夹后重新扫描。')
       return
     }
     if (!canStart) {
@@ -984,7 +988,7 @@ export function SplitPage({
         })
       }
     } catch (e) {
-      toast.error(`提交失败：${errText(e)}`)
+      toast.error(stepFailed('任务', '提交', e))
     } finally {
       submitLock.current = false
       setSubmitting(false)
@@ -999,7 +1003,7 @@ export function SplitPage({
     try {
       await api.cancel(taskId)
     } catch (e) {
-      toast.error(`停止失败：${errText(e)}`)
+      toast.error(stepFailed('任务', '停止', e))
     }
   }
 
@@ -1015,7 +1019,7 @@ export function SplitPage({
       a.click()
       URL.revokeObjectURL(url)
     } catch (e) {
-      toast.error(`导出日志失败：${errText(e)}`)
+      toast.error(stepFailed('运行日志', '导出', e))
     }
   }
 
@@ -1028,13 +1032,13 @@ export function SplitPage({
         return
       }
       if (!scan?.files.length) {
-        toast.error('先选择原图像存储文件夹')
+        toast.error('还没有扫描结果：本次没有导出清单。请先选择原图像存储文件夹并扫描，或先在任务队列生成任务。')
         return
       }
       await api.exportScan(scan.files)
       toast.success(`已导出扫描清单（${scan.files.length} 个文件）`)
     } catch (e) {
-      toast.error(`导出清单失败：${errText(e)}`)
+      toast.error(stepFailed('扫描清单', '导出', e))
     }
   }
 
@@ -1045,14 +1049,14 @@ export function SplitPage({
       await api.exportTaskFailures(taskId)
       toast.success('已导出失败卷汇总')
     } catch (e) {
-      toast.error(`导出失败汇总失败：${errText(e)}`)
+      toast.error(stepFailed('失败卷汇总', '导出', e))
     }
   }
 
   /** 导出元数据 xlsx：扫描完成即可导出（案卷分组的卷内起止页；已导入分件表时附「分件表」工作表） */
   const exportMeta = async () => {
     if (!scan?.files.length) {
-      toast.error('先选择原图像存储文件夹')
+      toast.error('还没有扫描结果：本次没有导出元数据。请先选择原图像存储文件夹并扫描。')
       return
     }
     try {
@@ -1062,7 +1066,7 @@ export function SplitPage({
       })
       toast.success(`已导出元数据（${scan.files.length} 个文件）`)
     } catch (e) {
-      toast.error(`导出元数据失败：${errText(e)}`)
+      toast.error(stepFailed('元数据', '导出', e))
     }
   }
 
@@ -1201,11 +1205,11 @@ export function SplitPage({
       if (pagesUnmeasured) return `共 ${fileCount} 个文件，页数待实测，按末层目录合并`
       return `共 ${fileCount} 个文件 · ${totalPages} 页，按末层目录合并`
     }
-    if (rows.length === 0) return scan ? '已扫描来源：导入分件表（Excel）或按页流生成每页一件' : ''
+    if (rows.length === 0) return scan ? '已扫描来源：导入分件表（Excel），或按页流生成每页一件。' : ''
     if (validating) return '正在核对分件表…'
     if (validation === null) return '待核对：分件表已就绪，等页数与校验完成后给出结论'
     if (validation.ok === true) return declaredMode
-      ? '分件表校验通过，页数待实测（执行到该卷时核对）'
+      ? '分件表校验通过，页数待实测（执行到该卷时核对）。'
       : '校验通过：可以开始合并（建议先核对输出）'
     return `校验未通过：${problemRowCount} 行有问题，修正后才能开始`
   }, [
@@ -1368,7 +1372,7 @@ export function SplitPage({
           label: '打开输出根目录',
           icon: FolderOpen,
           title: '在文件管理器里打开输出根目录本身（本批产物在其下的 <时间戳>_<任务号> 子目录里）',
-          onSelect: () => api.openOutputDir().catch(() => toast.error('打开文件夹失败')),
+          onSelect: () => api.openOutputDir().catch(() => toast.error('没有打开输出文件夹：请确认输出目录仍存在后重试，或在任务详情里打开。')),
         },
         {
           label: '新建下一批',
@@ -1413,7 +1417,7 @@ export function SplitPage({
 
   const emptyHint =
     mode === 'direct'
-      ? '选择原图像存储文件夹后自动扫描：每个末层目录合并成一份 PDF'
+      ? '选择原图像存储文件夹后自动扫描：每个末层目录合并成一份 PDF。'
       : '导入分件表（Excel），或在「更多 → 分件表」里按页流生成每页一件'
 
   const detailOpen = detailUid !== null
@@ -1701,7 +1705,7 @@ export function SplitPage({
               size="sm"
               variant="default"
               onClick={() => {
-                if (task) api.openFolder(task.id).catch(() => toast.error('打开文件夹失败'))
+                if (task) api.openFolder(task.id).catch(() => toast.error('没有打开输出文件夹：请确认输出目录仍存在后重试，或在任务详情里打开。'))
               }}
             >
               <FolderOpen className="size-4" />

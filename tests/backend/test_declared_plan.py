@@ -208,7 +208,7 @@ def test_pending_validation_defers_actual_bound_checks():
 
 @pytest.mark.parametrize("rows,needle", [
     ([row("不存在02")], "不存在02"),
-    ([row(spec="1-1"), row(spec="2-3")], "dup_file_no"),
+    ([row(spec="1-1"), row(spec="2-3")], "文件级档号重复"),
 ])
 def test_submit_repeats_binding_and_structure_validation(tmp_path, monkeypatch, rows, needle):
     folder = tmp_path / "目录01"

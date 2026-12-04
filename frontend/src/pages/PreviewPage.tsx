@@ -194,7 +194,7 @@ export function PreviewPane({ taskId, file, page, onPageChange, pageCount: pageC
 
         <div className="ml-auto flex shrink-0 items-center gap-1">
           {loading && <LoaderCircle className="text-muted-foreground size-4 animate-spin" />}
-          <Button size="xs" variant="ghost" onClick={() => api.openFolder(taskId).catch(() => toast.error('打开文件夹失败'))}>
+          <Button size="xs" variant="ghost" onClick={() => api.openFolder(taskId).catch(() => toast.error('没有打开输出文件夹：请确认输出目录仍存在后重试。'))}>
             <FolderOpen className="size-4" />
             打开文件夹
           </Button>
@@ -239,7 +239,7 @@ export function PreviewPane({ taskId, file, page, onPageChange, pageCount: pageC
               variant="outline"
               title="在资源管理器里打开本任务的输出文件夹"
               onClick={() =>
-                api.openFolder(taskId).catch(() => toast.error('打开输出文件夹失败'))
+                api.openFolder(taskId).catch(() => toast.error('没有打开输出文件夹：请确认输出目录仍存在后重试。'))
               }
             >
               <FolderOpen className="size-4" />

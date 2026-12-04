@@ -77,8 +77,9 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
         status_code=500,
         content={
             "detail": (
-                f"程序处理失败：{type(exc).__name__}。"
-                f"请把 logs\\app.log 发给技术支持（错误编号 {error_id}）"
+                "程序处理失败：本次操作没有完成。"
+                "请重试；若反复出现，请把 logs\\app.log 发给技术支持"
+                f"（错误编号 {error_id}）。"
             ),
             "error_id": error_id,
         },

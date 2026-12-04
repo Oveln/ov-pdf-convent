@@ -113,7 +113,8 @@ def test_find_output_unknown_name_404(inject):
     t.files = [FileState(name="a", outputs=[{"name": "a.pdf", "path": "p1", "kind": "pdf"}])]
     with pytest.raises(HTTPException) as ei:
         routes._find_output("f3", "zzz.pdf")
-    assert ei.value.status_code == 404 and "未找到输出" in ei.value.detail
+    assert ei.value.status_code == 404 and "没有这个输出文件" in ei.value.detail
+    assert "zzz.pdf" in ei.value.detail and "请" in ei.value.detail
 
 
 def test_find_output_unknown_task_404():

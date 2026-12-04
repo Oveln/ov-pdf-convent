@@ -30,6 +30,9 @@ COLUMNS: tuple[tuple[str, str, int, str], ...] = (
     ("size", "大小(KB)", 11, "center"),
     ("status", "状态", 9, "center"),
     ("outputs", "输出文件", 34, "left"),
+    # 失败件直接在清单里给出原因与下一步（省得用户回软件里逐行找）
+    ("error", "失败原因", 40, "left"),
+    ("hint", "处理建议", 34, "left"),
 )
 
 _HEADER_FILL = PatternFill("solid", fgColor="EEF1F5")
@@ -164,6 +167,8 @@ def write_files_xlsx(
             "size": _kb(item.get("size")),
             "status": _as_text(item.get("status")),
             "outputs": _outputs_text(item.get("outputs")),
+            "error": _as_text(item.get("error")),
+            "hint": _as_text(item.get("hint")),
         }
         for col, (key, _header, _width, align) in enumerate(COLUMNS, start=1):
             _put(ws, r, col, values[key], align=align)
@@ -181,6 +186,8 @@ def write_files_xlsx(
         "size": total_kb,
         "status": "",
         "outputs": "",
+        "error": "",
+        "hint": "",
     }
     for col, (key, _header, _width, align) in enumerate(COLUMNS, start=1):
         _put(ws, total_r, col, total_values[key], align=align, bold=True)
@@ -263,7 +270,8 @@ def write_volume_failures_xlsx(
             "actual": actual if actual is not None else _EMPTY,
             "items": len(affected),
             "files": "、".join(files),
-            "advice": _VOLUME_KIND_ADVICE.get(str(item.get("kind") or ""), "查看任务日志定位原因后重做该卷"),
+            "advice": (_as_text(item.get("hint"))
+                       or _VOLUME_KIND_ADVICE.get(str(item.get("kind") or ""), "查看任务日志定位原因后重做该卷")),
         }
         for col, (key, _header, _width, align) in enumerate(FAILURE_COLUMNS, start=1):
             _put(ws, r, col, values[key], align=align)

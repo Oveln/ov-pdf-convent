@@ -104,7 +104,10 @@ def create_engine(name: str | None = None) -> Engine:
     for e in errors:
         log.warning("引擎包加载失败：%s", e)
     if not packs:
-        raise EngineUnavailable("找不到任何引擎包（连 builtin-cpu 都没有）")
+        raise EngineUnavailable(
+            "找不到任何引擎包（连内置 CPU 引擎都没有）：本次没有开始识别。"
+            "请重新安装软件以恢复内置引擎包。"
+        )
 
     try:
         pack, reason = resolve(wanted, packs, facts)
@@ -117,7 +120,10 @@ def create_engine(name: str | None = None) -> Engine:
         failure = str(exc)
     except Exception as exc:  # noqa: BLE001 - 任何加载期异常都要能回退
         if strict:
-            raise EngineUnavailable(f"{type(exc).__name__}: {exc}") from exc
+            raise EngineUnavailable(
+                f"引擎加载出错（{type(exc).__name__}: {exc}）：本次没有开始识别。"
+                f"请重新选择引擎后重试；反复出错请重新安装软件。"
+            ) from exc
         log.warning("引擎装配异常（%s: %s），回退 %s", type(exc).__name__, exc, BUILTIN_ID)
         failure = f"{type(exc).__name__}: {exc}"
 
@@ -126,7 +132,10 @@ def create_engine(name: str | None = None) -> Engine:
             eng = _instantiate(p)
             eng.note = f"回退：{failure}"
             return eng
-    raise EngineUnavailable(f"回退失败：{failure}")
+    raise EngineUnavailable(
+        f"所有引擎都启动失败（最近一次：{failure}）：本次没有开始识别。"
+        f"请重新安装引擎包后重试。"
+    )
 
 
 def get_engine(name: str | None = None) -> Engine:

@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { api } from '@/lib/api'
+import { friendlyError } from '@/lib/errors'
 import type { EngineDescribe, EngineInstallStatus, EngineMirrorRow } from '@/lib/engineTypes'
 
 const PROVIDER_LABEL: Record<string, string> = {
@@ -99,13 +100,15 @@ export function EnginePanel({
           await refresh()
         } else if (status.state === 'failed') {
           stopPolling()
-          toast.error(packId + ' 安装失败', { description: status.error ?? status.msg })
+          toast.error(`引擎包 ${packId}：安装失败，引擎没有更换。`, { description: status.error ?? status.msg })
           setBusy('')
         }
       } catch (e) {
         stopPolling()
         setBusy('')
-        toast.error('安装进度查询失败', { description: e instanceof Error ? e.message : String(e) })
+        toast.error('安装进度：查询没有完成，本次显示的可能不是最新状态。', {
+          description: friendlyError(e),
+        })
       }
     }
     timer.current = window.setInterval(tick, 900)
@@ -122,7 +125,7 @@ export function EnginePanel({
       pollJob(result.job_id, packId)
     } catch (e) {
       setBusy('')
-      toast.error('启动安装失败', { description: e instanceof Error ? e.message : String(e) })
+      toast.error(`引擎包 ${packId}：安装没有开始。`, { description: friendlyError(e) })
     }
   }
 
@@ -142,10 +145,10 @@ export function EnginePanel({
       onSaveErrorChange?.(false)
       toast.success('配置已应用，下一个任务生效')
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e)
+      const message = friendlyError(e)
       setSaveError(message)
       onSaveErrorChange?.(true)
-      toast.error('保存失败', { description: e instanceof Error ? e.message : String(e) })
+      toast.error(`引擎设置：保存失败，仍按原来的设置运行。${friendlyError(e)}`)
     } finally {
       mutating.current = false
       setBusy('')
@@ -159,7 +162,9 @@ export function EnginePanel({
       const result = await api.engineMirrors()
       setMirrors(result.mirrors)
     } catch (e) {
-      toast.error('镜像探测失败', { description: e instanceof Error ? e.message : String(e) })
+      toast.error('镜像状态：探测没有完成，本次没有更新镜像列表。', {
+        description: friendlyError(e),
+      })
     } finally {
       setBusy('')
     }

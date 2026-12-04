@@ -86,7 +86,10 @@ def _write_pages(
                 except Exception:
                     continue  # 单行失败不影响整页
         if doc.page_count == 0:
-            raise ValueError("没有可写入的页：页流为空或已取消")
+            raise ValueError(
+                f"没有可写入的页（页流为空或任务已取消）：本次没有生成双层 PDF。"
+                f"请重新选择页范围后重试。"
+            )
         # 存到带 nonce 的 .part 临时文件再原子替换：并发同目标不互搬临时文件（AUD-06）
         if meta:
             doc.set_metadata(meta)
@@ -158,7 +161,8 @@ def build_searchable_pdf(
     rots = list(rotations or [])
     if len(page_lines) != len(frames):
         raise ValueError(
-            f"页数与识别结果不一致：{len(frames)} 页图像 vs {len(page_lines)} 页文本层"
+            f"页数与识别结果不一致（{len(frames)} 页图像对 {len(page_lines)} 页文本层）："
+            f"本次没有生成双层 PDF。请重新扫描并重跑本卷。"
         )
 
     def it() -> Iterator[tuple[Image.Image, list[Line], int]]:

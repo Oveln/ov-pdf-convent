@@ -8,6 +8,8 @@ export interface FileState {
   outputs: string[]
   stage_ms: Record<string, number>
   error: string
+  /** 第二步建议（后端可选字段）：有就显示成第二行小字 */
+  hint?: string
 }
 
 /** 分件合并任务的统计摘要 */
@@ -30,6 +32,8 @@ export interface VolumeFailure {
   stage: string
   affected_item_ids: string[]
   files?: string[]
+  /** 第二步建议（后端可选字段）：有就显示成第二行小字 */
+  hint?: string
 }
 
 export interface StorageProfile {
@@ -61,6 +65,8 @@ export interface TaskSummary {
   readers?: ReaderInfo
   volume_failure_count?: number
   volume_failures?: VolumeFailure[]
+  /** 下一步建议（后端可选字段）：有就显示成第二行小字 */
+  hint?: string
 }
 
 /** WS `file_update` 增量事件：只带一件的状态，前端按行合并进已有 TaskSummary */
@@ -73,6 +79,7 @@ export interface FileUpdateEvent {
   outputs: string[]
   stage_ms: Record<string, number>
   error: string
+  hint?: string
 }
 
 export interface MetricsSnap {

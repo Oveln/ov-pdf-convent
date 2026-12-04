@@ -41,30 +41,48 @@ class RemoteEngine:
         kind, payload = self._recv()
         if kind != "ready":
             self.close()
-            raise RemoteEngineError(f"{pack.id} 启动失败：{payload}")
+            raise RemoteEngineError(
+                f"识别引擎 {pack.id} 启动失败：{payload}；本次没有识别任何页。"
+                f"请在引擎页重新安装该引擎包后重试。"
+            )
         self.name = str(payload.get("name") or pack.id)
         self.device = str(payload.get("device") or "?")
 
     # ---------------- 传输 ----------------
     def _recv(self):
         if not self._conn.poll(self._timeout):
-            raise RemoteEngineError(f"{self.pack.id} 子进程 {self._timeout}s 无响应")
+            raise RemoteEngineError(
+                f"识别引擎 {self.pack.id} 的子进程 {self._timeout} 秒无响应：本次这一页没有识别结果。"
+                f"请重试；反复无响应请换一个引擎或重新安装引擎包。"
+            )
         try:
             return self._conn.recv()
         except EOFError as exc:
-            raise RemoteEngineError(f"{self.pack.id} 子进程已退出") from exc
+            raise RemoteEngineError(
+                f"识别引擎 {self.pack.id} 的子进程已退出：本次没有拿到识别结果。"
+                f"请在引擎页重新启动引擎后重试。"
+            ) from exc
 
     def _call(self, msg: dict, expect: str):
         with self._io_lock:
             try:
                 self._conn.send(msg)
             except (BrokenPipeError, OSError) as exc:
-                raise RemoteEngineError(f"{self.pack.id} 通道已断：{exc}") from exc
+                raise RemoteEngineError(
+                    f"识别引擎 {self.pack.id} 的通道已断开：本次识别已停止。"
+                    f"请在引擎页重新启动引擎后重试（技术信息：{exc}）。"
+                ) from exc
             kind, payload = self._recv()
         if kind == "error":
-            raise RemoteEngineError(f"{self.pack.id}: {payload}")
+            raise RemoteEngineError(
+                f"识别引擎 {self.pack.id} 返回错误：{payload}；本次这一页没有识别结果。"
+                f"请查看任务日志中的详细信息后重试。"
+            )
         if kind != expect:
-            raise RemoteEngineError(f"{self.pack.id}: 期望 {expect}，收到 {kind}")
+            raise RemoteEngineError(
+                f"识别引擎 {self.pack.id} 返回了无法识别的数据（期望 {expect}，收到 {kind}）："
+                f"本次这一页没有识别结果。请重新安装引擎包后重试。"
+            )
         return payload
 
     # ---------------- 引擎协议 ----------------
