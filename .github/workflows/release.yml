@@ -30,6 +30,8 @@ jobs:
           version: '0.9.x'
       - run: uv sync --project backend --group dev
       - run: pnpm install --frozen-lockfile
+      - name: Install frontend dependencies
+        run: pnpm --dir frontend install --no-frozen-lockfile
       - run: pnpm electron:dist
       - uses: actions/upload-artifact@v4
         with:
