@@ -24,7 +24,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.release_tag) || github.ref }}
+      - name: Validate release tag version
+        shell: bash
+        run: |
+          test "${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}" = "v$(python -c "from pathlib import Path; import re; print(re.search(r'APP_VERSION = \"([^\"]+)', Path('backend/app/version.py').read_text()).group(1))")"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
