@@ -8,6 +8,7 @@ try {
   await run(python, ['-m', 'PyInstaller', '--noconfirm', '--distpath', path.join(root, 'build/electron-sidecar'), '--workpath', path.join(root, 'build/electron-pyinstaller'), path.join(root, 'desktop/backend-server.spec')], { env: { ...process.env, OV_DATA_DIR: path.join(root, 'build/electron-build-data'), OV_OUTPUT_DIR: path.join(root, 'build/electron-build-data/outputs') } })
   if (mode !== 'sidecar') {
     const args = [path.join(root, 'node_modules/electron-builder/out/cli/cli.js'), '--config', path.join(root, 'electron-builder.config.cjs')]
+    args.push('--publish', 'never')
     if (mode === 'pack') args.push('--dir')
     await run(process.execPath, args)
   }
