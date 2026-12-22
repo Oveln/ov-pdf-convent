@@ -1466,6 +1466,17 @@ export function SplitPage({
         summary={mode === 'direct' ? '按末层目录合并为独立文件' : '按分件表的页号范围合并'}
         actions={
           <>
+            <label className="flex h-8 items-center gap-1 rounded-[4px] border bg-background px-2 text-[12px]" title="产物格式">
+              <span className="text-muted-foreground">输出格式</span>
+              <select className="h-6 max-w-40 bg-transparent text-[12px] outline-none" value={opt.output_format} onChange={(e) => {
+                const v = e.target.value
+                if (v === 'searchable' || v === 'pdf' || v === 'tif') setOpt((o) => ({ ...o, output_format: v }))
+              }} aria-label="输出格式">
+                <option value="searchable">双层PDF（可搜索）</option>
+                <option value="pdf">普通PDF（仅图像）</option>
+                <option value="tif">多页TIFF</option>
+              </select>
+            </label>
             {mode === 'split' && (
               <Button
                 size="sm"
@@ -1724,7 +1735,7 @@ export function SplitPage({
               核对输出
             </Button>
           )}
-          {finished && (
+          {finished && task?.status !== 'cancelled' && (
             /* 完成态：主按钮原位变「打开本批输出」 */
             <Button
               size="sm"

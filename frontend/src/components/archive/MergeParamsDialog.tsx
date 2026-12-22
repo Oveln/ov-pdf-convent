@@ -16,7 +16,6 @@ import {
   sameNamePatch,
 } from '@/lib/orientation'
 import type { MergeOptions, SheetColumns } from '@/lib/types'
-import { OUTPUT_FORMAT_LABELS } from '@/lib/types'
 import { Button } from '@/components/ui/button'
 
 /** 分件页/直接合并页的合并参数对话框承载的全部选项（设计 §3.6）：
@@ -39,16 +38,6 @@ interface Props {
   onApply: (opt: MergeOptions, extra: SplitExtra) => void
   onClose: () => void
 }
-
-const FORMAT_TITLE =
-  '产物格式：双层PDF = 图像层 + 不可见文本层（可搜索，做 OCR）；普通PDF / 多页TIF 不做 OCR，速度快，没有文本层'
-
-// base-ui 的 Select.Value 靠 items 才能把值解析成标签（否则直接显示 searchable/tif 这种原始值）
-const FORMAT_ITEMS = [
-  { value: 'searchable', label: OUTPUT_FORMAT_LABELS.searchable },
-  { value: 'pdf', label: OUTPUT_FORMAT_LABELS.pdf },
-  { value: 'tif', label: OUTPUT_FORMAT_LABELS.tif },
-]
 
 const LAYOUT_ITEMS: { value: SplitExtra['layout']; label: string }[] = [
   { value: 'by_volume', label: '按案卷分目录' },
@@ -154,32 +143,9 @@ export function MergeParamsDialog({ opt, extra, mode, onApply, onClose }: Props)
       }
     >
       <Group title="输出">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <label className="flex items-center gap-1.5" title={FORMAT_TITLE}>
-            <span className="text-muted-foreground text-[11px]">输出格式</span>
-            <Select
-              items={FORMAT_ITEMS}
-              value={draft.output_format}
-              onValueChange={(v) => {
-                if (v === 'searchable' || v === 'pdf' || v === 'tif') patch({ output_format: v })
-              }}
-            >
-              <SelectTrigger size="sm" className="h-6 w-40 text-[11px]" title={FORMAT_TITLE}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {FORMAT_ITEMS.map((it) => (
-                  <SelectItem key={it.value} value={it.value}>
-                    {it.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </label>
-          <span className="text-muted-foreground text-[11px]" title="在设置页修改默认值，本批沿用">
-            本批沿用设置页默认：{draft.dpi} DPI · JPEG 质量 {draft.jpeg_quality}
-          </span>
-        </div>
+        <span className="text-muted-foreground text-[11px]" title="在设置页修改默认值，本批沿用">
+          本批沿用设置页默认：{draft.dpi} DPI · JPEG 质量 {draft.jpeg_quality}
+        </span>
       </Group>
 
       {direct && (

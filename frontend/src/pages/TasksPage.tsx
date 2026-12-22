@@ -122,7 +122,7 @@ export function TasksPage({
     () => (selectedId ? (tasks.find((t) => t.id === selectedId) ?? null) : null),
     [tasks, selectedId],
   )
-  const selectedHasOutput = selected ? hasOutput(selected) : false
+  const selectedHasOutput = selected ? selected.status !== 'cancelled' && hasOutput(selected) : false
 
   const chips: ChipItem<FilterKey>[] = [
     { key: 'all', label: '全部', count: tasks.length },
