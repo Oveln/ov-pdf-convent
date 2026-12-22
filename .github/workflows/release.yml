@@ -28,7 +28,7 @@ jobs:
       - name: Validate release tag version
         shell: bash
         run: |
-          test "${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}" = "v$(python -c "from pathlib import Path; import re; print(re.search(r'APP_VERSION = \"([^\"]+)', Path('backend/app/version.py').read_text()).group(1))")"
+          test "${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}" = "v$(python -c "from pathlib import Path; import re; print(re.search(r'APP_VERSION = \"([^\"]+)', Path('backend/app/version.py').read_text(encoding='utf-8')).group(1))")"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -64,3 +64,4 @@ jobs:
         with:
           generate_release_notes: true
           files: release-assets/**
+
