@@ -52,7 +52,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: ${{ always() }}
+    if: ${{ always() && needs.build.result != 'cancelled' }}
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -66,9 +66,3 @@ jobs:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}
           generate_release_notes: true
           files: release-assets/**
-
-
-
-
-
-
