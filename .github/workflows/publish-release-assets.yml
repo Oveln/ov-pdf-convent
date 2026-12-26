@@ -5,7 +5,7 @@ on:
       release_tag:
         description: Release tag
         required: true
-        default: v1.8.2
+        default: v1.9.0
       source_run_id:
         description: Actions run ID containing platform artifacts
         required: true

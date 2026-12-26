@@ -9,7 +9,7 @@ on:
       release_tag:
         description: Existing tag to build
         required: true
-        default: v1.8.2
+        default: v1.9.0
 
 permissions:
   contents: write
@@ -48,11 +48,17 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.os }}
-          path: build/electron-dist/*
+          path: |
+            build/electron-dist/*.AppImage
+            build/electron-dist/*.snap
+            build/electron-dist/*.dmg
+            build/electron-dist/*.zip
+            build/electron-dist/*.exe
+            build/electron-dist/*.blockmap
+            build/electron-dist/latest*.yml
           if-no-files-found: error
 
   publish:
-    if: ${{ always() && needs.build.result != 'cancelled' }}
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -61,8 +67,20 @@ jobs:
           path: release-assets
           pattern: desktop-*
           merge-multiple: true
+      - name: Verify installer set before publication
+        working-directory: release-assets
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          for pattern in ('*.AppImage', '*.snap', '*.dmg', '*.zip', '*Setup*.exe',
+                          '*portable*.exe', '*.exe.blockmap', 'latest.yml', 'latest-mac.yml', 'latest-linux.yml'):
+              matches = list(Path('.').glob(pattern))
+              if len(matches) != 1 or not matches[0].stat().st_size:
+                  raise SystemExit(f'Expected one nonempty {pattern}, got {matches}')
+          PY
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}
           generate_release_notes: true
-          files: release-assets/**
+          fail_on_unmatched_files: true
+          files: release-assets/*
