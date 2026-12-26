@@ -128,6 +128,9 @@ class Scan:
         except Exception as exc:
             self.error = str(exc)
             self.state = "cancelled" if self.stop.is_set() else "error"
+            # A partial database is never readable. Keep only the terminal
+            # diagnostics in the registry, even when SQLite ran out of space.
+            self.temp.cleanup()
 
     def _flush(self, db, batch):
         self.max_batch = max(self.max_batch, len(batch))
@@ -234,7 +237,9 @@ def write_list(path, rows, cancelled, title="页流清单"):
 def start(root: Path):
     with _lock:
         if len(_scans) >= 4:
-            old = next((k for k, v in _scans.items() if v.state not in ("scanning", "sorting")), None)
+            old = next((k for k, v in _scans.items() if v.state in ("cancelled", "error")), None)
+            if old is None:
+                old = next((k for k, v in _scans.items() if v.state not in ("scanning", "sorting")), None)
             if not old:
                 raise ValueError("已有四个扫描正在进行，请先取消一个扫描。")
             # An executing task holds its own reference until completion.

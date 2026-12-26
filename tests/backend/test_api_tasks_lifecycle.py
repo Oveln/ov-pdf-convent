@@ -83,7 +83,7 @@ def test_create_task_source_folder_is_file_is_client_error(api, live, sample_png
 
 def test_preview_rejects_unknown_target(api, live):
     r = api.post(f"{live}/api/tasks/preview", json={"target": ""}, timeout=10)
-    assert r.status_code == 400 and "未知 target" in r.json()["detail"]
+    assert r.status_code == 400 and "转换方向无法识别" in r.json()["detail"]
 
 
 def test_preview_rejects_non_object_options(api, live, archive_dir):

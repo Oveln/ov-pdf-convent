@@ -96,6 +96,58 @@ def test_real_scan_and_merge(tmp_path, monkeypatch, isolated):
     assert stale.status == "error" and not list((tmp_path / "changed").glob("*.pdf"))
 
 
+def test_retry_flattened_duplicates_after_cancel(tmp_path, monkeypatch, isolated):
+    root = tmp_path / "source"
+    for parent in ("A", "B"):
+        folder = root / parent / "same"
+        folder.mkdir(parents=True)
+        Image.new("RGB", (64, 64), "red").save(folder / "1.png")
+    scan = ix.start(root)
+    assert wait_scan(scan.page())["complete"]
+    out = tmp_path / "out"
+    form = fields(scan, out)
+    form["options"] = json.dumps({**json.loads(form["options"]), "keep_structure": False})
+    first = isolated.tasks[post_create_task(form)["task_id"]]
+    merge = isolated._direct_merge_group
+
+    def cancel_after_one(*args):
+        result = merge(*args)
+        isolated.cancel(first.id)
+        return result
+
+    monkeypatch.setattr(isolated, "_direct_merge_group", cancel_after_one)
+    isolated._run_task(first)
+    assert first.status == "cancelled" and first.archive["items"] == 1
+    assert (out / "same.pdf").exists() and not (out / "same_2.pdf").exists()
+    monkeypatch.setattr(isolated, "_direct_merge_group", merge)
+    for skipped in (1, 2):
+        retry = isolated.tasks[post_create_task(form)["task_id"]]
+        isolated._run_task(retry)
+        assert retry.status == "done" and retry.archive["skipped"] == skipped
+        assert retry.archive["items"] == 2 - skipped
+        assert sorted(p.name for p in out.glob("*.pdf")) == ["same.pdf", "same_2.pdf"]
+
+
+def test_scan_error_cleanup_and_live_task_after_eviction(tmp_path, isolated):
+    bad = tmp_path / "bad.pdf"
+    bad.write_bytes(b"invalid")
+    scan = ix.Scan(tmp_path)
+    scan.build()
+    assert scan.state == "error" and not scan.path.exists()
+    bad.unlink()
+    Image.new("RGB", (64, 64)).save(tmp_path / "real.png")
+    index = ix.start(tmp_path)
+    assert wait_scan(index.page())["complete"]
+    job = isolated.tasks[post_create_task(fields(index, tmp_path / "out"))["task_id"]]
+    for _ in range(4):
+        assert wait_scan(ix.start(tmp_path).page())["complete"]
+    with pytest.raises(HTTPException) as exc:
+        routes.index_page(index.id)
+    assert exc.value.status_code == 404
+    isolated._run_task(job)
+    assert job.status == "done" and job.scan_index is None
+
+
 def test_cancel_retry_truncate_and_limit(tmp_path, monkeypatch, isolated):
     started = threading.Event()
 

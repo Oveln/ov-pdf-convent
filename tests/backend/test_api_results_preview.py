@@ -33,7 +33,8 @@ def test_download_unknown_name_404(api, live, run_task, make_src, tmp_path, samp
     detail = run_task("image2pdf", make_src(("a.png", sample_png)),
                       _no_ocr_options(tmp_path / "out"))
     r = api.get(f"{live}/api/results/{detail['id']}/nope.pdf", timeout=20)
-    assert r.status_code == 404 and "未找到输出" in r.json()["detail"]
+    assert r.status_code == 404 and "没有这个输出文件" in r.json()["detail"]
+    assert "nope.pdf" in r.json()["detail"]
 
 
 def test_download_all_zip(api, live, run_task, make_src, tmp_path, sample_png, sample_png2):
@@ -121,7 +122,7 @@ def test_preview_zip_output_rejected(api, live, run_task, make_src, tmp_path, sa
     assert name.endswith(".zip")
     r = api.get(f"{live}/api/preview/{detail['id']}", params={"file": name}, timeout=30)
     assert r.status_code == 400
-    assert "不支持预览" in r.json()["detail"]
+    assert "不支持在软件内预览" in r.json()["detail"] and "zip" in r.json()["detail"]
 
 
 def test_preview_split_merge_tif_output_supported(api, live, run_task, make_src, tmp_path,

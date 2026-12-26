@@ -2372,6 +2372,7 @@ class Pipeline:
         stats = t.archive = dict(volumes=index.groups, items=0, pages=0, skipped=0, rotated=0)
         claimed: set[str] = set()
         written: set[str] = set()
+        next_suffix: dict[str, int] = {}
         errors = 0
         last = 0.0
         dpi = int(opts.get("dpi", settings.DEFAULT_DPI))
@@ -2393,8 +2394,20 @@ class Pipeline:
                                            counts={str(path): pages})[0]
                 target = group["out_path"]
                 overwrite = opts.get("overwrite", False)
-                if (target.exists() and opts.get("skip_existing", True) and not overwrite
-                        and not _path_taken(claimed, target)):
+                # Assign stable names even for skipped outputs. Otherwise a retry
+                # after producing A/foo.pdf can silently skip B/foo_2.pdf too.
+                base = str(target).lower()
+                ordinal = next_suffix.get(base, 1)
+                original = target
+                while True:
+                    if ordinal > 1:
+                        target = original.with_name(f"{original.stem}_{ordinal}{original.suffix}")
+                    ordinal += 1
+                    if not _path_taken(claimed, target):
+                        break
+                next_suffix[base] = ordinal
+                if target.exists() and opts.get("skip_existing", True) and not overwrite:
+                    _claim_path(claimed, target)
                     stats["skipped"] += 1
                 else:
                     target = self._reserve_output(t, target, claimed, allow_existing=overwrite)
@@ -2403,10 +2416,10 @@ class Pipeline:
                     job = dict(idx=i, n=index.groups, g=group, fs=fs, target=target, count=n,
                                stream=stream, progress=progress, offset=progress.pages_done)
                     result = self._direct_merge_group(t, job, dpi, quality, ocr, ext)
-                    progress.pages_done = job["offset"]
                     if result["status"] == "cancelled":
                         progress.status = "cancelled"
                         return
+                    progress.pages_done = job["offset"]
                     if result["status"] == "done":
                         stats["items"] += 1
                         stats["pages"] += result["pages"]
@@ -2415,7 +2428,7 @@ class Pipeline:
                         errors += 1
                         progress.error = progress.error or fs.error
                 progress.pages_done += pages
-                if opts.get("export_meta"):
+                if opts.get("export_meta") and not t.cancelled:
                     meta = target.parent / "_元数据.xlsx"
                     if str(meta).lower() in written:
                         meta = target.parent / f"_{target.stem}_元数据.xlsx"
@@ -2426,7 +2439,7 @@ class Pipeline:
                 if time.monotonic() - last >= 0.5:
                     last = time.monotonic()
                     bus.publish("file_update", _file_evt(t, progress))
-        progress.status = "error" if errors else "done"
+        progress.status = "cancelled" if t.cancelled else ("error" if errors else "done")
         if errors:
             t.error = f"{errors} 个目录合并失败：{progress.error}"
 

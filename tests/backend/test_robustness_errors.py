@@ -128,7 +128,7 @@ def _bad_src(tmp_path: Path, files: dict[str, bytes]) -> Path:
     [
         ("zero.png", b"", "图片"),
         ("fake.png", b"this is not an image", "图片"),
-        ("fake.pdf", b"this is not a pdf", "图片"),
+        ("fake.pdf", b"this is not a pdf", "已隔离"),
     ],
 )
 def test_corrupt_input_task_error_chinese(api, live, tmp_path, name, content, hint):
@@ -140,6 +140,12 @@ def test_corrupt_input_task_error_chinese(api, live, tmp_path, name, content, hi
          "options": json.dumps({"output_format": "pdf", "auto_rotate": False,
                                 "output_dir": str(tmp_path / "out_bad")})},
     )
+    if name.endswith(".pdf"):
+        # Multi-page sources must pass page counting before task registration.
+        assert r.status_code == 400 and "task_id" not in r.json()
+        assert hint in r.json()["detail"] and name in r.json()["detail"]
+        assert _queue_depth(api, live) == before
+        return
     assert r.status_code == 200, r.text[:300]
     tid = r.json()["task_id"]
     try:
