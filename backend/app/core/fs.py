@@ -28,6 +28,10 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".pdf"}
 #: 单次扫描文件数上限：防止误选 C:\ 把整盘塞进页流
 MAX_FILES = 20000
 
+
+class NeedsIndex(Exception):
+    """Switch to streaming before the directory cache grows beyond the budget."""
+
 #: 需要打开文件才能数页的后缀（与 :func:`archive.page_count` 的分支一致）；其余后缀恒 1 页
 _PAGE_EXTS = frozenset({".pdf", ".tif", ".tiff"})
 
@@ -138,7 +142,24 @@ def _scandir_entries(
     """
     try:
         with os.scandir(dirpath) as it:
-            return list(it)
+            if diagnostics is None or "budget" not in diagnostics:
+                return list(it)
+            entries = []
+            for entry in it:
+                # Directory entries are not source files. Keep a separate cap
+                # for very wide trees and discard unsupported names immediately.
+                if entry.is_dir(follow_symlinks=False):
+                    budget = "dir_budget"
+                elif (_skip_name(entry.name) or _suffix(entry.name) not in IMAGE_EXTS
+                      or not entry.is_file()):
+                    continue
+                else:
+                    budget = "budget"
+                if diagnostics[budget] <= 0:
+                    raise NeedsIndex
+                diagnostics[budget] -= 1
+                entries.append(entry)
+            return entries
     except OSError as exc:
         if strict:
             raise
@@ -268,6 +289,7 @@ def scan_folder(
     progress: Callable[[int, int], None] | None = None,
     defer_pages: bool = False,
     page_policy: str = "legacy",
+    index_large: bool = False,
 ) -> dict:
     """扫描目录 → 页流描述（见契约 §3.1）。
 
@@ -301,6 +323,9 @@ def scan_folder(
     if page_policy not in ("legacy", "volume_lazy"):
         raise ValueError("未知页数策略")
     diagnostics = {"skipped_dirs": []}
+    if index_large and recursive:
+        diagnostics["budget"] = MAX_FILES
+        diagnostics["dir_budget"] = MAX_FILES
     found = _walk_entries(root, recursive, progress, diagnostics)
     truncated = len(found) > MAX_FILES
     found = found[:MAX_FILES]

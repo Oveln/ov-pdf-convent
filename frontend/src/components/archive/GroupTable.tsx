@@ -11,10 +11,11 @@ interface Props {
   busy: boolean
   /** 只渲染了部分行时的未显示条数（上万行时 DOM 会卡死，见 task-4） */
   hiddenCount?: number
+  offset?: number
 }
 
 /** 合并清单：序号 | 档号 | 页号 | 状态 | 图像文件路径 */
-export function GroupTable({ rows, empty, busy, hiddenCount }: Props) {
+export function GroupTable({ rows, empty, busy, hiddenCount, offset = 0 }: Props) {
   return (
     <div className="dt-wrap">
       <table className="dt">
@@ -44,7 +45,7 @@ export function GroupTable({ rows, empty, busy, hiddenCount }: Props) {
           )}
           {rows.map((r, i) => (
             <tr key={r.key} data-state={r.status === 'error' ? 'error' : undefined}>
-              <td className="text-muted-foreground num">{i + 1}</td>
+              <td className="text-muted-foreground num">{offset + i + 1}</td>
               <td className="font-medium" title={r.code}>
                 {r.code || '—'}
               </td>

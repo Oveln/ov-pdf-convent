@@ -11,6 +11,7 @@ import traceback
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
@@ -18,6 +19,7 @@ from typing import Mapping
 from . import settings
 from .bus import bus
 from .core import orient
+from .core.scan_index import Scan
 from .core import raster
 from .core import readers as frame_readers
 from .core import render as pdfrender
@@ -945,6 +947,7 @@ class Task:
     storage: dict = field(default_factory=dict)  # 介质画像 {kind,seek_penalty,source}
     readers: dict = field(default_factory=dict)  # {mode:"single"|"parallel",concurrency:N}
     claimed: list = field(default_factory=list)  # 跨任务预占的输出路径（AUD-06 同目标）
+    scan_index: Scan | None = None
 
     def summary(self, include_failures: bool = False) -> dict:
         return {
@@ -1128,6 +1131,7 @@ class Pipeline:
         source_folder: str = "",
         fingerprint: str = "",
         file_meta: dict[str, dict] | None = None,
+        scan_index: Scan | None = None,
     ) -> Task:
         """建任务。``saved`` 是 ``(任务内文件名, 绝对路径)``；路径式输入不会复制文件。
 
@@ -1151,6 +1155,10 @@ class Pipeline:
                      fingerprint=fingerprint, out_root=str(settings.get_output_dir()))
             root = Path(source_folder) if source_folder else None
             meta = file_meta or {}
+            if scan_index is not None:
+                t.scan_index = scan_index
+                t.files.append(FileState(name=f"直接合并（{scan_index.groups} 个目录）",
+                                         pages=scan_index.pages))
             for name, p in saved:
                 t.paths[name] = str(p)
                 m = meta.get(name) or {}
@@ -1165,7 +1173,7 @@ class Pipeline:
             self.tasks[tid] = t
             self._order.append(tid)
             metrics.queue_depth += 1
-            _log(t, "info", f"任务创建 target={target}，输入 {len(saved)} 个文件"
+            _log(t, "info", f"任务创建 target={target}，输入 {scan_index.count if scan_index else len(saved)} 个文件"
                             + (f"，源目录 {source_folder}" if source_folder else ""))
             bus.publish("task_update", t.summary())
             fut = self.orch.submit(self._run_task, t)
@@ -1287,6 +1295,11 @@ class Pipeline:
             # 结果口径：有产出（完成/跳过）才可能 partial；一件都没成即 failed。
             # 取消仍由 status 表达，result 只回答「产出了多少」。
             produced = any(f.status in _SKIP_OK for f in t.files)
+            if t.scan_index is not None:
+                produced = produced or bool((t.archive or {}).get("items"))
+                if t.status in ("error", "cancelled"):
+                    t.files[0].status = t.status
+                    t.files[0].error = t.error or t.files[0].error
             if t.status == "done" and not t.volume_failures:
                 t.result = "success"
             elif produced:
@@ -1306,6 +1319,7 @@ class Pipeline:
         if t.finished:
             return
         t.finished = time.time()
+        t.scan_index = None
         # 任务收尾即释放识别框缓存：批量路径已改为落盘 sidecar，
         # 这里兜底清掉 image2pdf / merged 等仍留在内存里的框（任务结束后无人再读）
         t.boxes.clear()
@@ -1394,7 +1408,8 @@ class Pipeline:
                 else:
                     seen[key] = 1
                     t.stems[f.name] = s
-        _log(t, "info", f"开始处理：{len(t.files)} 个输入文件，输出目录 {out_dir}")
+        count = t.scan_index.count if t.scan_index else len(t.files)
+        _log(t, "info", f"开始处理：{count} 个输入文件，输出目录 {out_dir}")
         bus.publish("task_update", t.summary())
         if t.target == "split_merge":
             # C 阶段默认按卷惰性执行；显式关闭开关或未走声明规划时回退 B 阶段全库页流
@@ -1403,7 +1418,10 @@ class Pipeline:
             else:
                 self._run_split_merge(t, out_dir)
         elif t.target == "direct_merge":
-            self._run_direct_merge(t, out_dir)
+            if t.scan_index is not None:
+                self._run_indexed_direct(t, out_dir, t.scan_index)
+            else:
+                self._run_direct_merge(t, out_dir)
         elif t.target == "image2pdf" and t.options.get("merge"):
             self._run_merged(t)
         else:
@@ -2343,6 +2361,75 @@ class Pipeline:
         return res
 
     # ---------- 直接合并 ----------
+    def _run_indexed_direct(self, t: Task, out_dir: Path, index: Scan) -> None:
+        """One summary, one active group and one open source at a time."""
+        from .core.scan_index import IndexedStream, write_list
+
+        opts = t.options
+        _, ocr, ext = _output_format(opts)
+        progress = t.files[0]
+        progress.status = "running"
+        stats = t.archive = dict(volumes=index.groups, items=0, pages=0, skipped=0, rotated=0)
+        claimed: set[str] = set()
+        written: set[str] = set()
+        errors = 0
+        last = 0.0
+        dpi = int(opts.get("dpi", settings.DEFAULT_DPI))
+        quality = int(opts.get("jpeg_quality", settings.JPEG_QUALITY))
+        with closing(index.connect()) as db:
+            if not index.verify(db, lambda: t.cancelled):
+                progress.status = "cancelled"
+                return
+            for i, (parent, n, pages, first) in enumerate(db.execute(
+                "SELECT parent,n,pages,first FROM folders ORDER BY first"
+            ), 1):
+                if t.cancelled:
+                    progress.status = "cancelled"
+                    return
+                # Reuse the planner's output naming with one representative path.
+                rel = db.execute("SELECT rel FROM files WHERE rowid=?", (first,)).fetchone()[0]
+                path = index.root / rel
+                group = plan_direct_groups([(path.name, path)], index.root, opts, out_dir,
+                                           counts={str(path): pages})[0]
+                target = group["out_path"]
+                overwrite = opts.get("overwrite", False)
+                if (target.exists() and opts.get("skip_existing", True) and not overwrite
+                        and not _path_taken(claimed, target)):
+                    stats["skipped"] += 1
+                else:
+                    target = self._reserve_output(t, target, claimed, allow_existing=overwrite)
+                    fs = FileState(name=group["name"], pages=pages)
+                    stream = IndexedStream(index, index.rows(db, parent), dpi, pages)
+                    job = dict(idx=i, n=index.groups, g=group, fs=fs, target=target, count=n,
+                               stream=stream, progress=progress, offset=progress.pages_done)
+                    result = self._direct_merge_group(t, job, dpi, quality, ocr, ext)
+                    progress.pages_done = job["offset"]
+                    if result["status"] == "cancelled":
+                        progress.status = "cancelled"
+                        return
+                    if result["status"] == "done":
+                        stats["items"] += 1
+                        stats["pages"] += result["pages"]
+                        stats["rotated"] += result["orient"]
+                    else:
+                        errors += 1
+                        progress.error = progress.error or fs.error
+                progress.pages_done += pages
+                if opts.get("export_meta"):
+                    meta = target.parent / "_元数据.xlsx"
+                    if str(meta).lower() in written:
+                        meta = target.parent / f"_{target.stem}_元数据.xlsx"
+                        if str(meta).lower() in written:
+                            meta = target.parent / f"_{target.stem}_{i}_元数据.xlsx"
+                    written.add(str(meta).lower())
+                    write_list(meta, index.rows(db, parent), lambda: t.cancelled, title="元数据")
+                if time.monotonic() - last >= 0.5:
+                    last = time.monotonic()
+                    bus.publish("file_update", _file_evt(t, progress))
+        progress.status = "error" if errors else "done"
+        if errors:
+            t.error = f"{errors} 个目录合并失败：{progress.error}"
+
     def _run_direct_merge(self, t: Task, out_dir: Path) -> None:
         """直接合并：同一目录的文件合成一份双层 PDF（末层目录名 = 完全档号）。
 
@@ -2494,21 +2581,25 @@ class Pipeline:
         g, fs = job["g"], job["fs"]
         idx, n = job["idx"], job["n"]
         target = Path(job["target"])
+        aggregate = job.get("progress")
         if t.cancelled:  # 排队期间任务已被取消：不再取帧
             fs.status = "cancelled"
-            bus.publish("file_update", _file_evt(t, fs))
+            if aggregate is None:
+                bus.publish("file_update", _file_evt(t, fs))
             return {"idx": idx, "status": "cancelled"}
         fs.status = "running"
-        bus.publish("file_update", _file_evt(t, fs))
+        if aggregate is None:
+            bus.publish("file_update", _file_evt(t, fs))
         t0 = time.perf_counter()
         boxes: list = []
         stat = {"pages": 0, "orient": 0}
-        stream = archive.PageStream([p for _n, p in g["items"]], dpi,
-                                    counts=job.get("counts"))
+        stream = job.get("stream") or archive.PageStream(
+            [p for _n, p in g["items"]], dpi, counts=job.get("counts"))
 
         def _group_pages():
             """逐组惰性供给（方案 A）：边取页边交给组装器，不攒整组像素。"""
             pidx = 0
+            last_event = time.monotonic()
             for p in range(1, stream.total + 1):
                 if t.cancelled:
                     raise _Cancelled()
@@ -2518,14 +2609,22 @@ class Pipeline:
                     stat["orient"] += 1
                 stat["pages"] += 1
                 fs.pages_done = p
+                if aggregate is not None:
+                    aggregate.pages_done = job["offset"] + p
+                    if time.monotonic() - last_event >= 0.5:
+                        bus.publish("file_update", _file_evt(t, aggregate))
+                        last_event = time.monotonic()
                 pidx += 1
                 if not need_ocr:
                     yield fr, [], 0
                     continue
                 page_lines, _ms = self._ocr_oriented(fr, _deg)
-                for b in self._boxes_from_lines(page_lines, fr, _deg):
-                    b["page"] = pidx - 1
-                    boxes.append(b)
+                # Indexed tasks expose aggregate progress only. The searchable
+                # text still goes into the PDF; avoid a second full OCR box list.
+                if aggregate is None:
+                    for b in self._boxes_from_lines(page_lines, fr, _deg):
+                        b["page"] = pidx - 1
+                        boxes.append(b)
                 yield fr, page_lines, _deg
 
         status = "error"
@@ -2557,10 +2656,11 @@ class Pipeline:
                 # 高亮框落盘（/api/boxes 按需读盘），不在内存里逐组常驻
                 _boxes_sidecar(target, boxes)
             _log(t, "info",
-                 f"[{idx}/{n}] {g['name']}（{len(g['items'])} 文件 / "
+                 f"[{idx}/{n}] {g['name']}（{job.get('count', len(g['items']))} 文件 / "
                  f"{stat['pages']} 页）→ {target.name}")
         boxes.clear()
-        bus.publish("file_update", _file_evt(t, fs))
+        if aggregate is None:
+            bus.publish("file_update", _file_evt(t, fs))
         return res
 
     def _run_merged(self, t: Task) -> None:

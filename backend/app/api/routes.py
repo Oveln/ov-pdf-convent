@@ -25,6 +25,7 @@ from PIL import Image
 from .. import settings
 from ..bus import bus
 from ..core.errors import humanize
+from ..core import scan_index
 from ..metrics import metrics
 from ..pipeline import TARGETS, pipeline, task_fingerprint, validate_options
 from ..version import APP_VERSION, BUILD_CHANNEL
@@ -315,8 +316,14 @@ def scan_folder_endpoint(payload: dict):
     try:
         # Enumerate without counting first so cached, unchanged files can be reused
         # for both deferred and synchronous scans.
+        extra = {"index_large": True} if body.get("index_large") is True else {}
         scan = fsmod.scan_folder(folder, bool(body.get("recursive", True)),
-                                 defer_pages=True, page_policy=policy)
+                                  defer_pages=True, page_policy=policy, **extra)
+    except fsmod.NeedsIndex:
+        try:
+            return scan_index.start(Path(folder).expanduser()).page()
+        except (ValueError, OSError) as e:
+            raise HTTPException(400, str(e)) from e
     except OSError as e:
         raise HTTPException(400, _scan_failure_detail(e, folder)) from e
     folder = str(Path(scan["folder"]).resolve())
@@ -342,6 +349,40 @@ def scan_folder_endpoint(payload: dict):
         # 等待后才从 live scan 复制；超时后线程继续改原字典，不影响序列化。
         return {**scan, "files": [dict(f) for f in scan["files"]]}
     return scan
+
+
+@router.get("/scan/index/{key}")
+def index_page(key: str, offset: int = 0, view: str = "folders"):
+    scan = scan_index.get(key)
+    if not scan:
+        raise HTTPException(404, "扫描索引已过期，请重新扫描。")
+    if not 0 <= offset <= scan_index.MAX_FILES or view not in ("folders", "files"):
+        raise HTTPException(400, "扫描分页参数无效。")
+    return scan.page(offset, view)
+
+
+@router.delete("/scan/index/{key}")
+def stop_index(key: str):
+    scan = scan_index.get(key)
+    if scan:
+        scan.stop.set()
+    return {"cancelled": True}
+
+
+@router.get("/scan/index/{key}/export")
+def export_index(key: str):
+    from contextlib import closing
+    from starlette.background import BackgroundTask
+
+    scan = scan_index.get(key)
+    if not scan or scan.state != "ready" or scan.stop.is_set():
+        raise HTTPException(400, "扫描不完整或索引过期，请重新扫描。")
+    out = _tmp_path(f"{uuid.uuid4().hex}.xlsx")
+    with closing(scan.connect()) as db:
+        rows = db.execute("SELECT rel,size,ns,pages FROM files ORDER BY rowid")
+        scan_index.write_list(out, rows, lambda: False)
+    return FileResponse(out, media_type=XLSX_MIME, filename="页流清单.xlsx",
+                        background=BackgroundTask(out.unlink, missing_ok=True))
 
 
 #: 同一目录只允许一个后台补页线程（重复 POST /api/scan 同目录不叠加线程）。
@@ -819,6 +860,16 @@ def _create_task_sync(form: FormData) -> dict:
     # 提交幂等（P1）：同一源目录 + 同参数的任务还在排队/运行中时，重复提交直接
     # 复用既有任务 —— 前端的防重复守卫一刷新就失效，这里是最后一道防线。
     # 指纹用**原始 options**，键序不同、值相同也算同一份提交。
+    scan_id = _field("scan_id")
+    index = None
+    if scan_id:
+        index = scan_index.get(scan_id)
+        if not index or index.state != "ready" or not index.count or index.stop.is_set():
+            raise HTTPException(400, "扫描未完成、已取消或已过期，请重新扫描。")
+        if (target != "direct_merge" or not recursive or snapshot
+                or Path(src_folder).expanduser().resolve() != index.root):
+            raise HTTPException(400, "扫描索引仅支持原来源目录的直接合并。")
+        src_folder = str(index.root)
     fingerprint = task_fingerprint(target, src_folder, opts)
     dup = pipeline.find_active_by_fingerprint(fingerprint)
     if dup is not None:
@@ -832,6 +883,10 @@ def _create_task_sync(form: FormData) -> dict:
         opts.pop("page_policy", None)
     # 路径式输入：直接读盘，不复制文件（扫描件动辄几百 MB）。
     # 前端快照存在时：服务端复核 size+mtime，页数一致就不重开文件。
+    if index:
+        task = pipeline.create_task(target, opts, [], source_folder=src_folder,
+                                    fingerprint=fingerprint, scan_index=index)
+        return {"task_id": task.id}
     saved, src_folder, file_meta = _scan_entries(
         src_folder, recursive, _parse_snapshot(snapshot), opts.get("page_policy", "legacy"))
     if opts.get("page_policy") == "volume_lazy":

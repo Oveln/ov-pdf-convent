@@ -22,6 +22,7 @@ import { FileDetailDialog } from '@/components/archive/FileDetailDialog'
 import { FileTable } from '@/components/archive/FileTable'
 import { FolderBar } from '@/components/archive/FolderBar'
 import { GroupTable } from '@/components/archive/GroupTable'
+import { IndexedTable } from '@/components/archive/IndexedTable'
 import { MergeParamsDialog } from '@/components/archive/MergeParamsDialog'
 import type { SplitExtra } from '@/components/archive/MergeParamsDialog'
 import { ReviewDialog } from '@/components/archive/ReviewDialog'
@@ -246,6 +247,14 @@ export function SplitPage({
   const submitLock = useRef(false)
   /** 迟到扫描守卫：慢扫描晚返回会覆盖新目录的清单，序号对不上就丢弃 */
   const scanSeq = useRef(0)
+  const activeIndex = useRef('')
+  const [scanProgress, setScanProgress] = useState('')
+  const invalidateScan = useCallback(() => {
+    ++scanSeq.current
+    if (activeIndex.current) void api.cancelIndex(activeIndex.current).catch(() => {})
+    activeIndex.current = ''
+  }, [])
+  useEffect(() => invalidateScan, [invalidateScan])
   /** 「上次核对已失效」版本号：任何输入变化 inputRev+1，试算时记下当时的 rev */
   const inputRevRef = useRef(0)
   const [inputRev, setInputRev] = useState(0)
@@ -304,7 +313,7 @@ export function SplitPage({
 
   // ?folder=<绝对路径> 深链：把文件夹拖到 exe/快捷方式上打开，或命令行带参数启动时直接扫目录
   useEffect(() => {
-    const q = new URLSearchParams(location.search).get('folder')
+    const q = initialQuery.current.get('folder')
     if (!q) return
     const f = q.trim()
     if (!f) return
@@ -330,9 +339,9 @@ export function SplitPage({
   const pagesUnmeasured = !!scan && scan.total_pages == null
   /** 页数统计的展示文案：未实测 / 补页中不冒充真实页数 */
   const pagesLabel = pagesPending ? '页数统计中' : pagesUnmeasured ? '页数待实测' : `${totalPages} 页`
-  const fileCount = scan?.files.length ?? 0
+  const fileCount = scan?.total_files ?? scan?.files.length ?? 0
   /** 案卷目录页数表：按 rel 一级目录聚合（「根 / 案卷目录 / 图片」树才有；null = 全局页流语义） */
-  const volumePages = useMemo<VolumePages[] | null>(() => scanVolumes(scan), [scan])
+  const volumePages = useMemo<VolumePages[] | null>(() => scan?.scan_id ? null : scanVolumes(scan), [scan])
   const hasSource = srcFolder.trim().length > 0
   const task = useMemo(() => tasks.find((t) => t.id === taskId) ?? null, [tasks, taskId])
   const running = !!task && (task.status === 'running' || task.status === 'queued')
@@ -358,7 +367,7 @@ export function SplitPage({
   /* ---------------- 后台补页进度（WS scan_progress → App.tsx 转发的 CustomEvent） ---------------- */
   const applyTerminal = useCallback(({ event: d, pages }: TerminalPages) => {
     const cur = scanRef.current
-    if (!cur || cur.folder !== d.folder) return
+    if (!cur || cur.scan_id || cur.folder !== d.folder) return
     // 终态缓存已复核文件签名，允许更新代次；迟到的旧终态仍丢弃。
     if (typeof d.generation === 'number' && d.generation < (cur.generation ?? 0)) return
     const patch = new Map(Object.entries(pages))
@@ -384,6 +393,7 @@ export function SplitPage({
     const handler = (e: Event) => {
       const d = (e as CustomEvent<ScanProgress>).detail
       if (!d || typeof d.folder !== 'string' || !Array.isArray(d.files)) return
+      if (scanRef.current?.scan_id || activeIndex.current) return
       if (d.files.length === 0) {
         void (async () => {
           let latest: Record<string, number> = {}
@@ -553,14 +563,40 @@ export function SplitPage({
     const f = folder.trim()
     if (!f) return
     // 迟到扫描守卫：用户已改选 B 目录、A 目录的慢扫描才返回时，序号对不上直接丢弃
-    const seq = ++scanSeq.current
+    invalidateScan()
+    const seq = scanSeq.current
+    setScanProgress('')
     setScanning(true)
     setScanError('')
     try {
       // defer_pages：目录枚举零开文件立即可用，PDF/TIFF 页数后台补（scan_progress 回填）
-      let r = await api.scanFolder(f, true, true, 'volume_lazy')
+      let r = await api.scanFolder(f, true, true, 'volume_lazy', true)
       if (r.page_policy === 'volume_lazy' && !scanVolumes(r)) {
-        r = await api.scanFolder(f, true, true, 'legacy')
+        r = await api.scanFolder(f, true, true, 'legacy', true)
+      }
+      if (r.scan_id) {
+        const id = r.scan_id
+        if (seq !== scanSeq.current) {
+          void api.cancelIndex(id).catch(() => {})
+          return
+        }
+        activeIndex.current = id
+        setScan(null)
+        while (r.state === 'scanning' || r.state === 'sorting') {
+          setScanProgress(`${r.state === 'sorting' ? '正在排序分组' : '正在建立索引'} · 已读取 ${r.total_files} 个文件`)
+          await new Promise((resolve) => setTimeout(resolve, 400))
+          if (seq !== scanSeq.current) return
+          r = await api.indexPage(id)
+          if (seq !== scanSeq.current) return
+        }
+        if (r.state === 'error' || r.state === 'cancelled') throw new Error(r.error || '扫描已取消')
+        activeIndex.current = ''
+        setPreview(null)
+        setScan(r)
+        setSrcFolder(r.folder)
+        if (!r.complete) toast.error(`超过索引上限，仅列出 ${r.total_files} 个文件。请缩小范围后重扫。`)
+        else toast.success(`索引完成：${r.total_files} 个文件，${r.total_folders} 个目录`)
+        return
       }
       if (seq !== scanSeq.current) return
       setScan(r)
@@ -598,7 +634,14 @@ export function SplitPage({
     } finally {
       if (seq === scanSeq.current) setScanning(false)
     }
-  }, [applyTerminal, setScan])
+  }, [applyTerminal, setScan, invalidateScan])
+
+  const cancelScan = () => {
+    invalidateScan()
+    setScanning(false)
+    setScan(null)
+    setScanError('扫描已取消，可重新扫描。')
+  }
 
   useEffect(() => {
     scanFolderRef.current = scanFolder
@@ -622,6 +665,7 @@ export function SplitPage({
   }, [scan, scanFolder])
 
   const onSourceChange = (v: string) => {
+    if (scanning) cancelScan()
     setSrcFolder(v)
     setScanError('')
     if (!v.trim()) setScan(null)
@@ -842,6 +886,7 @@ export function SplitPage({
 
   /** 清空面板（更多 → 维护）：只清本页工作状态，不动已产出的文件 */
   const clearPanel = () => {
+    if (scanning) cancelScan()
     setRows([])
     rowsRef.current = []
     setSelected(new Set())
@@ -919,8 +964,10 @@ export function SplitPage({
   // 旧策略等待后台补页；声明策略以结构校验与绑定结果决定能否开始。
   const canStart =
     hasSource &&
+    !scanning &&
     !!scan &&
-    scan.files.length > 0 &&
+    fileCount > 0 &&
+    (!scan.scan_id || mode === 'direct') &&
     (mode === 'direct' || rows.length > 0) &&
     (mode === 'direct' || splitValidated) &&
     !splitInvalid &&
@@ -936,7 +983,9 @@ export function SplitPage({
       ? '先选择原图像存储文件夹。'
       : sourceStale
         ? '路径已修改但还没重新扫描：按回车或「更多 → 重新扫描来源」刷新清单，再开始。'
-        : !scan || scan.files.length === 0
+        : scan?.scan_id && mode !== 'direct'
+          ? '大目录请切换到直接合并。分件表合并请分批扫描。'
+        : !scan || fileCount === 0
           ? '先扫描原图像存储文件夹（没有扫描结果不能开始）。'
           : scan.complete === false
             ? '扫描不完整：请检查文件数量限制或目录权限后重新扫描。'
@@ -970,7 +1019,7 @@ export function SplitPage({
       toast.error('请先选择原图像存储文件夹：本次没有提交任务。选好文件夹并扫描后再点「开始」。')
       return
     }
-    if (!scan || scan.files.length === 0) {
+    if (!scan || fileCount === 0) {
       toast.error('扫描结果为空：本次没有提交任务。请选一个能读到扫描件的文件夹后重新扫描。')
       return
     }
@@ -990,7 +1039,8 @@ export function SplitPage({
         target,
         options,
         true,
-        sourceStale ? undefined : buildSnapshot(scan?.files ?? []),
+        scan.scan_id ? undefined : buildSnapshot(scan.files),
+        scan.scan_id,
       )
       setTaskId(r.task_id)
       if (r.deduped) {
@@ -1041,15 +1091,20 @@ export function SplitPage({
     }
   }
 
-  /** 导出「文件名 → 页数」清单：有任务导任务清单，否则导当前扫描结果 */
-  const exportList = async () => {
+  /** 扫描清单与任务清单分开导出，分页时由后端遍历整个索引。 */
+  const exportList = async (taskOnly = false) => {
     try {
-      if (taskId) {
+      if (taskOnly && taskId) {
         await api.exportTask(taskId)
         toast.success('已导出任务清单')
         return
       }
-      if (!scan?.files.length) {
+      if (scan?.scan_id && scan.complete) {
+        await api.exportIndex(scan.scan_id)
+        toast.success(`已导出扫描清单（${scan.total_files} 个文件）`)
+        return
+      }
+      if (!scan?.files.length || scan.complete === false) {
         toast.error('还没有扫描结果：本次没有导出清单。请先选择原图像存储文件夹并扫描，或先在任务队列生成任务。')
         return
       }
@@ -1073,7 +1128,7 @@ export function SplitPage({
 
   /** 导出元数据 xlsx：扫描完成即可导出（案卷分组的卷内起止页；已导入分件表时附「分件表」工作表） */
   const exportMeta = async () => {
-    if (!scan?.files.length) {
+    if (!scan?.files.length || scan.complete === false || scan.scan_id) {
       toast.error('还没有扫描结果：本次没有导出元数据。请先选择原图像存储文件夹并扫描。')
       return
     }
@@ -1099,6 +1154,7 @@ export function SplitPage({
   /* ---------------- 合并清单行 ---------------- */
   const ext = outputExt(opt.output_format)
   const rowsView = useMemo<PanelRow[]>(() => {
+    if (scan?.scan_id) return []
     const files = scan?.files ?? []
     const ro: RowOpts = {
       prefix: opt.prefix_folders,
@@ -1209,7 +1265,8 @@ export function SplitPage({
     if (scanning) return '正在读取目录并统计 PDF/TIFF 页数…'
     if (sourceStale) return '来源已更换：按回车或重新扫描后继续'
     if (pagesPending) return `正在后台统计 ${pendingCount} 个 PDF/TIFF 页数…（期间不能开始合并）`
-    if (running) return '正在合并：进度见每行状态，可随时停止本批'
+    if (running) return scan?.scan_id ? '正在按目录合并，请在任务中心查看总进度。' : '正在合并：进度见每行状态，可随时停止本批。'
+    if (scan?.scan_id && mode === 'split') return '大目录已分页，请切换到直接合并。分件表合并请分批扫描。'
     if (task?.result === 'partial')
       return volumeFailureCount > 0
         ? `本批完成，部分成功：${volumeFailureCount} 卷失败未产出，详见失败汇总`
@@ -1308,7 +1365,7 @@ export function SplitPage({
         {
           label: '导出扫描清单',
           icon: FileSpreadsheet,
-          disabled: !scan?.files.length,
+          disabled: !fileCount || scan?.complete === false || scanning,
           title: '导出「文件名 → 页数」Excel 清单',
           onSelect: () => void exportList(),
         },
@@ -1317,12 +1374,12 @@ export function SplitPage({
           icon: FileSpreadsheet,
           disabled: !taskId,
           title: '导出本批任务的文件清单（以服务端记录为准）',
-          onSelect: () => void exportList(),
+          onSelect: () => void exportList(true),
         },
         {
           label: '导出元数据',
           icon: FileSpreadsheet,
-          disabled: !scan || scan.files.length === 0,
+          disabled: !scan || !!scan.scan_id || !scan.files.length || scan.complete === false,
           title: '导出元数据 Excel（案卷分组卷内起止页；已导入分件表时附「分件表」工作表，不必等转换）',
           onSelect: () => void exportMeta(),
         },
@@ -1361,7 +1418,7 @@ export function SplitPage({
         {
           label: '按页流生成：每页一件',
           icon: Scissors,
-          disabled: totalPages <= 0,
+          disabled: totalPages <= 0 || !!scan?.scan_id,
           title: '覆盖当前分件表：每页生成一件（档号待补）',
           onSelect: onAutoSplitClick,
         },
@@ -1406,6 +1463,7 @@ export function SplitPage({
           // 设计（ui-redesign.md :43）：清空本批来源/表/结果关联，回到准备态；输出目录与参数保留
           title: '清空来源目录、分件表与本批结果关联，回到准备态（输出目录与参数保留）',
           onSelect: () => {
+            if (scanning) cancelScan()
             setSrcFolder('')
             setScan(null)
             setRows([])
@@ -1437,7 +1495,7 @@ export function SplitPage({
   }, [mode, scan, taskId, rows.length, selected.size, totalPages, srcFolder, scanning])
 
   const sourceHint = scan
-    ? `${fileCount} 个文件 · ${pagesLabel} · ${scan.folders.length} 个目录`
+    ? `${fileCount} 个文件 · ${pagesLabel} · ${scan.total_folders ?? scan.folders.length} 个目录`
     : ''
 
   const emptyHint =
@@ -1544,6 +1602,20 @@ export function SplitPage({
         onPickOutput={() => void pickOutput()}
       />
 
+      {scanning && (
+        <div className="flex items-center gap-3 border-b px-3 py-1 text-xs" role="status">
+          {scanProgress || '正在读取来源目录…'}
+          <Button size="xs" variant="outline" onClick={cancelScan}>取消扫描</Button>
+        </div>
+      )}
+      {scan?.scan_id && (
+        <div className="flex items-center gap-3 border-b px-3 py-1 text-xs">
+          {scan.truncated ? <span role="alert" className="text-destructive">已超上限，仅显示 {fileCount} 个文件，请缩小范围重扫。</span>
+            : <span>大目录索引 · 共 {fileCount} 个文件 · 直接合并会处理全部目录，新增文件请重扫。</span>}
+          {mode === 'split' && <Button size="xs" onClick={() => setMode('direct')}>切换到直接合并</Button>}
+          <Button size="xs" variant="outline" disabled={scanning || running} onClick={() => void scanFolder(srcFolder)}>重新扫描</Button>
+        </div>
+      )}
       {(scanError || (mode === 'split' && validateError)) && (
         <div className="flex shrink-0 items-center gap-2 border-b border-destructive/30 bg-destructive/5 px-3 py-1.5 text-[12px] text-destructive" role="alert">
           {scanError && <span className="min-w-0 flex-1">{scanError}</span>}
@@ -1565,7 +1637,7 @@ export function SplitPage({
 
       {/* 工作信息行：搜索 / 问题筛选（分件模式）+ 参数摘要（设计 §3.4：信息不靠弹窗） */}
       <div className="flex h-7 shrink-0 items-center gap-2 border-b bg-card px-2 text-[12px]">
-        {mode === 'split' && (
+        {mode === 'split' && !scan?.scan_id && (
           <>
             <input
               className="h-6 w-44 shrink-0 rounded-[4px] border bg-background px-1.5 text-[12px] outline-none focus:border-primary"
@@ -1594,7 +1666,7 @@ export function SplitPage({
 
       {/* 主区：左卷索引 + 右主表（设计 §3.1 主从视图） */}
       <div className="flex min-h-0 flex-1">
-        {mode === 'split' && (
+        {mode === 'split' && !scan?.scan_id && (
           <VolumeIndex
             entries={volumeEntries}
             value={volFilter}
@@ -1602,7 +1674,12 @@ export function SplitPage({
             waiting={!scan}
           />
         )}
-        {mode === 'split' ? (
+        {scan?.scan_id ? (
+          <IndexedTable key={scan.scan_id} scan={scan} options={{
+            prefix: opt.prefix_folders, connect: opt.connect_char, outDir: outFolder.trim(),
+            ext, keepStructure: opt.keep_structure,
+          }} />
+        ) : mode === 'split' ? (
           <FileTable
             rows={filteredRows}
             selected={selected}
@@ -1723,7 +1800,7 @@ export function SplitPage({
             <Button
               size="sm"
               variant="outline"
-              disabled={!hasSource || previewing}
+              disabled={!hasSource || previewing || scanning || !!scan?.scan_id}
               onClick={openReview}
               title="不写盘、不做 OCR，只算出将产出什么；核对通过后再开始合并"
             >
@@ -1748,7 +1825,7 @@ export function SplitPage({
               打开本批输出
             </Button>
           )}
-          {(!finished || (submitRev >= 0 && inputRev !== submitRev)) && (
+          {(!finished || (scan?.scan_id && task?.status !== 'done') || (submitRev >= 0 && inputRev !== submitRev)) && (
             <span className="inline-flex" title={startHint}>
               <Button
                 size="sm"

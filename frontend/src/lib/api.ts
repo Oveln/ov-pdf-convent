@@ -279,12 +279,18 @@ export const api = {
    * `deferPages=true`（分件合并页秒开）：PDF/TIFF 页数返回 null + pages_pending，
    * 后端后台补齐并以 WS 事件 scan_progress 逐批推送；缺省行为不变。
    */
-  scanFolder: (folder: string, recursive = true, deferPages = false, pagePolicy = "legacy"): Promise<ScanResult> =>
+  scanFolder: (folder: string, recursive = true, deferPages = false, pagePolicy = "legacy", indexLarge = false): Promise<ScanResult> =>
     fetch('/api/scan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ folder, recursive, defer_pages: deferPages, page_policy: pagePolicy }),
+      body: JSON.stringify({ folder, recursive, defer_pages: deferPages, page_policy: pagePolicy,
+        ...(indexLarge ? { index_large: true } : {}) }),
     }).then(j),
+
+  indexPage: (id: string, offset = 0, view: 'files' | 'folders' = 'folders'): Promise<ScanResult> =>
+    fetch(`/api/scan/index/${id}?offset=${offset}&view=${view}`).then(j),
+  cancelIndex: (id: string) => fetch(`/api/scan/index/${id}`, { method: 'DELETE' }).then(j),
+  exportIndex: (id: string) => downloadBlob(`/api/scan/index/${id}/export`, '页流清单.xlsx'),
 
   scanPages: (folder: string): Promise<{ pages: Record<string, number>; complete: boolean }> =>
     fetch(`/api/scan/pages?folder=${encodeURIComponent(folder)}`).then(j),
@@ -324,13 +330,15 @@ export const api = {
     options: object,
     recursive = true,
     snapshot?: SnapshotFile[],
+    scanId?: string,
   ): Promise<{ task_id: string; deduped?: boolean }> => {
     const fd = new FormData()
     fd.append('source_folder', folder)
     fd.append('recursive', recursive ? '1' : '0')
     fd.append('target', target)
     fd.append('options', JSON.stringify(options))
-    if (snapshot && snapshot.length) fd.append('snapshot', JSON.stringify(snapshot))
+    if (scanId) fd.append('scan_id', scanId)
+    else if (snapshot && snapshot.length) fd.append('snapshot', JSON.stringify(snapshot))
     return fetch('/api/tasks', { method: 'POST', body: fd }).then(j)
   },
 

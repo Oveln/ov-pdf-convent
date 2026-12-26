@@ -268,6 +268,14 @@ export interface ScanFolder {
 }
 
 export interface ScanResult {
+  scan_id?: string
+  state?: 'scanning' | 'sorting' | 'ready' | 'truncated' | 'error' | 'cancelled'
+  total_files?: number
+  total_folders?: number
+  page_size?: number
+  offset?: number
+  view?: 'files' | 'folders'
+  error?: string
   page_policy?: string
   page_basis?: string
   complete?: boolean
