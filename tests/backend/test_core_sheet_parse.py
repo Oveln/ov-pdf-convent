@@ -78,8 +78,8 @@ def test_parse_page_spec_unparsable_returns_none_pair(text):
     assert parse_page_spec(text) == (None, None)
 
 
-def test_format_page_span_single_and_range():
-    assert format_page_span(4, 4) == "4"
+def test_format_page_span_always_writes_closed_intervals():
+    assert format_page_span(4, 4) == "4-4"
     assert format_page_span(4, 10) == "4-10"
 
 

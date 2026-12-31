@@ -3,7 +3,26 @@
  * 契约见 docs/设计/分件合并设计.md §1：页号语义、覆盖统计都在这里做一份本地实现，
  * 用于「失焦即时反馈」，随后仍以 api.validateSheet 的服务端结果为准。
  */
-import type { SheetRow } from '@/lib/types'
+import type { SheetRow, SheetValidation } from '@/lib/types'
+
+/** 主页和核对对话框共用。兼容没有 problems 的旧版服务。 */
+export function validationMessages(result: SheetValidation): string[] {
+  if (result.ok) return []
+  const messages = new Set<string>()
+  for (const p of result.problems ?? []) {
+    if (p.severity === 'error') messages.add(p.message + p.hint)
+  }
+  if (messages.size) return [...messages]
+  for (const warning of [...(result.blocked ?? []), ...(result.warnings ?? [])]) messages.add(warning)
+  for (const volume of result.volumes ?? []) {
+    if (!volume.ok && volume.reason) messages.add(`案卷 ${volume.name}：${volume.reason}`)
+  }
+  const range = ([a, b]: number[]) => a === b ? `${a}` : `${a}-${b}`
+  for (const gap of result.uncovered ?? []) messages.add(`第 ${range(gap)} 页没有分件覆盖，请核对相邻件的起止页。`)
+  for (const overlap of result.overlaps ?? []) messages.add(`第 ${range(overlap)} 页被重复分件，请核对起止页。`)
+  if (!messages.size) messages.add('请核对表内标记的页号和文件级档号，修正后重试。')
+  return [...messages]
+}
 
 /** 表格行：SheetRow + 稳定 uid（删除/换序后 React key 不跳） */
 export interface EditableRow extends SheetRow {
@@ -44,6 +63,7 @@ export function nextUid(): number {
 export function toSheetRow(row: EditableRow): SheetRow {
   return {
     idx: row.idx,
+    source_row: row.source_row,
     volume_no: row.volume_no,
     file_no: row.file_no,
     page_spec: row.page_spec,
@@ -63,9 +83,10 @@ export function importRows(rows: SheetRow[]): EditableRow[] {
 /** 页号解析：单值 = 起始页；`4-10` = 显式区间；其余视为无法解析 */
 export function parsePageSpec(spec: string): SpecParsed {
   const s = (spec ?? '')
-    .trim()
-    .replace(/[，,]/g, '-')
-    .replace(/[–—~～至]/g, '-')
+    .normalize('NFKC')
+    .replace(/[第页頁共个個]/g, '')
+    .replace(/\bp(?=\s*\d)/gi, '')
+    .replace(/[-–—~～〜至到]+/g, '-')
     .replace(/\s+/g, '')
   if (!s) return { start: null, end: null, explicit: false, unparsed: true }
   const range = /^(\d+)-(\d+)$/.exec(s)
@@ -81,8 +102,8 @@ export function parsePageSpec(spec: string): SpecParsed {
 export interface VolumePages {
   /** 目录名（= 分件表的案卷级档号） */
   name: string
-  /** 目录内实际页数 */
-  pages: number
+  /** 有文件待实测时整卷未知 */
+  pages: number | null
 }
 
 /** 卷在扁平页流里的位置：offset = 卷起始全局页（1 基），pages = 卷实际页数 */
@@ -98,7 +119,8 @@ function volumeSpans(volumes?: VolumePages[] | null): Map<string, VolumeSpan> | 
   let cursor = 1
   for (const v of volumes) {
     const name = (v?.name ?? '').trim()
-    const pages = Math.max(0, Math.floor(v?.pages ?? 0))
+    if (v.pages == null) return null
+    const pages = Math.max(0, Math.floor(v.pages))
     if (!name) continue
     const key = name.toLowerCase()
     if (spans.has(key)) continue
@@ -141,11 +163,11 @@ function consecutiveGroups(rows: EditableRow[]): [number, number][] {
  * 有文件直接躺在根目录 → null（不是「根 / 案卷目录 / 图片」结构，保持全局页流语义）。
  */
 export function scanVolumes(
-  scan: { files: { rel: string; pages: number | null }[] } | null | undefined,
+  scan: { files: { rel: string; pages: number | null }[]; page_policy?: string } | null | undefined,
 ): VolumePages[] | null {
   if (!scan || scan.files.length === 0) return null
   const order: string[] = []
-  const pages = new Map<string, number>()
+  const pages = new Map<string, number | null>()
   for (const f of scan.files) {
     const rel = (f.rel || '').replace(/\\/g, '/')
     const i = rel.indexOf('/')
@@ -155,10 +177,11 @@ export function scanVolumes(
       pages.set(name, 0)
       order.push(name)
     }
-    // defer_pages 扫描里 PDF/TIFF 页数未知的记 0：补完由 scan_progress 回填重算
-    pages.set(name, (pages.get(name) ?? 0) + Math.max(0, f.pages ?? 0))
+    const current = pages.get(name)
+    pages.set(name, scan.page_policy === 'volume_lazy' || current == null || f.pages == null
+      ? null : current + Math.max(0, f.pages))
   }
-  return order.map((name) => ({ name, pages: pages.get(name) ?? 0 }))
+  return order.map((name) => ({ name, pages: pages.get(name) ?? null }))
 }
 
 /** 卷语义解析计划：分组 + 每组在页流里的目录位置（recalcRows / coverStats 共用，保证两者一致） */
@@ -213,6 +236,7 @@ export function recalcRows(
     if (key) dup.set(key, (dup.get(key) ?? 0) + 1)
   }
   const plan = resolveVolumePlan(rows, volumes)
+  const pending = !plan && (totalPages <= 0 || volumes?.some((v) => v.pages == null))
   return rows.map((row, i) => {
     const spec = specs[i]
     const issues: string[] = []
@@ -256,19 +280,20 @@ export function recalcRows(
       start = spec.start
       let next: number | null = null
       for (let k = i + 1; k < specs.length; k += 1) {
+        if (pending && rows[k].volume_no !== row.volume_no) break
         if (specs[k].start !== null) {
           next = specs[k].start
           break
         }
       }
-      end = next !== null ? next - 1 : totalPages
+      end = next !== null ? next - 1 : pending ? 0 : totalPages
       gStart = start
       gEnd = end
     }
     if (!plan) {
       if (spec.start !== null && spec.start < 1) issues.push('start_lt_1')
       if (totalPages > 0 && start > totalPages) issues.push('start_gt_total')
-      if (start > 0 && end < start) issues.push('end_lt_start')
+      if (start > 0 && end < start && (spec.explicit || !pending || end !== 0)) issues.push('end_lt_start')
     }
     const key = row.file_no.trim()
     if (key && (dup.get(key) ?? 0) > 1) issues.push('dup_file_no')

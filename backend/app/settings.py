@@ -114,7 +114,7 @@ def get_workers() -> int:
     return max(1, min(WORKERS_MAX, n))
 
 
-def set_workers(n) -> int:
+def validate_workers(n) -> int:
     """保存并行 worker 数（1–WORKERS_MAX）；非法值抛 ValueError（路由层转 400）。"""
     if isinstance(n, bool) or not isinstance(n, (int, float, str)):
         raise ValueError(f"并行线程数必须是 1–{WORKERS_MAX} 的整数，收到：{n!r}")
@@ -126,7 +126,11 @@ def set_workers(n) -> int:
         raise ValueError(f"并行线程数必须是 1–{WORKERS_MAX} 的整数，收到：{n!r}") from None
     if val < 1 or val > WORKERS_MAX:
         raise ValueError(f"并行线程数应在 1–{WORKERS_MAX} 之间，收到：{val}")
-    _save_user_config({"workers": val})
+    return val
+
+
+def set_workers(n) -> int:
+    _save_user_config({"workers": validate_workers(n)})
     return get_workers()
 
 

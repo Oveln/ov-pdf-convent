@@ -124,6 +124,18 @@ def _make_pack(root: Path) -> Path:
     return d
 
 
+@pytest.mark.parametrize("invalid", ["..", ".", "bad:", "bad."])
+def test_wheel_validates_all_components_before_writing(tmp_path, invalid):
+    wheel = tmp_path / "invalid.whl"
+    with zipfile.ZipFile(wheel, "w") as zf:
+        zf.writestr("onnxruntime/ok.py", "")
+        zf.writestr(f"onnxruntime/{invalid}/invalid.py", "")
+    dest = tmp_path / "runtime"
+    with pytest.raises(ValueError, match="路径"):
+        packbuild.extract_from_wheel(wheel, dest)
+    assert not list(dest.iterdir())
+
+
 def test_install_from_local_wheel(tmp_path):
     pack = _make_pack(tmp_path)
     whl = _fake_wheel(tmp_path / "onnxruntime_directml-1.24.4-cp312-cp312-win_amd64.whl")

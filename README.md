@@ -2,7 +2,7 @@
 
 TIFF / PNG / JPG / 双层 PDF（可搜索 PDF）互转，**外加档案场景的分件合并**。本地 Electron 桌面工具，批量处理、流水线架构，面向非技术用户（应用内含使用帮助与《[用户操作手册](docs/手册/用户操作手册.md)》）。
 
-**当前版本：1.3.1（Windows 10/11 64 位）**。桌面交付物为 Electron 安装程序与便携版（`pnpm electron:dist` 产出，见
+**当前版本：1.9.1（Windows 10/11 64 位）**。桌面交付物为 Electron 安装程序与便携版（`pnpm electron:dist` 产出，见
 [构建交付包](#构建交付包electron-便携版)）。旧 pywebview 安装包/绿色包为 1.2.3 及以前的历史交付，
 相应构建管线已于 2026-11-21 移除；交付状态与验收证据见 [`docs/交付/`](docs/交付/README.md)。
 

@@ -145,6 +145,42 @@ def _log(t: Task, level: str, msg: str) -> None:
     bus.publish("log", {"task_id": t.id, "level": level, "msg": msg})
 
 
+def _is_dml_engine(eng) -> bool:
+    """识别 DML 包；只依据引擎元数据，不把普通 CPU OCR 错误触发成降级。"""
+    provider = str(getattr(eng, "provider", "")).strip().lower()
+    pack_id = str(getattr(eng, "pack_id", "")).strip().lower()
+    return provider in ("dml", "dml_gpu") or pack_id.endswith("-amd-dml")
+
+
+def _is_dml_ocr_fallback_error(exc: Exception) -> bool:
+    """DML OCR 调用内允许降级的故障；函数仅由 OCR 调用异常处理器调用。"""
+    # RemoteEngineError explicitly marks whether the subprocess failed while running
+    # OCR. Do not let a frame-decode/transport-payload allocation message bypass that
+    # stage boundary via the generic allocation-text matching below.
+    remote_runtime_error = getattr(exc, "remote_runtime_error", None)
+    if remote_runtime_error is not None:
+        return bool(remote_runtime_error)
+    message = f"{type(exc).__name__}: {exc}".lower().replace("_", " ").replace("-", " ")
+    allocation_terms = (
+        "bad allocation", "bad alloc", "out of memory", "memory allocation",
+        "allocation failed", "allocation failure", "alloc failed",
+        "failed to allocate", "unable to allocate", "cannot allocate",
+        "could not allocate", "resource exhausted", "resources exhausted",
+        "resource exhaustion", "insufficient memory", "not enough memory",
+    )
+    return (
+        isinstance(exc, (MemoryError, UnicodeDecodeError))
+        or any(term in message for term in allocation_terms)
+        or bool(getattr(exc, "remote_runtime_error", False))
+    )
+
+
+def _exception_summary(exc: Exception, limit: int = 240) -> str:
+    """适合普通任务日志的单行异常摘要，不包含远程 traceback。"""
+    text = " ".join(f"{type(exc).__name__}: {exc}".split())
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
 def _print_trace_exc() -> None:
     """把当前异常堆栈打到 stderr，但**绝不允许它反过来影响任务**。
 
@@ -486,7 +522,10 @@ def plan_split(
     volume_warnings = []
     if declared is not None:
         if not declared["ok"]:
-            raise ValueError("分件表声明阻塞：" + "；".join(declared["blocked"]))
+            validation = sheet.resolve_rows(rows_raw, 0, mode="volume", declared=declared)
+            problems = sheet.validation_problems(validation, rows_raw)
+            details = "；".join(p["message"] for p in problems[:3]) or "请核对案卷级档号、页号连续性和目录绑定"
+            raise ValueError(f"分件表校验未通过，本次没有生成结果。{details} 请修正后重试。")
         streams = volumes_mod.build_volume_streams(entries, source_root, counts={}, count_missing=False)
         if not streams:
             raise ValueError("声明规划需要案卷子目录")
@@ -948,6 +987,13 @@ class Task:
     readers: dict = field(default_factory=dict)  # {mode:"single"|"parallel",concurrency:N}
     claimed: list = field(default_factory=list)  # 跨任务预占的输出路径（AUD-06 同目标）
     scan_index: Scan | None = None
+    # Appended to preserve the positional constructor order of existing Task fields.
+    ocr_fallback_count: int = 0  # 当前任务中降级到 CPU 的线程引擎数
+    ocr_fallback: bool = False
+    ocr_fallback_reason: str = ""
+    _ocr_fallback_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
 
     def summary(self, include_failures: bool = False) -> dict:
         return {
@@ -955,6 +1001,9 @@ class Task:
             "target": self.target,
             "status": self.status,
             "engine": self.engine_name or metrics.engine,
+            "ocr_fallback": self.ocr_fallback,
+            "ocr_fallback_count": self.ocr_fallback_count,
+            "ocr_fallback_reason": self.ocr_fallback_reason,
             "files": [
                 {
                     "name": f.name,
@@ -2310,7 +2359,9 @@ class Pipeline:
                 else:
                     assert stream is not None
                     fr = stream.frame(p - 1)
-                fr, _deg = self._orient_frame(fr, t)
+                fr, _deg = self._orient_frame(
+                    fr, t, f"[{idx}/{n}] {fs.name} 第 {p} 页 OCR"
+                )
                 if _deg:
                     stat["orient"] += 1
                 stat["pages"] += 1
@@ -2319,7 +2370,9 @@ class Pipeline:
                 if not need_ocr:
                     yield fr, [], 0  # 普通 PDF / 多页 TIF：完全不调用 OCR
                     continue
-                page_lines, _ms = self._ocr_oriented(fr, _deg)
+                page_lines, _ms = self._ocr_oriented(
+                    fr, _deg, t=t, context=f"[{idx}/{n}] {fs.name} 第 {p} 页 OCR"
+                )
                 for b in self._boxes_from_lines(page_lines, fr, _deg):
                     b["page"] = pidx - 1
                     boxes.append(b)
@@ -2617,7 +2670,9 @@ class Pipeline:
                 if t.cancelled:
                     raise _Cancelled()
                 fr = stream.frame(p - 1)
-                fr, _deg = self._orient_frame(fr, t)
+                fr, _deg = self._orient_frame(
+                    fr, t, f"[{idx}/{n}] {g['name']} 第 {p} 页 OCR"
+                )
                 if _deg:
                     stat["orient"] += 1
                 stat["pages"] += 1
@@ -2631,7 +2686,9 @@ class Pipeline:
                 if not need_ocr:
                     yield fr, [], 0
                     continue
-                page_lines, _ms = self._ocr_oriented(fr, _deg)
+                page_lines, _ms = self._ocr_oriented(
+                    fr, _deg, t=t, context=f"[{idx}/{n}] {g['name']} 第 {p} 页 OCR"
+                )
                 # Indexed tasks expose aggregate progress only. The searchable
                 # text still goes into the PDF; avoid a second full OCR box list.
                 if aggregate is None:
@@ -2714,7 +2771,9 @@ class Pipeline:
                     f.stage_ms["decode"] = decode_ms
                     degs: list[int] = []
                     for i, fr in enumerate(frames):
-                        fr2, deg = self._orient_frame(fr, t)
+                        fr2, deg = self._orient_frame(
+                            fr, t, f"{f.name} 第 {i + 1} 页 OCR"
+                        )
                         frames[i] = fr2
                         degs.append(deg)
                     if any(degs):
@@ -2756,7 +2815,8 @@ class Pipeline:
 
             name = catalog.safe_filename(Path(t.source_folder).name) or _MERGE_STEM
         out = out_dir / f"{name}.pdf"
-        t.engine_name = metrics.engine
+        if not t.ocr_fallback:
+            t.engine_name = metrics.engine
         t0 = time.perf_counter()
         try:
             if need_ocr:
@@ -2865,14 +2925,93 @@ class Pipeline:
             raise ValueError(f"未知转换方向: {t.target}")
 
         # ---------- 方向 ----------
-    def _ocr_quick(self, frame, use_cls: bool = True):
+    def _create_cpu_ocr_engine(self):
+        """Create a warmed CPU OCR engine, closing it if initialization fails."""
+        from .core.ocr.factory import create_engine
+
+        cpu = create_engine("builtin-cpu")
+        try:
+            cpu.warmup()
+        except Exception:
+            self._close_engine(cpu)
+            raise
+        return cpu
+
+    def _switch_task_thread_to_cpu(self, t: Task, eng, context: str,
+                                   cause: Exception | None = None):
+        """只替换当前线程的 DML 引擎；任务标记使其它线程在下次 OCR 前跟进。"""
+        ident = threading.get_ident()
+        with t._ocr_fallback_lock:
+            t.ocr_fallback = True
+            if cause is not None and not t.ocr_fallback_reason:
+                t.ocr_fallback_reason = _exception_summary(cause)
+
+            with self._engine_lock:
+                current = self._engines.get(ident, eng)
+                if current is not None and not _is_dml_engine(current):
+                    return current
+                # The failed DML call has returned on this thread; remove and close only
+                # its own engine before warming CPU. A failed CPU warmup must not leave
+                # the broken remote process registered for a later task.
+                self._engines.pop(ident, None)
+            if current is not None:
+                self._close_engine(current)
+
+            cpu = self._create_cpu_ocr_engine()
+            with self._engine_lock:
+                self._engines[ident] = cpu
+
+            t.ocr_fallback_count += 1
+            t.engine_name = cpu.name
+            metrics.engine = cpu.name
+            metrics.device = cpu.device
+            reason = _exception_summary(cause) if cause is not None else (
+                t.ocr_fallback_reason or "任务中的其他 worker 已触发降级"
+            )
+            _log(
+                t, "warning",
+                f"{context} DirectML→builtin-cpu 降级，关闭当前线程 DML 引擎；"
+                f"本次 OCR 页会重试/后续复用 CPU；原因：{reason}",
+            )
+            return cpu
+
+    def _ocr_call(self, t: Task | None, call, context: str):
+        """只包住真正的 OCR 调用：DML 运行错误可降级，最多在 CPU 重试一次。"""
+        if t is not None and t.ocr_fallback:
+            with self._engine_lock:
+                current = self._engines.get(threading.get_ident())
+            # 尚未拿过引擎的线程直接以 CPU 起步；不能为一个未使用过的线程
+            # 增加一次降级计数，也不需要先创建再关掉 DML。
+            if current is None:
+                eng = self._create_cpu_ocr_engine()
+                with self._engine_lock:
+                    self._engines[threading.get_ident()] = eng
+                t.engine_name = eng.name
+                metrics.engine = eng.name
+                metrics.device = eng.device
+            elif _is_dml_engine(current):
+                eng = self._switch_task_thread_to_cpu(t, current, context)
+            else:
+                eng = current
+        else:
+            eng = self.engine()
+        try:
+            return call(eng)
+        except Exception as exc:
+            if t is None or not _is_dml_engine(eng) or not _is_dml_ocr_fallback_error(exc):
+                raise
+            cpu = self._switch_task_thread_to_cpu(t, eng, context, exc)
+            return call(cpu)  # 单次 CPU 重试；失败原样交给调用方
+
+    def _ocr_quick(self, frame, use_cls: bool = True, t: Task | None = None,
+                   context: str = "方向判定"):
         """判向用的轻量 OCR：本线程引擎，但**不计**指标（避免污染吞吐统计）。
 
         ``use_cls=False`` 关掉 180° 分类器，用于「哪个候选是正立」的投票。
         """
-        return self.engine().run(frame, use_cls=use_cls)
+        return self._ocr_call(t, lambda eng: eng.run(frame, use_cls=use_cls), context)
 
-    def _orient_frame(self, frame, t: Task | None = None):
+    def _orient_frame(self, frame, t: Task | None = None, ocr_context: str = "OCR"):
         """人工兜底旋转 + 判「文字方向」，返回 ``(frame_out, deg_text)``。
 
         ``frame_out`` 只在**人工 ``rotate_deg``** 时被旋转（那是用户明确要求改产物方向）；
@@ -2903,7 +3042,12 @@ class Pipeline:
         small = orient.downscale(frame)
         # 真判据：OCR 框是「扁而宽」（横排）还是「高而窄」（竖排）。
         # 只看投影会把「窄栏排版」的正常页误判成侧躺（考卷里有 24 页中招）。
-        base_lines = self._ocr_quick(small)
+        if t is None:
+            base_lines = self._ocr_quick(small)
+        else:
+            base_lines = self._ocr_quick(
+                small, t=t, context=f"{ocr_context} 判向基准"
+            )
         if (len(base_lines) < orient.MIN_BOXES
                 or orient.vertical_ratio(base_lines) < orient.VERTICAL_BOX_RATIO):
             return frame, 0
@@ -2912,7 +3056,14 @@ class Pipeline:
         # 两个候选的识别分就都一样了（实测 0.996 vs 0.987），判向失去判据。
         # 关掉之后正立候选 ≈0.99、颠倒候选 ≈0.63，区分度足够。
         for deg in (90, 270):
-            lines = self._ocr_quick(orient.rotate_cw(small, deg), use_cls=False)
+            rotated = orient.rotate_cw(small, deg)
+            if t is None:
+                lines = self._ocr_quick(rotated, use_cls=False)
+            else:
+                lines = self._ocr_quick(
+                    rotated, use_cls=False, t=t,
+                    context=f"{ocr_context} 判向 {deg}° 候选",
+                )
             cands.append((deg, orient.text_score(lines), orient.align_score(lines), len(lines)))
         usable = [c for c in cands if c[3] >= 2] or cands
         pick = max(usable, key=lambda c: (round(c[1], 3), c[3]))
@@ -2930,9 +3081,12 @@ class Pipeline:
                  f"识别分 {[round(c[1], 3) for c in cands]}，行数 {[c[3] for c in cands]}）")
         return frame, best_deg
 
-    def _ocr_oriented(self, frame, deg: int):
+    def _ocr_oriented(self, frame, deg: int, t: Task | None = None,
+                      context: str = "OCR"):
         """把图顺时针转 ``deg`` 再 OCR（只为识别，帧本身不改）。"""
-        return self._ocr_page(orient.rotate_cw(frame, deg) if deg else frame)
+        return self._ocr_page(
+            orient.rotate_cw(frame, deg) if deg else frame, t=t, context=context
+        )
 
     @staticmethod
     def _boxes_from_lines(lines, frame, deg: int) -> list[dict]:
@@ -2952,17 +3106,27 @@ class Pipeline:
         return out
 
     # ---------- 各转换路径 ----------
-    def _ocr_page(self, frame):
-        eng = self.engine()  # 本线程引擎：DML 会话不可共享，也因此无需上锁
+    def _ocr_page(self, frame, t: Task | None = None, context: str = "OCR"):
+        """对已解码页面执行 OCR；失败降级边界严格限制在引擎调用周围。"""
         t0 = time.perf_counter()
-        lines = eng.run(frame)
+        lines = self._ocr_call(t, lambda eng: eng.run(frame), context)
         ms = (time.perf_counter() - t0) * 1000.0
         metrics.add_pages(1, "ocr", ms)
         return lines, ms
 
-    def _ocr_batch_pages(self) -> int:
+    def _ocr_batch_pages(self, t: Task | None = None) -> int:
         """一次送几页：引擎包声明 > ``OV_OCR_BATCH_PAGES`` > 1（逐页，旧行为）。"""
-        eng = self.engine()
+        with self._engine_lock:
+            eng = self._engines.get(threading.get_ident())
+        if eng is None and t is not None and t.ocr_fallback:
+            eng = self._create_cpu_ocr_engine()
+            with self._engine_lock:
+                self._engines[threading.get_ident()] = eng
+            t.engine_name = eng.name
+            metrics.engine = eng.name
+            metrics.device = eng.device
+        elif eng is None:
+            eng = self.engine()
         n = int(getattr(eng, "batch_pages", 0) or 0)
         if n <= 0:
             n = int(settings.OCR_BATCH_PAGES or 0)
@@ -2972,10 +3136,10 @@ class Pipeline:
         """成批识别（``frames`` 已判向、未旋转）。
 
         返回 ``(逐页 lines, 总耗时 ms)``。批量大小 1 时与 ``_ocr_oriented`` 逐页等价；
-        批量 >1 时 det 仍逐页、cls/rec 合并成大批次（GPU 才有活干）。
+        批量 >1 时 det 仍逐页、cls/rec 合并成大批次（GPU 才有活干）。如果 DML
+        批调用失败，整批在 CPU 上按页重试；解码和 PDF 写盘都不在降级异常边界内。
         """
-        eng = self.engine()
-        size = self._ocr_batch_pages()
+        size = self._ocr_batch_pages(t)
         out: list[list] = []
         total_ms = 0.0
         i = 0
@@ -2987,15 +3151,25 @@ class Pipeline:
             oriented = [
                 orient.rotate_cw(fr, d) if d else fr for fr, d in zip(part, part_degs)
             ]
+
+            def _run_batch(eng, frames=oriented):
+                # CPU fallback uses bounded one-page calls so retry cannot recreate
+                # the same oversized batch that exhausted the DML engine.
+                if t is not None and t.ocr_fallback:
+                    return [eng.run(fr) for fr in frames]
+                try:
+                    return eng.run_many(frames)
+                except AttributeError:  # 老引擎只有逐页接口
+                    return [eng.run(fr) for fr in frames]
+
             t0 = time.perf_counter()
-            try:
-                got = eng.run_many(oriented)
-            except AttributeError:  # 老引擎只有逐页接口
-                got = [eng.run(fr) for fr in oriented]
+            got = self._ocr_call(
+                t, _run_batch, f"{t.target if t else 'OCR'} 第 {i + 1}-{i + len(part)} 页 OCR"
+            )
             total_ms += (time.perf_counter() - t0) * 1000.0
             out.extend(got)
             i += size
-        metrics.add_pages(len(frames), "ocr", total_ms / max(len(frames), 1))
+        metrics.add_pages(len(out), "ocr", total_ms / max(len(out), 1))
         return out, total_ms
 
     def _ensure_complete_frames(self, src: Path, got: int, f: FileState) -> None:
@@ -3031,7 +3205,9 @@ class Pipeline:
         # 产物页面保持源方向，文字层由 degs 映射回原位。
         degs: list[int] = []
         for i, fr in enumerate(frames):
-            fr2, deg = self._orient_frame(fr, t)
+            fr2, deg = self._orient_frame(
+                fr, t, f"{f.name} 第 {i + 1} 页 OCR"
+            )
             frames[i] = fr2
             degs.append(deg)
         if any(degs):
@@ -3055,7 +3231,8 @@ class Pipeline:
             # 高亮框**不**留在 t.boxes：_finish_task 收尾会清空它（任务结束即释放），
             # /api/boxes 要能随时读到，所以统一落盘 sidecar（与分件/合并路径一致）
             f.stage_ms["ocr"] = ocr_ms
-            t.engine_name = metrics.engine
+            if not t.ocr_fallback:
+                t.engine_name = metrics.engine
         else:
             f.pages_done = len(frames)
 

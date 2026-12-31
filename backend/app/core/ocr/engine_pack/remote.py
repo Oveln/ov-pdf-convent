@@ -15,7 +15,11 @@ from .manifest import PackManifest
 
 
 class RemoteEngineError(RuntimeError):
-    pass
+    """Remote transport/runtime failure, annotated by its source for safe fallback."""
+
+    def __init__(self, message: str, *, remote_runtime_error: bool = False):
+        super().__init__(message)
+        self.remote_runtime_error = remote_runtime_error
 
 
 class RemoteEngine:
@@ -70,13 +74,33 @@ class RemoteEngine:
             except (BrokenPipeError, OSError) as exc:
                 raise RemoteEngineError(
                     f"识别引擎 {self.pack.id} 的通道已断开：本次识别已停止。"
-                    f"请在引擎页重新启动引擎后重试（技术信息：{exc}）。"
+                    f"请在引擎页重新启动引擎后重试（技术信息：{exc}）。",
+                    remote_runtime_error=msg.get("op") in ("run", "run_many"),
                 ) from exc
-            kind, payload = self._recv()
+            try:
+                kind, payload = self._recv()
+            except (RemoteEngineError, OSError) as exc:
+                if msg.get("op") not in ("run", "run_many"):
+                    raise
+                raise RemoteEngineError(
+                    f"识别引擎 {self.pack.id} 执行 OCR 时远程进程失效：{exc}",
+                    remote_runtime_error=True,
+                ) from exc
         if kind == "error":
+            # Worker marks errors raised by engine.run/run_many explicitly. Errors while
+            # decoding the transferred frame or serializing OCR output stay non-fallback.
+            if isinstance(payload, dict):
+                detail = str(payload.get("error") or payload)
+                is_ocr_runtime_error = payload.get("stage") == "ocr"
+            else:  # tolerate error strings from older workers without broad fallback
+                detail = str(payload)
+                is_ocr_runtime_error = False
             raise RemoteEngineError(
-                f"识别引擎 {self.pack.id} 返回错误：{payload}；本次这一页没有识别结果。"
-                f"请查看任务日志中的详细信息后重试。"
+                f"识别引擎 {self.pack.id} 返回错误：{detail}；本次这一页没有识别结果。"
+                f"请查看任务日志中的详细信息后重试。",
+                remote_runtime_error=(
+                    msg.get("op") in ("run", "run_many") and is_ocr_runtime_error
+                ),
             )
         if kind != expect:
             raise RemoteEngineError(

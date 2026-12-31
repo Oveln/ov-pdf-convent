@@ -49,7 +49,9 @@ def derive_declared_volumes(rows, directories, mode) -> DeclaredPlan:
     dirs = [str(d.get("name") or d.get("path") or "") if isinstance(d, dict)
             else str(d) for d in directories]
     groups = []
+    source_numbers = []
     for raw in rows:
+        source_numbers.append(raw.get("source_row") if isinstance(raw, dict) else None)
         row = SheetRow.from_dict(raw)
         if groups and groups[-1][0] == row.volume_no:
             groups[-1][1].append(row)
@@ -59,8 +61,11 @@ def derive_declared_volumes(rows, directories, mode) -> DeclaredPlan:
     # 先保留同名目录，防止推断抢占其它卷的精确绑定。
     exact_keys = {normalize(name) for name, _ in groups}
     serials = [_serial(name) for name, _ in groups]
+    first = 0
     for name, items in groups:
         reason = ""
+        code = "volume_binding"
+        problem_idx = first
         key = normalize(name)
         matches = [d for d in dirs if normalize(d) == key]
         binding = "name"
@@ -77,35 +82,62 @@ def derive_declared_volumes(rows, directories, mode) -> DeclaredPlan:
         elif not key or key in seen:
             reason = "卷号为空、重复或不连续"
         elif len(matches) != 1 or directory in used:
-            reason = f"卷号 {name} 无法唯一绑定目录（目录名：{'、'.join(dirs)}）"
+            sample = '、'.join((matches or dirs)[:4]) or '无'
+            reason = f"卷号 {name} 无法唯一绑定目录（目录名示例：{sample}），请检查来源层级和目录名"
         seen.add(key)
         if directory:
             used.add(directory)
         parsed = [parse_page_spec(r.page_spec) for r in items]
         last_start, last_end = parsed[-1]
         pages = max((max(a or 0, b or 0) for a, b in parsed), default=0)
-        if last_start is None or last_end is None:
-            reason = reason or "末件页号未写成闭区间（例：12-18）"
-        spans = []
-        for i, (start, end) in enumerate(parsed):
-            if end is None and i + 1 < len(parsed):
-                nxt = parsed[i + 1][0]
-                end = nxt - 1 if nxt is not None else None
-            if start is None or end is None or start < 1 or end < start:
-                reason = reason or "页号无效或终止页小于起始页"
-            else:
-                spans.append((start, end))
+        # 末行单值只声明起点；不能猜它恰好是一页。先报更早出现的空洞/重叠，
+        # 若前段连续，再指向尾件并给出闭区间写法。
+        tail_missing = not reason and last_start is not None and last_start > 0 and last_end is None
         cursor = 1
-        for start, end in spans:
-            if start != cursor:
-                reason = reason or "声明页号存在空洞、重叠或乱序（应从第 1 页连续排到尾页）"
+        for i, (start, end) in enumerate(parsed):
+            if reason:
+                break
+            if start is None or start < 1:
+                code, problem_idx = "invalid_page_spec", first + i
+                reason = f"档号 {items[i].file_no or '未填'} 的页号无效，请核对起止页"
+                break
+            if end is None:
+                if i == len(parsed) - 1:
+                    break
+                nxt = parsed[i + 1][0]
+                if nxt is None:
+                    code, problem_idx = "invalid_page_spec", first + i + 1
+                    reason = f"档号 {items[i + 1].file_no or '未填'} 的页号无法确定，请核对起始页"
+                    break
+                end = nxt - 1
+            if end < start:
+                code, problem_idx = "invalid_page_spec", first + i
+                reason = f"档号 {items[i].file_no or '未填'} 的页号无效，请核对起止页"
+                break
+            if start > cursor:
+                gap = str(cursor) if start == cursor + 1 else f"{cursor}-{start - 1}"
+                code, problem_idx = "uncovered", first + i
+                reason = f"第 {gap} 页没有分件覆盖（空洞），请核对相邻件的起止页"
+                break
+            if start < cursor:
+                code, problem_idx = "overlap", first + i
+                reason = f"第 {start} 页起存在重叠或乱序，请核对档号 {items[i].file_no or '未填'} 和上一件"
+                break
             cursor = end + 1
-        if cursor != pages + 1:
-            reason = reason or "声明页号未完整覆盖卷（末件应写到本卷最后一页）"
+        if not reason and tail_missing:
+            code, problem_idx = "declaration_incomplete", first + len(items) - 1
+            reason = (
+                f"末件页号未写成闭区间（档号 {items[-1].file_no or '未填'}）。"
+                f"请补上终止页，单页请填 {last_start}-{last_start}。"
+            )
         item = {"name": name, "dir": directory, "declared_pages": pages if last_end is not None else None,
-                "pages_in_sheet": pages, "binding": binding if directory else "",
+                "pages_in_sheet": pages if last_end is not None else None, "binding": binding if directory else "",
                 "page_basis": "declared", "actual_pages": None,
                 "ok": not reason, "reason": reason}
+        first += len(items)
+        if reason:
+            source_row = source_numbers[problem_idx] if 0 <= problem_idx < len(source_numbers) else None
+            item.update(problem_idx=problem_idx, problem_code=code, source_row=source_row)
         output.append(item)
         if reason:
             blocked.append(f"案卷 {name}：{reason}")

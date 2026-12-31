@@ -104,8 +104,8 @@ export const api = {
   validateSheet: (
     rows: SheetRow[],
     totalPages: number,
-    volumes?: { name: string; pages: number }[],
-    declared?: { name: string; declared_pages: number | null }[],
+    volumes?: { name: string; pages: number | null }[],
+    declared = false,
   ): Promise<SheetValidation> =>
     fetch('/api/sheet/validate', {
       method: 'POST',
@@ -113,7 +113,7 @@ export const api = {
       body: JSON.stringify({
         rows,
         total_pages: totalPages,
-        ...(declared ? { declared, page_basis: "pending" } : {}),
+        ...(declared ? { declared: true, page_basis: 'pending' } : {}),
         ...(volumes && volumes.length > 0 ? { volumes } : {}),
       }),
     }).then(j),
@@ -160,7 +160,7 @@ export const api = {
   exportSheetSummary: async (
     rows: SheetRow[],
     totalPages: number,
-    volumes?: { name: string; pages: number }[],
+    volumes?: { name: string; pages: number | null }[],
     filename = '分件统计.xlsx',
   ): Promise<void> =>
     downloadBlob('/api/sheet/summary', filename, {

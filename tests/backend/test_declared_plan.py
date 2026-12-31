@@ -54,6 +54,28 @@ def test_declared_blocks_invalid_without_order_fallback(rows, dirs, needle):
     assert needle in "；".join(plan["blocked"])
 
 
+def test_unknown_tail_does_not_create_zero_page_or_cross_volume_errors():
+    rows = [row("A", "1"), row("B", "1-3", "件2")]
+    result = routes.sheet_validate({"rows": rows, "declared": rows,
+        "volumes": [{"name": name, "pages": None} for name in ("A", "B")]})
+    assert not result["can_submit"] and result["declared_pages"] is None
+    assert result["volumes"][0]["actual_pages"] is None
+    assert result["rows"][0]["end"] == 0
+    assert result["problems"][0]["code"] == "declaration_incomplete"
+    assert result["overlaps"] == [] and not result["blocking_issues"]
+    assert len(result["warnings"]) == 1 and "1-1" in result["warnings"][0]
+    assert "实测 0" not in str(result) and "未加载页流" not in str(result)
+
+
+def test_declared_validation_retains_real_structure_errors():
+    rows = [row("A", "1-2"), row("A", "2-4")]
+    result = routes.sheet_validate({"rows": rows, "declared": rows, "volumes": [{"name": "A"}]})
+    assert not result["can_submit"]
+    assert {"dup_file_no", "overlap"} <= set(result["blocking_issues"])
+    assert result["overlaps"] == [[2, 2]]
+    assert "第 2 页" in result["blocked"][0]
+
+
 def test_shadow_declared_matches_sample_measurements(tmp_path, sample_png):
     rows = []
     for i in range(1, 4):
@@ -197,6 +219,24 @@ def test_declared_switch_off_restores_measured_validation(tmp_path, monkeypatch)
     validation = sheet.resolve_rows([row(spec="1-4")], 3, declared={"ok": True, "volumes": []})
     assert "end_gt_total" in validation["blocking_issues"]
     assert validation["page_basis"] == "measured"
+
+
+def test_gap_location_consistent_in_validate_preview_and_submit(tmp_path):
+    folder = tmp_path / "卷01"
+    folder.mkdir()
+    (folder / "a.pdf").write_bytes(b"unopened")
+    rows = [dict(row(spec="2-3"), source_row=7)]
+    result = routes.sheet_validate({"rows": rows, "volumes": [{"name": "卷01"}], "declared": True})
+    problem, = result["problems"]
+    assert problem["code"] == "uncovered" and problem["source_row"] == 7
+    options = {"rows": rows, "page_policy": "volume_lazy"}
+    payload = {"target": "split_merge", "source_folder": str(tmp_path), "options": options}
+    with pytest.raises(HTTPException) as preview:
+        routes.preview_task(payload)
+    with pytest.raises(HTTPException) as submit:
+        routes._create_task_sync(FormData({**payload, "options": json.dumps(options)}))
+    for message in (problem["message"], preview.value.detail, submit.value.detail):
+        assert "卷01" in message and "Excel 第 7 行" in message and "第 1 页没有分件覆盖" in message
 
 
 def test_pending_validation_defers_actual_bound_checks():

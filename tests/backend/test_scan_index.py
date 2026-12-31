@@ -263,7 +263,7 @@ def test_200k_bounded_scan_and_task(tmp_path, monkeypatch, isolated):
 
         monkeypatch.setattr(ix, "entry_stat", lambda path: (10001, 12345))
         monkeypatch.setattr(ix.archive, "PageStream", Frame)
-        monkeypatch.setattr(isolated, "_orient_frame", lambda frame, task: (frame, 0))
+        monkeypatch.setattr(isolated, "_orient_frame", lambda frame, task, ocr_context="OCR": (frame, 0))
         monkeypatch.setattr(pipeline_module, "_assemble_output_stream", encode)
         form["options"] = json.dumps({**json.loads(form["options"]), "export_meta": False})
         retry = isolated.tasks[post_create_task(form)["task_id"]]

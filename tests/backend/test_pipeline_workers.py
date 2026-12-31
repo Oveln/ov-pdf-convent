@@ -547,6 +547,373 @@ def test_direct_merge_parallel_groups(pipe, isolated_config, tmp_path):
     assert t.archive is not None
 
 
+# ---------------------------------------------------------------- OCR 内存降级
+
+
+class _DmlFallbackEngine:
+    """首个 OCR 运行出错的 DML 替身；后续任务页必须复用 builtin-cpu。"""
+
+    failure_message = "ONNXRuntimeError: bad allocation"
+    fail_barrier: threading.Barrier | None = None
+
+    def __init__(self, *, dml: bool, fail: bool = True):
+        self.provider = "dml" if dml else "cpu"
+        self.pack_id = "rapidocr-amd-dml" if dml else "builtin-cpu"
+        self.name = "fake-dml" if dml else "fake-cpu"
+        self.device = "gpu:amd:test" if dml else "cpu"
+        self.batch_pages = 1
+        self.closed = False
+        self.dml = dml
+        self.fail = fail
+        self.calls = 0
+        self.fail_barrier = type(self).fail_barrier if dml else None
+
+    def warmup(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+    def run(self, frame, use_cls: bool = True):
+        self.calls += 1
+        if self.dml and self.fail:
+            if self.fail_barrier is not None:
+                self.fail_barrier.wait(timeout=10)
+            if "UnicodeDecodeError" in self.failure_message:
+                from app.core.ocr.engine_pack.remote import RemoteEngineError
+
+                raise RemoteEngineError(
+                    self.failure_message, remote_runtime_error=True
+                )
+            raise RuntimeError(self.failure_message)
+        return []
+
+    def run_many(self, frames, use_cls: bool = True):
+        return [self.run(frame, use_cls=use_cls) for frame in frames]
+
+
+@pytest.mark.parametrize(
+    ("failure_message", "expected_reason"),
+    [
+        ("ONNXRuntimeError: bad allocation", "bad allocation"),
+        ("UnicodeDecodeError: invalid continuation byte", "unicodedecodeerror"),
+    ],
+)
+def test_direct_merge_dml_ocr_falls_back_retries_page_and_finishes(
+    pipe, isolated_config, monkeypatch, tmp_path, failure_message, expected_reason,
+):
+    """OCR bad allocation 重试当前页并完成输出；后续页不再新建 DML。"""
+    from app.core.ocr import factory as ocr_factory
+
+    settings.set_workers(1)
+    made: list[_DmlFallbackEngine] = []
+
+    def create(name=None):
+        engine = _DmlFallbackEngine(dml=name != "builtin-cpu")
+        if engine.dml:
+            engine.failure_message = failure_message
+        made.append(engine)
+        return engine
+
+    monkeypatch.setattr(ocr_factory, "create_engine", create)
+    src = tmp_path / "src"
+    _white_png(src / "卷A" / "1.png")
+    _white_png(src / "卷A" / "2.png")
+    out = tmp_path / "out"
+    task = pipe.create_task(
+        "direct_merge",
+        {"output_format": "searchable", "auto_rotate": False, "output_dir": str(out)},
+        [("1.png", src / "卷A" / "1.png"), ("2.png", src / "卷A" / "2.png")],
+        source_folder=str(src),
+    )
+
+    _wait(task)
+
+    assert task.status == "done", (task.status, task.error, task.logs[-5:])
+    assert all(item.status == "done" and item.pages_done == 2 for item in task.files)
+    assert (out / "卷A.pdf").is_file()
+    assert task.ocr_fallback is True
+    assert task.ocr_fallback_count == 1
+    assert expected_reason in task.ocr_fallback_reason.lower()
+    assert any(
+        "DirectML→builtin-cpu" in line and expected_reason in line.lower()
+        for line in task.logs
+    )
+    assert len(made) == 2  # one DML + one CPU, never a per-page DML recreation
+    assert made[0].calls == 1 and made[0].closed
+    assert made[1].calls == 2
+
+
+def test_dml_batch_allocation_error_retries_each_page_on_cpu(
+    pipe, monkeypatch,
+):
+    """DML 批调用分配失败后，CPU 逐页重试批内全部页面。"""
+    from app.core.ocr import factory as ocr_factory
+
+    made: list[_DmlFallbackEngine] = []
+
+    def create(name=None):
+        engine = _DmlFallbackEngine(dml=name != "builtin-cpu")
+        engine.batch_pages = 3
+        made.append(engine)
+        return engine
+
+    monkeypatch.setattr(ocr_factory, "create_engine", create)
+    task = Task(id="batch", target="image2pdf", options={}, status="running")
+    frames = [Image.new("RGB", (24, 18), "white") for _ in range(3)]
+
+    try:
+        lines, _elapsed = pipe._ocr_frames(frames, [0, 0, 0], task)
+    finally:
+        for frame in frames:
+            frame.close()
+
+    assert lines == [[], [], []]
+    assert task.ocr_fallback is True
+    assert len(made) == 2
+    assert made[0].calls == 1 and made[0].closed
+    assert made[1].calls == 3
+
+
+def test_parallel_groups_fallback_to_cpu_without_cross_thread_engine_replacement(
+    pipe, isolated_config, monkeypatch, tmp_path,
+):
+    """多个 worker 同时遇到 DML 错误时各自隔离替换，并完成所有组。"""
+    from app.core.ocr import factory as ocr_factory
+
+    settings.set_workers(2)
+    _DmlFallbackEngine.fail_barrier = threading.Barrier(2)
+    made: list[_DmlFallbackEngine] = []
+
+    def create(name=None):
+        engine = _DmlFallbackEngine(dml=name != "builtin-cpu")
+        made.append(engine)
+        return engine
+
+    monkeypatch.setattr(ocr_factory, "create_engine", create)
+    src = tmp_path / "src"
+    _white_png(src / "卷A" / "1.png")
+    _white_png(src / "卷B" / "1.png")
+    out = tmp_path / "out"
+    task = pipe.create_task(
+        "direct_merge",
+        {"output_format": "searchable", "auto_rotate": False, "output_dir": str(out)},
+        [("a.png", src / "卷A" / "1.png"), ("b.png", src / "卷B" / "1.png")],
+        source_folder=str(src),
+    )
+
+    try:
+        _wait(task)
+    finally:
+        _DmlFallbackEngine.fail_barrier = None
+
+    assert task.status == "done", (task.status, task.error, task.logs[-5:])
+    assert all(file.status == "done" for file in task.files)
+    assert all((out / f"卷{volume}.pdf").is_file() for volume in ("A", "B"))
+    assert task.ocr_fallback is True
+    assert task.ocr_fallback_count == 2
+    assert len(made) == 4  # 每线程一个 DML 替换为自己的 CPU；不关别的线程实例
+    assert all(engine.closed for engine in made if engine.dml)
+    assert all(engine.calls == 1 for engine in made if not engine.dml)
+
+
+def test_fallback_does_not_close_another_threads_active_dml_engine(
+    pipe, monkeypatch,
+):
+    """另一个 worker 降级时，不得关闭仍在执行 OCR 的线程专属 DML 引擎。"""
+    from app.core.ocr import factory as ocr_factory
+
+    started = threading.Event()
+    release = threading.Event()
+    worker_ready = threading.Event()
+    made_cpu: list[_DmlFallbackEngine] = []
+    thread_result: list[object] = []
+
+    class _BlockingDml:
+        provider = "dml"
+        pack_id = "rapidocr-amd-dml"
+        name = "blocking-dml"
+        device = "gpu:amd:test"
+
+        def __init__(self):
+            self.closed = False
+
+        def run(self, frame, use_cls: bool = True):
+            started.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("test did not release OCR worker")
+            return []
+
+        def close(self):
+            self.closed = True
+
+    def create(name=None):
+        engine = _DmlFallbackEngine(dml=False)
+        made_cpu.append(engine)
+        return engine
+
+    monkeypatch.setattr(ocr_factory, "create_engine", create)
+    task = Task(id="thread-isolation", target="direct_merge", options={}, status="running")
+    frame = Image.new("RGB", (20, 16), "white")
+    slow = _BlockingDml()
+
+    def active_worker():
+        with pipe._engine_lock:
+            pipe._engines[threading.get_ident()] = slow
+        worker_ready.set()
+        try:
+            thread_result.append(
+                pipe._ocr_call(task, lambda eng: eng.run(frame), "并发隔离测试")
+            )
+        except Exception as exc:  # capture thread failures for the parent assertion
+            thread_result.append(exc)
+
+    worker = threading.Thread(target=active_worker)
+    worker.start()
+    try:
+        assert worker_ready.wait(timeout=5)
+        assert started.wait(timeout=5)
+        failing = _DmlFallbackEngine(dml=True)
+        with pipe._engine_lock:
+            pipe._engines[threading.get_ident()] = failing
+        assert pipe._ocr_call(task, lambda eng: eng.run(frame), "触发降级测试") == []
+        assert slow.closed is False
+    finally:
+        release.set()
+        worker.join(timeout=5)
+        frame.close()
+
+    assert not worker.is_alive()
+    assert thread_result == [[]]
+    assert slow.closed is False
+    assert failing.closed is True
+    assert len(made_cpu) == 1
+
+
+def test_source_decode_error_does_not_start_ocr_fallback(
+    pipe, isolated_config, monkeypatch, tmp_path,
+):
+    """取源页时出错直接失败，不能误判为 DML OCR 故障。"""
+    from app.core import archive
+    from app.core.ocr import factory as ocr_factory
+
+    settings.set_workers(1)
+    made: list[_DmlFallbackEngine] = []
+
+    def create(name=None):
+        engine = _DmlFallbackEngine(dml=True)
+        made.append(engine)
+        return engine
+
+    def fail_decode(self, page):
+        raise OSError("source image decode failed")
+
+    monkeypatch.setattr(ocr_factory, "create_engine", create)
+    monkeypatch.setattr(archive.PageStream, "frame", fail_decode)
+    src = tmp_path / "src"
+    _white_png(src / "卷A" / "1.png")
+    task = pipe.create_task(
+        "direct_merge",
+        {"output_format": "searchable", "auto_rotate": False,
+         "output_dir": str(tmp_path / "out")},
+        [("1.png", src / "卷A" / "1.png")],
+        source_folder=str(src),
+    )
+
+    _wait(task)
+
+    assert task.status == "error"
+    assert "source image decode failed" in task.files[0].error.lower()
+    assert task.ocr_fallback is False
+    assert made == []
+
+
+def test_remote_runtime_errors_are_marked_only_for_ocr_calls():
+    """Remote DML runtime errors (including UnicodeDecodeError text) are safe to fallback."""
+    from types import SimpleNamespace
+
+    from app.core.ocr.engine_pack.remote import RemoteEngine, RemoteEngineError
+    from app.pipeline import _is_dml_ocr_fallback_error
+
+    class _Conn:
+        def send(self, _message):
+            pass
+
+    remote = object.__new__(RemoteEngine)
+    remote._io_lock = threading.Lock()
+    remote._conn = _Conn()
+    remote.pack = SimpleNamespace(id="rapidocr-amd-dml")
+    remote._recv = lambda: (
+        "error",
+        {"stage": "ocr", "error": "UnicodeDecodeError: invalid continuation byte"},
+    )
+
+    with pytest.raises(RemoteEngineError) as run_error:
+        remote._call({"op": "run"}, "lines")
+    assert run_error.value.remote_runtime_error is True
+    assert _is_dml_ocr_fallback_error(run_error.value) is True
+
+    with pytest.raises(RemoteEngineError) as warmup_error:
+        remote._call({"op": "warmup"}, "ok")
+    assert warmup_error.value.remote_runtime_error is False
+
+    remote._recv = lambda: ("error", {"stage": "frame_decode", "error": "bad bytes"})
+    with pytest.raises(RemoteEngineError) as decode_error:
+        remote._call({"op": "run"}, "lines")
+    assert decode_error.value.remote_runtime_error is False
+    assert _is_dml_ocr_fallback_error(decode_error.value) is False
+
+    remote._recv = lambda: ("error", {"stage": "ocr_io", "error": "disk full"})
+    with pytest.raises(RemoteEngineError) as io_error:
+        remote._call({"op": "run"}, "lines")
+    assert io_error.value.remote_runtime_error is False
+    assert _is_dml_ocr_fallback_error(io_error.value) is False
+
+    allocation_during_frame_decode = RemoteEngineError(
+        "bad allocation while decoding frame", remote_runtime_error=False
+    )
+    assert _is_dml_ocr_fallback_error(allocation_during_frame_decode) is False
+
+
+def test_non_ocr_write_error_is_not_swallowed_by_ocr_fallback(
+    pipe, isolated_config, monkeypatch, tmp_path,
+):
+    """PDF 写盘异常仍使组失败，不应创建 CPU 引擎来掩盖错误。"""
+    from app.core import searchable
+    from app.core.ocr import factory as ocr_factory
+
+    settings.set_workers(1)
+    made: list[_DmlFallbackEngine] = []
+
+    def create(name=None):
+        engine = _DmlFallbackEngine(dml=name != "builtin-cpu", fail=False)
+        made.append(engine)
+        return engine
+
+    def fail_write(pages, *args, **kwargs):
+        list(pages)  # Ensure OCR ran before the simulated PDF disk failure.
+        raise OSError("disk is full")
+
+    monkeypatch.setattr(ocr_factory, "create_engine", create)
+    monkeypatch.setattr(searchable, "build_searchable_pdf_iter", fail_write)
+    src = tmp_path / "src"
+    _white_png(src / "卷A" / "1.png")
+    out = tmp_path / "out"
+    task = pipe.create_task(
+        "direct_merge",
+        {"output_format": "searchable", "auto_rotate": False, "output_dir": str(out)},
+        [("1.png", src / "卷A" / "1.png")],
+        source_folder=str(src),
+    )
+
+    _wait(task)
+
+    assert task.status == "error"
+    assert "disk is full" in task.files[0].error.lower()
+    assert task.ocr_fallback is False
+    assert len(made) == 1 and made[0].calls == 1
+
+
 # ---------------------------------------------------------------- 引擎切换守卫
 
 

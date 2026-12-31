@@ -131,6 +131,8 @@ export interface BoxLine {
  * start/end 是卷内页码（按案卷目录分卷时每卷从 1 起算），g_start/g_end 是全局页号。
  */
 export interface SheetRow {
+  /** 导入时在首个工作表中的行号，编辑和排序时保留 */
+  source_row?: number
   idx: number
   volume_no: string
   file_no: string
@@ -170,6 +172,15 @@ export interface VolumeCheck {
 }
 
 export interface SheetValidation {
+  problems?: {
+    code: string
+    severity: string
+    message: string
+    hint: string
+    idx?: number | null
+    source_row?: number | null
+    volume_no?: string
+  }[]
   page_basis?: string
   declared_pages?: number | null
   blocked?: string[]
@@ -215,6 +226,10 @@ export const ISSUE_LABELS: Record<string, string> = {
   empty_title: '题名为空',
   page_spec_unparsed: '页号无法解析',
   volume_page_out: '超出本卷页数',
+  volume_binding: '卷号与目录不匹配',
+  declaration_incomplete: '末件缺终止页',
+  invalid_page_spec: '请核对起止页',
+  uncovered: '前面有未覆盖页',
 }
 
 /** 阻塞项问题码（与后端 BLOCKING_CODES 一致）：影响校验 ok；其余（empty_title）只提示 */

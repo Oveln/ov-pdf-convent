@@ -41,7 +41,7 @@ import {
   autoRows,
   blankRow,
   importRows,
-  parsePageSpec,
+  validationMessages,
   recalcRows,
   scanVolumes,
   toSheetRow,
@@ -162,10 +162,6 @@ export function SplitPage({
   const [scan, setScanState] = useState<ScanResult | null>(() => (cached?.scan as ScanResult) ?? null)
   // 与每次写入同步，事件处理不能依赖 React updater 的执行时机。
   const scanRef = useRef(scan)
-  const setScan = useCallback((next: ScanResult | null) => {
-    scanRef.current = next
-    setScanState(next)
-  }, [])
   const pendingTerminalRef = useRef<TerminalPages | null>(null)
   const scanFolderRef = useRef<(folder: string) => Promise<void>>(async () => {})
   const [scanning, setScanning] = useState(false)
@@ -242,6 +238,28 @@ export function SplitPage({
   const selectedRef = useRef<Set<number>>(new Set())
   const validateTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const validateSeq = useRef(0)
+  const importSeq = useRef(0)
+  const previewSeq = useRef(0)
+  const [importing, setImporting] = useState(false)
+  const [sheetRev, setSheetRev] = useState(0)
+
+  // 输入变化时同步作废请求，不能等下一次防抖回调才更新序号。
+  const invalidateValidation = useCallback(() => {
+    ++validateSeq.current
+    ++previewSeq.current
+    if (validateTimer.current) clearTimeout(validateTimer.current)
+    validateTimer.current = null
+    setValidation(null)
+    setValidateError('')
+    setValidating(false)
+    setPreview(null)
+    setPreviewing(false)
+  }, [])
+  const setScan = useCallback((next: ScanResult | null) => {
+    invalidateValidation()
+    scanRef.current = next
+    setScanState(next)
+  }, [invalidateValidation])
   const deleteRef = useRef<() => void>(() => {})
   // in-flight 锁：setSubmitting 之后按钮才禁用，同一帧双击会建两个任务
   const submitLock = useRef(false)
@@ -276,7 +294,7 @@ export function SplitPage({
   useEffect(() => {
     inputRevRef.current += 1
     setInputRev(inputRevRef.current)
-  }, [srcFolder, scan, rows, opt, extra, outFolder])
+  }, [srcFolder, scan, sheetRev, mode, opt, extra, outFolder])
 
   // 切页签会把本页卸载：状态写回 tabState（File 之类的只留在内存里）
   // namePatternMigrationRev 记录模板迁移版本，使历史默认只升级一次（不因切页签/刷新反复改写）
@@ -442,121 +460,75 @@ export function SplitPage({
   }, [])
 
   /* ---------------- 分件表校验 ---------------- */
-  const runValidate = useCallback(
-    (next: EditableRow[]) => {
-      // 补页期间页数不全：校验会误报「卷页数不足」，不校验；补完自动重跑（见下）
-      if (pagesPending) {
+  const runValidate = useCallback((next: EditableRow[]) => {
+    if (!next.length || pagesPending || scanning || importing || sourceStale || !scan || scan.scan_id) return
+    const seq = ++validateSeq.current
+    setValidating(true)
+    setValidateError('')
+    // 卷号、页号、绑定都由服务端从同一份行数据推导。
+    api.validateSheet(next.map(toSheetRow), totalPages, volumePages ?? undefined, declaredMode)
+      .then((v) => {
+        if (seq !== validateSeq.current || scan !== scanRef.current) return
+        if (!Array.isArray(v.rows) || v.rows.length !== next.length) {
+          throw new Error('返回的行数与当前分件表不一致，请重试校验。')
+        }
+        // 卷级问题也要能从“只看问题”筛选到对应行。
+        const byRow = new Map<number, string[]>()
+        for (const problem of v.problems ?? []) {
+          if (problem.severity !== 'error' || problem.idx == null) continue
+          const codes = byRow.get(problem.idx) ?? []
+          codes.push(problem.code)
+          byRow.set(problem.idx, codes)
+        }
+        const checked = next.map((row, i) => {
+          const { start, end, pages, g_start, g_end, issues } = v.rows[i]
+          const codes = new Set([...(issues ?? []), ...(byRow.get(i) ?? [])])
+          return { ...row, start, end, pages, g_start, g_end, issues: [...codes] }
+        })
+        rowsRef.current = checked
+        setRows(checked)
+        setValidation(v)
+      })
+      .catch((e) => {
+        if (seq !== validateSeq.current) return
         setValidation(null)
-        setValidateError('')
-        return
-      }
-      if (next.length === 0) {
-        setValidation(null)
-        setValidating(false)
-        setValidateError('')
-        return
-      }
-      const seq = validateSeq.current + 1
-      validateSeq.current = seq
-      setValidating(true)
-      setValidateError('')
-      api
-        .validateSheet(next.map(toSheetRow), totalPages, volumePages ?? undefined,
-          declaredMode ? Array.from(new Set(next.map((r) => r.volume_no))).map((name) => {
-            const group = next.filter((r) => r.volume_no === name)
-            const last = parsePageSpec(group[group.length - 1].page_spec)
-            return { name, declared_pages: last.explicit ? Math.max(...group.map((r) => {
-              const span = parsePageSpec(r.page_spec)
-              return span.end ?? span.start ?? 0
-            })) : null }
-          }) : undefined)
-        .then((v) => {
-          if (seq !== validateSeq.current) return
-          setValidation(v)
-          setRows((cur) => {
-            if (!Array.isArray(v.rows) || v.rows.length !== cur.length) return cur
-            return cur.map((r, i) => {
-              const s = v.rows[i]
-              return {
-                ...r,
-                start: s.start,
-                end: s.end,
-                pages: s.pages,
-                g_start: s.g_start,
-                g_end: s.g_end,
-                issues: s.issues ?? [],
-              }
-            })
-          })
-        })
-        .catch((e) => {
-          if (seq === validateSeq.current) {
-            setValidation(null)
-            setValidateError(failureText('分件表校验失败', e))
-          }
-        })
-        .finally(() => {
-          if (seq === validateSeq.current) setValidating(false)
-        })
-    },
-    [totalPages, volumePages, pagesPending, declaredMode],
-  )
+        setValidateError(failureText('分件表校验失败', e))
+      })
+      .finally(() => {
+        if (seq === validateSeq.current) setValidating(false)
+      })
+  }, [scan, totalPages, volumePages, declaredMode, pagesPending, scanning, importing, sourceStale])
 
-  // 补页完成（pagesPending true→false）：自动重算后的分件表重新校验一次
-  const wasPending = useRef(false)
+  // 同目录重扫或相同总页数的来源变化也重算。校验回填不修改 sheetRev。
   useEffect(() => {
-    if (pagesPending) {
-      wasPending.current = true
-      return
-    }
-    if (!wasPending.current) return
-    wasPending.current = false
-    if (rowsRef.current.length) runValidate(rowsRef.current)
-  }, [pagesPending, runValidate])
+    if (!rowsRef.current.length || scanning || importing || sourceStale) return
+    const next = recalcRows(rowsRef.current, totalPages, volumePages)
+    rowsRef.current = next
+    setRows(next)
+    if (!scan || scan.scan_id || pagesPending) return
+    setValidating(true)
+    const timer = setTimeout(() => {
+      validateTimer.current = null
+      runValidate(next)
+    }, 250)
+    validateTimer.current = timer
+    return () => clearTimeout(timer)
+  }, [sheetRev, scan, totalPages, volumePages, pagesPending, scanning, importing, sourceStale, runValidate])
 
-  const scheduleValidate = useCallback(() => {
-    if (validateTimer.current) clearTimeout(validateTimer.current)
-    validateTimer.current = setTimeout(() => runValidate(rowsRef.current), 250)
-  }, [runValidate])
-
-  useEffect(() => {
-    return () => {
-      if (validateTimer.current) clearTimeout(validateTimer.current)
-    }
+  useEffect(() => () => {
+    ++validateSeq.current
+    ++importSeq.current
+    ++previewSeq.current
   }, [])
 
-  useEffect(() => {
-    setRows((prev) => (prev.length ? recalcRows(prev, totalPages, volumePages) : prev))
-  }, [totalPages, volumePages])
-
-  // 扫描结果变化（换目录 / 页数统计完成）→ 旧校验结论作废：立即重新校验当前表。
-  // 覆盖 pages_pending=false 的直接返回路径：没有 wasPending 效应，也必须重新校验
-  const scanKey = scan ? `${scan.folder}|${totalPages}` : ''
-  const validatedForKey = useRef('')
-  useEffect(() => {
-    if (!scanKey) {
-      validatedForKey.current = ''
-      return
-    }
-    if (validatedForKey.current === scanKey) return
-    validatedForKey.current = scanKey
-    if (rowsRef.current.length && !pagesPending) {
-      setValidation(null)
-      runValidate(rowsRef.current)
-    }
-  }, [scanKey, pagesPending, runValidate])
-
-  const applyRows = useCallback(
-    (next: EditableRow[]) => {
-      const recalculated = recalcRows(next, totalPages, volumePages)
-      rowsRef.current = recalculated
-      setRows(recalculated)
-      setPreview(null)
-      if (recalculated.length) scheduleValidate()
-      else setValidation(null)
-    },
-    [scheduleValidate, totalPages, volumePages],
-  )
+  const applyRows = useCallback((next: EditableRow[]) => {
+    ++importSeq.current
+    setImporting(false)
+    invalidateValidation()
+    rowsRef.current = next
+    setRows(next)
+    setSheetRev((rev) => rev + 1)
+  }, [invalidateValidation])
 
   /* ---------------- 路径与扫描 ---------------- */
   const scanFolder = useCallback(async (folder: string) => {
@@ -564,6 +536,7 @@ export function SplitPage({
     if (!f) return
     // 迟到扫描守卫：用户已改选 B 目录、A 目录的慢扫描才返回时，序号对不上直接丢弃
     invalidateScan()
+    invalidateValidation()
     const seq = scanSeq.current
     setScanProgress('')
     setScanning(true)
@@ -634,7 +607,7 @@ export function SplitPage({
     } finally {
       if (seq === scanSeq.current) setScanning(false)
     }
-  }, [applyTerminal, setScan, invalidateScan])
+  }, [applyTerminal, setScan, invalidateScan, invalidateValidation])
 
   const cancelScan = () => {
     invalidateScan()
@@ -666,6 +639,7 @@ export function SplitPage({
 
   const onSourceChange = (v: string) => {
     if (scanning) cancelScan()
+    if (v.trim() !== srcFolder.trim()) invalidateValidation()
     setSrcFolder(v)
     setScanError('')
     if (!v.trim()) setScan(null)
@@ -722,18 +696,7 @@ export function SplitPage({
 
   /* ---------------- 分件表操作 ---------------- */
   const editCell = (uid: number, field: SheetField, value: string) => {
-    setPreview(null)
-    setRows((prev) => {
-      const next = prev.map((r) => {
-        if (r.uid !== uid) return r
-        const patch: Partial<EditableRow> = {}
-        patch[field] = value
-        return { ...r, ...patch }
-      })
-      const recalculated = recalcRows(next, totalPages, volumePages)
-      rowsRef.current = recalculated
-      return recalculated
-    })
+    applyRows(rowsRef.current.map((row) => row.uid === uid ? { ...row, [field]: value } : row))
   }
 
   const toggleRow = (uid: number, additive: boolean) => {
@@ -832,9 +795,15 @@ export function SplitPage({
   }
 
   const importSheetFile = async (file: File) => {
+    const seq = ++importSeq.current
+    invalidateValidation()
+    setImporting(true)
     try {
+      if (!/\.xlsx$/i.test(file.name)) throw new Error('仅支持 .xlsx，请用 Excel 另存为 .xlsx 后重试。')
       const res = await api.parseSheet(file)
-      const next = importRows(res.rows ?? [])
+      if (seq !== importSeq.current) return
+      if (!res.rows?.length) throw new Error('第一个工作表没有分件数据，请检查表头和数据行。')
+      const next = importRows(res.rows)
       applyRows(next)
       setSelected(new Set())
       // 导入成功 → 自动切分件模式 + 回「全部卷」（设计 §3：先选 A 后选 B 互不覆盖）
@@ -842,9 +811,18 @@ export function SplitPage({
       setVolFilter('all')
       setIssueOnly(false)
       setSearch('')
-      toast.success(`已导入 ${next.length} 行分件表`)
+      setFocus(null)
+      setDetailUid(null)
+      toast.success(`已导入 ${next.length} 行分件表（${file.name}）`)
     } catch (e) {
-      toast.error(stepFailed(`分件表 ${file.name}`, '导入', e))
+      if (seq !== importSeq.current) return
+      const retained = rowsRef.current.length ? '已保留原分件表。' : ''
+      toast.error(stepFailed(`分件表 ${file.name}`, '导入', e) + retained)
+    } finally {
+      if (seq === importSeq.current) {
+        setImporting(false)
+        setSheetRev((rev) => rev + 1)
+      }
     }
   }
 
@@ -887,8 +865,7 @@ export function SplitPage({
   /** 清空面板（更多 → 维护）：只清本页工作状态，不动已产出的文件 */
   const clearPanel = () => {
     if (scanning) cancelScan()
-    setRows([])
-    rowsRef.current = []
+    applyRows([])
     setSelected(new Set())
     setFocus(null)
     setScan(null)
@@ -925,6 +902,8 @@ export function SplitPage({
       toast.error('请先选择原图像存储文件夹：本次没有核对输出。选好文件夹并扫描后再点「核对输出」。')
       return
     }
+    if (mode === 'split' && !splitValidated) return
+    const seq = ++previewSeq.current
     const rev = inputRevRef.current
     setPreviewing(true)
     try {
@@ -936,13 +915,15 @@ export function SplitPage({
         options: buildOptions(),
         snapshot: sourceStale ? undefined : buildSnapshot(scan?.files ?? []),
       })
+      if (seq !== previewSeq.current || rev !== inputRevRef.current) return
       setPreview(r)
       setPreviewRev(rev)
       if (r.warnings?.length) toast.warning(r.warnings.slice(0, 3).join('；'))
     } catch (e) {
+      if (seq !== previewSeq.current || rev !== inputRevRef.current) return
       toast.error(failureText('分件表核对失败，问题清单没有更新。', e))
     } finally {
-      setPreviewing(false)
+      if (seq === previewSeq.current) setPreviewing(false)
     }
   }
 
@@ -955,15 +936,21 @@ export function SplitPage({
   // 必须有真实扫描结果才允许开始：宁可禁用，也不拿空/假清单跑任务
   // 分件模式下服务端校验 ok=false（卷页数不足 / 越界 / 重叠等）直接拦截：
   // 后端对「案卷目录页数不足」是 fail-closed（任务失败且不写产物），提前在这里挡住
+  const blockers = useMemo<ReviewBlocker[]>(() => mode === 'split' && validation && !validation.ok
+    ? validationMessages(validation).map((message) => ({ message })) : [], [mode, validation])
+  const blockerText = blockers.length
+    ? blockers[0].message + (blockers.length > 1 ? `（另有 ${blockers.length - 1} 项，点“核对输出”查看）` : '')
+    : ''
   const splitInvalid = mode === 'split' && validation?.ok === false
   // 校验必须「已完成且通过」才能开始（设计 §3.5）：校验中 / 首次校验前 / 校验请求失败都不能开始
-  const splitValidated = mode === 'split' && validation !== null && validation.ok === true && !validating
+  const splitValidated = mode === 'split' && validation !== null && validation.ok === true && validation.can_submit !== false && !validating && !importing
   // 任务在排队/运行中不允许再点「开始」：再点会原样重跑整批（重复 OCR、重复产物），
   // 而且页面转跟新任务后，本页「停止」就取消不到旧任务了；
   // 路径改了没重扫同样不能开始：提交的目录与清单校验的数据不是同一份，会静默产出错页序的档案；
   // 旧策略等待后台补页；声明策略以结构校验与绑定结果决定能否开始。
   const canStart =
     hasSource &&
+    !importing &&
     !scanning &&
     !!scan &&
     fileCount > 0 &&
@@ -992,7 +979,7 @@ export function SplitPage({
           : pagesPending
             ? `正在统计 ${pendingCount} 个 PDF/TIFF 页数…`
             : splitInvalid
-              ? '分件表校验未通过：修正问题行后才能开始。'
+              ? blockerText
               : mode === 'split' && rows.length === 0
                 ? '先导入分件表。'
                 : mode === 'split' && validating
@@ -1258,22 +1245,30 @@ export function SplitPage({
   const canReorder = volFilter === 'all' && !issueOnly && search.trim() === ''
 
   /** 待核对：有行但还没有服务端校验结论（校验中 / 补页中 / 尚未触发） */
-  const pagePending = validation === null && (validating || pagesPending || scanning)
+  const pagePending = validation === null
 
   /** 校验结论 / 当前状态的一行反馈（设计 §3.4：反馈区，不用弹窗） */
   const stateText = useMemo(() => {
+    if (importing) return '正在导入分件表…'
     if (scanning) return '正在读取目录并统计 PDF/TIFF 页数…'
     if (sourceStale) return '来源已更换：按回车或重新扫描后继续'
     if (pagesPending) return `正在后台统计 ${pendingCount} 个 PDF/TIFF 页数…（期间不能开始合并）`
     if (running) return scan?.scan_id ? '正在按目录合并，请在任务中心查看总进度。' : '正在合并：进度见每行状态，可随时停止本批。'
     if (scan?.scan_id && mode === 'split') return '大目录已分页，请切换到直接合并。分件表合并请分批扫描。'
-    if (task?.result === 'partial')
+    if (mode === 'split' && rows.length) {
+      if (!scan || !fileCount) return '已载入分件表，请先扫描含有图像或 PDF 的来源目录。'
+      if (scan.complete === false) return '来源扫描不完整，请检查目录权限和文件数量后重新扫描。'
+      if (validating) return '正在核对分件表…'
+      if (validateError) return validateError
+      if (blockerText) return `校验未通过。${blockerText}`
+    }
+    if (task?.result === 'partial' && inputRev === submitRev)
       return volumeFailureCount > 0
         ? `本批完成，部分成功：${volumeFailureCount} 卷失败未产出，详见失败汇总`
         : `本批完成，部分失败：${failedCount} 件未产出，详见任务详情`
-    if (task?.status === 'done') return '本批已完成，产物在输出目录'
-    if (task?.status === 'error') return '本批失败：详见任务详情（已产出文件保留）'
-    if (task?.status === 'cancelled') return '本批已停止：已产出文件保留，不可续跑'
+    if (task?.status === 'done' && inputRev === submitRev) return '本批已完成，产物在输出目录'
+    if (task?.status === 'error' && inputRev === submitRev) return '本批失败：详见任务详情（已产出文件保留）'
+    if (task?.status === 'cancelled' && inputRev === submitRev) return '本批已停止：已产出文件保留，不可续跑'
     if (mode === 'direct') {
       if (!scan) return ''
       if (pagesPending) return `共 ${fileCount} 个文件，页数统计中，按末层目录合并`
@@ -1286,7 +1281,7 @@ export function SplitPage({
     if (validation.ok === true) return declaredMode
       ? '分件表校验通过，页数待实测（执行到该卷时核对）。'
       : '校验通过：可以开始合并（建议先核对输出）'
-    return `校验未通过：${problemRowCount} 行有问题，修正后才能开始`
+    return '请重新核对分件表与来源目录。'
   }, [
     scanning,
     sourceStale,
@@ -1305,23 +1300,12 @@ export function SplitPage({
     rows.length,
     validating,
     validation,
-    problemRowCount,
+    blockerText,
+    importing,
+    validateError,
+    inputRev,
+    submitRev,
   ])
-
-  /** 校验未通过的持久阻塞摘要（核对输出对话框 + 反馈区共用） */
-  const blockers = useMemo<ReviewBlocker[]>(() => {
-    if (mode !== 'split' || validation?.ok !== false) return []
-    const list: ReviewBlocker[] = (validation.warnings ?? []).map((w) => ({ message: w }))
-    // 空洞/重叠区间直显（设计 §12：阻塞原因在页面/对话框直读，不藏在 tooltip 里）
-    for (const [s, e] of validation.uncovered ?? []) {
-      list.push({ message: `空洞：第 ${s}-${e} 页没有任何分件覆盖` })
-    }
-    for (const [s, e] of validation.overlaps ?? []) {
-      list.push({ message: `重叠：第 ${s}-${e} 页被多个分件覆盖` })
-    }
-    list.push({ message: `分件表校验未通过：${problemRowCount} 行有问题，修正后才能开始合并` })
-    return list
-  }, [mode, validation, problemRowCount])
 
   /** 试算结果是否还有效（来源/表/参数/输出任一变更即失效） */
   const previewStale = !!preview && previewRev !== inputRev
@@ -1446,7 +1430,6 @@ export function SplitPage({
           disabled: !srcFolder.trim() || scanning,
           title: '强制重扫当前目录（含同目录），刷新文件与页数统计',
           onSelect: () => {
-            validatedForKey.current = '' // 绕过 scanKey 去重：扫描返回后强制重新校验
             void scanFolder(srcFolder)
           },
         },
@@ -1514,7 +1497,7 @@ export function SplitPage({
       <input
         ref={sheetInputRef}
         type="file"
-        accept=".xlsx,.xls"
+        accept=".xlsx"
         className="hidden"
         onChange={onPickSheet}
       />
@@ -1540,7 +1523,7 @@ export function SplitPage({
                 size="sm"
                 variant="outline"
                 onClick={() => sheetInputRef.current?.click()}
-                title="导入 Excel 分件表；已有分件表时整表替换，两个目录的表互不覆盖"
+                title="仅支持 .xlsx，导入成功后替换原分件表"
               >
                 <Upload className="size-4" />
                 导入/替换分件表
@@ -1686,7 +1669,6 @@ export function SplitPage({
             focus={focus}
             onFocusChange={setFocus}
             onEdit={editCell}
-            onBlurCell={scheduleValidate}
             onToggleRow={toggleRow}
             onTogglePage={togglePage}
             onSelectAllFiltered={selectAllFiltered}
@@ -1719,7 +1701,7 @@ export function SplitPage({
         className="flex min-h-[44px] shrink-0 items-center gap-2 border-t bg-card px-2 text-[12px]"
       >
         <div className="flex min-w-0 flex-1 flex-col leading-tight">
-          <span className={cn('truncate', blockers.length > 0 && 'text-red-600')} title={stateText}>
+          <span role="status" className={cn(blockers.length || validateError ? 'break-words text-red-600' : 'truncate')} title={stateText}>
             {stateText || '准备就绪'}
           </span>
           <span className="text-muted-foreground flex items-center gap-1 truncate text-[11px]">
@@ -1769,12 +1751,12 @@ export function SplitPage({
           </span>
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-2">
-          {startHint && !running && !finished && (
+          {startHint && !blockerText && !running && !finished && (
             <span className="text-muted-foreground hidden max-w-72 truncate text-[11px] lg:inline" title={startHint}>
               {startHint}
             </span>
           )}
-          {validateError && !running && !finished && (
+          {validateError && !running && (
             <Button
               size="sm"
               variant="ghost"
@@ -1800,7 +1782,7 @@ export function SplitPage({
             <Button
               size="sm"
               variant="outline"
-              disabled={!hasSource || previewing || scanning || !!scan?.scan_id}
+              disabled={!hasSource || previewing || scanning || importing || sourceStale || !!scan?.scan_id || (mode === 'split' && !splitValidated && !splitInvalid)}
               onClick={openReview}
               title="不写盘、不做 OCR，只算出将产出什么；核对通过后再开始合并"
             >

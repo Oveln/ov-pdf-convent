@@ -20,7 +20,6 @@ interface Props {
   focus: FocusCell | null
   onFocusChange: (f: FocusCell | null) => void
   onEdit: (uid: number, field: SheetField, value: string) => void
-  onBlurCell: () => void
   onToggleRow: (uid: number, additive: boolean) => void
   /** 全选本页（参数 = 本页件的 uid 列表；上层决定选中还是清除） */
   onTogglePage: (uids: number[]) => void
@@ -61,7 +60,6 @@ export function FileTable({
   focus,
   onFocusChange,
   onEdit,
-  onBlurCell,
   onToggleRow,
   onTogglePage,
   onSelectAllFiltered,
@@ -287,7 +285,6 @@ export function FileTable({
                           onChange={(e) => onEdit(row.uid, field, e.target.value)}
                           onFocus={() => onFocusChange({ r: i, c })}
                           onKeyDown={(e) => onKeyDown(e, i, c)}
-                          onBlur={onBlurCell}
                         />
                       </td>
                     )
@@ -299,13 +296,13 @@ export function FileTable({
                     {bad ? (
                       <span
                         className="text-amber-600 inline-flex w-full items-center gap-1"
-                        title={row.issues.join(' / ')}
+                        title={issueText(row.issues)}
                       >
                         <TriangleAlert className="size-4 shrink-0" />
                         <span className="truncate text-[11px]">{issueText(row.issues)}</span>
                       </span>
                     ) : advisory ? (
-                      <span className="text-muted-foreground inline-flex w-full items-center gap-1" title={row.issues.join(' / ')}>
+                      <span className="text-muted-foreground inline-flex w-full items-center gap-1" title={issueText(row.issues)}>
                         <Info className="size-4 shrink-0" />
                         <span className="truncate text-[11px]">{issueText(row.issues)}</span>
                       </span>

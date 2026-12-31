@@ -212,14 +212,17 @@ def test_read_partial_header_keeps_unmapped_fields_empty(sheet_file):
     assert rows[0]["volume_no"] == "" and rows[0]["file_no"] == ""
 
 
-def test_read_generic_column_label_header_is_treated_as_data_without_columns(sheet_file):
-    """已知限制（RESULTS.md P3）：没有 columns 且表头是「列1..列5」时，表头被当数据行。"""
-    grid = [["列1", "列2", "列3", "列4", "列5"],
-            ["V1", "F1", "1", "题一", ""]]
-    rows = read_sheet_xlsx(sheet_file(grid))
-    assert len(rows) == 2
-    assert rows[0]["page_spec"] == "列3"
-    assert rows[0]["volume_no"] == "列1"
+def test_generic_header_requires_explicit_mapping(sheet_file):
+    grid = [["列1", "列2", "列3", "列4", "列5"], ["V1", "F1", "1", "题一", ""]]
+    with pytest.raises(sheet.AmbiguousColumnsError, match="页号列"):
+        read_sheet_xlsx(sheet_file(grid))
+
+
+def test_headerless_volume_and_remark_keywords_never_drop_rows(sheet_file):
+    grid = [["案卷01", "F1", "1-2", "会议记录", "备注一"],
+            ["案卷01", "F2", "3-4", "文件标题", "备注二"]]
+    parsed = read_sheet_xlsx(sheet_file(grid))
+    assert [(row["file_no"], row["page_spec"]) for row in parsed] == [("F1", "1-2"), ("F2", "3-4")]
 
 
 def test_read_generic_column_label_header_skipped_when_columns_given(sheet_file):
@@ -303,6 +306,26 @@ def test_write_resolves_before_writing(tmp_path):
                            tmp_path / "resolved.xlsx", total_pages=9, columns="sheet")
     row = read_xlsx_rows(out)[0]
     assert row["页号"] == "1-9" and row["页数"] == 9
+
+
+def test_single_page_export_roundtrips_as_closed_interval(tmp_path):
+    raw = [sheet_row(volume_no="V1", file_no="F1", page_spec="1", title="单页")]
+    out = write_sheet_xlsx(raw, tmp_path / "single.xlsx", total_pages=1, columns="sheet")
+    parsed = read_sheet_xlsx(out)
+    assert parsed[0]["page_spec"] == "1-1"
+    from app.core.declared import derive_declared_volumes
+    plan = derive_declared_volumes(parsed, ["V1"], "volume")
+    assert plan["ok"] and plan["volumes"][0]["declared_pages"] == 1
+
+
+def test_existing_single_value_input_is_still_accepted_by_resolver(tmp_path):
+    # 旧用户表的单值格式保留：末件标量仍是待实测，而不是被当成非法格式。
+    from app.core.declared import derive_declared_volumes
+    plan = derive_declared_volumes(
+        [sheet_row(volume_no="V1", file_no="F1", page_spec="1", title="旧格式")], ["V1"], "volume"
+    )
+    assert not plan["ok"]
+    assert "末件页号未写成闭区间" in plan["volumes"][0]["reason"]
 
 
 def test_write_does_not_mutate_input(tmp_path):

@@ -24,7 +24,7 @@ export function FileDetailDialog({
         <div className="space-y-2.5 text-[12px]">
           <dl className="grid grid-cols-[7em_1fr] gap-x-2 gap-y-1.5">
             <dt className="text-muted-foreground">原始行号</dt>
-            <dd className="num">表第 {row.idx + 1} 行</dd>
+            <dd className="num">表第 {row.source_row ?? row.idx + 1} 行</dd>
             <dt className="text-muted-foreground">卷</dt>
             <dd className="mono truncate" title={row.volume_no || '（未分卷）'}>
               {row.volume_no || '（未分卷）'}

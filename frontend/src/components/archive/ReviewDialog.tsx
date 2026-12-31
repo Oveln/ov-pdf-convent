@@ -97,7 +97,7 @@ export function ReviewDialog({
         </div>
       )}
       {blockers.length > 0 && (
-        <ul className="text-[12px] text-red-600">
+        <ul className="max-h-48 shrink-0 overflow-y-auto break-words text-[12px] text-red-600">
           {blockers.map((b, i) => (
             <li key={i} className="list-inside list-disc">
               {b.message}

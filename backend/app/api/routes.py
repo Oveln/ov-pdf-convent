@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import os
 import re
 import subprocess
@@ -96,7 +97,8 @@ def _xlsx_response(path: Path, filename: str) -> Response:
 def _tmp_path(filename: str) -> Path:
     d = settings.DATA_DIR / "tmp"
     d.mkdir(parents=True, exist_ok=True)
-    return d / f"{int(time.time() * 1000)}_{_safe_name(filename)}"
+    # Timestamp alone is not unique under concurrent uploads/exports.
+    return d / f"{int(time.time() * 1000)}_{uuid.uuid4().hex}_{_safe_name(filename)}"
 
 
 # /api/system 用：进程级运行信息（本模块导入时间 ≈ 服务启动时间）
@@ -229,6 +231,11 @@ def engine_mirrors(package: str = "onnxruntime-directml"):
 def set_config(payload: dict):
     """写配置：output_dir 与 workers 都可选，至少给一项。"""
     body = payload or {}
+    if body.get("workers") is not None:
+        try:
+            settings.validate_workers(body["workers"])
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
     if "output_dir" in body and body.get("output_dir") is not None:
         p = body.get("output_dir")
         if not isinstance(p, str):
@@ -392,6 +399,10 @@ _page_fill_lock = threading.Lock()
 _page_fill_active: dict[str, list] = {}
 _page_fill_latest_scan: dict[str, dict] = {}
 _page_fill_inflight: dict[str, set[str]] = {}
+#: Cross-directory backpressure: at most two active page-fill threads, no queue.
+#: Saturated scans remain pending and can be retried by a subsequent scan.
+_PAGE_FILL_MAX_THREADS = 2
+_page_fill_slots = threading.BoundedSemaphore(_PAGE_FILL_MAX_THREADS)
 _PAGE_CACHE_DIRS = 8
 _PAGE_CACHE_TOTAL = 200_000
 _page_cache: dict[str, dict[str, tuple[int, int, int, int, int]]] = {}
@@ -519,6 +530,10 @@ def _spawn_page_fill(scan: dict, fsmod) -> threading.Thread | None:
                 _latest_scan_generation[folder] = max(
                     _latest_scan_generation.get(folder, 0), int(queue_generation))
             return
+        # 不为每个目录裸起线程；满载时保持 pending，由下一次扫描重试。
+        if not _page_fill_slots.acquire(blocking=False):
+            logger.warning("后台补页达到全局并发上限，目录 %s 保持 pages_pending", folder)
+            return None
         queue = [f for f in scan["files"] if f["pages"] is None]
         _page_fill_active[folder] = queue
         _page_fill_latest_scan[folder] = scan
@@ -560,20 +575,26 @@ def _spawn_page_fill(scan: dict, fsmod) -> threading.Thread | None:
                         _page_fill_inflight.get(folder, set()).difference_update(
                             f["path"] for f in chunk)
                     if done:
-                        bus.publish("scan_progress", {"folder": folder, "files": done, "generation": scan.get("generation", 0)})
+                        with _page_fill_lock:
+                            generation = _latest_scan_generation.get(
+                                folder, scan.get("generation", 0))
+                        bus.publish("scan_progress", {
+                            "folder": folder, "files": done,
+                            "generation": generation,
+                        })
                     continue
-                # 队列空了：弹出「还活着」标记必须与终态判定同一临界区，
-                # 否则并发并入的请求会接到濒死队列后直接 return，无人补页。
+                # 原子关闭此队列并摘除共享字典。此后新扫描会建立新队列，不会
+                # 并入一个已检查为空、正准备退出的线程。
                 with _page_fill_lock:
                     if queue:
                         continue    # 刚刚又有文件并入，回头接着数
-                    _page_fill_active.pop(folder, None)
-                # 终态前核对：本线程的 scan 理论上已无数页文件；若仍发现 None
-                # （并发窗口漏并等异常情况）→ 保持 pending（fail-closed），
-                # 不发终态事件，下次扫描会另起线程把漏掉的文件补上。
-                # Cached coverage includes files whose dictionaries belonged to an
-                # earlier request and were already removed from the shared queue.
-                terminal_scan = _page_fill_latest_scan.get(folder, scan)
+                    terminal_scan = _page_fill_latest_scan.get(folder, scan)
+                    terminal_generation = terminal_scan.get("generation", scan.get("generation", 0))
+                    if _page_fill_active.get(folder) is queue:
+                        _page_fill_active.pop(folder, None)
+                        _page_fill_latest_scan.pop(folder, None)
+                        _page_fill_inflight.pop(folder, None)
+                # 终态前核对：若仍有未知页数，保持 pending；下次扫描另起线程补齐。
                 _cache_batch(folder, [f for f in terminal_scan["files"] if f["pages"] is not None])
                 missing = [f["path"] for f in terminal_scan["files"] if f["pages"] is None]
                 if missing:
@@ -588,8 +609,7 @@ def _spawn_page_fill(scan: dict, fsmod) -> threading.Thread | None:
                                           if f["pages"] is not None)
                 bus.publish("scan_progress", {"folder": folder, "files": [],
                                                "total_pages": terminal_scan["total_pages"],
-                                               "generation": _latest_scan_generation.get(
-                                                   folder, scan.get("generation", _scan_generation.get(folder, 0))),
+                                               "generation": terminal_generation,
                                                "missing": 0})
                 return  # terminal
         except Exception:  # noqa: BLE001 - 补页失败不该崩线程；pages_pending 保持 true，
@@ -604,9 +624,19 @@ def _spawn_page_fill(scan: dict, fsmod) -> threading.Thread | None:
                     _page_fill_active.pop(folder, None)
                     _page_fill_latest_scan.pop(folder, None)
                     _page_fill_inflight.pop(folder, None)
+            _page_fill_slots.release()
 
     thread = threading.Thread(target=_run, name="scan-defer-pages", daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except BaseException:
+        with _page_fill_lock:
+            if _page_fill_active.get(folder) is queue:
+                _page_fill_active.pop(folder, None)
+                _page_fill_latest_scan.pop(folder, None)
+                _page_fill_inflight.pop(folder, None)
+        _page_fill_slots.release()
+        raise
     return thread
 
 
@@ -740,16 +770,26 @@ def _scan_entries(
         failed = [f["name"] for f in files if f["pages"] is None]
         if failed:
             raise HTTPException(400, "文件损坏或计数期间发生变化，已隔离：" + "、".join(failed) + "；本次没有创建任务。请修复或删除这些文件后重新提交。")
-    seen: dict[str, int] = {}
+    source_names = [str(item["name"]) for item in files]
+    reserved_names = set(source_names)
+    used_names: set[str] = set()
+    duplicate_counts: dict[str, int] = {}
     entries: list[tuple[str, Path]] = []
     meta: dict[str, dict] = {}
     for item in files:
-        name = item["name"]
-        if name in seen:
-            seen[name] += 1
-            name = f"{Path(name).stem}_{seen[name]}{Path(name).suffix}"
-        else:
-            seen[name] = 1
+        original_name = str(item["name"])
+        name = original_name
+        if name in used_names:
+            duplicate_counts[original_name] = duplicate_counts.get(original_name, 1) + 1
+            number = duplicate_counts[original_name]
+            stem, suffix = Path(original_name).stem, Path(original_name).suffix
+            candidate = f"{stem}_{number}{suffix}"
+            while candidate in used_names or candidate in reserved_names:
+                number += 1
+                candidate = f"{stem}_{number}{suffix}"
+            duplicate_counts[original_name] = number
+            name = candidate
+        used_names.add(name)
         entries.append((name, Path(item["path"])))
         meta[name] = {
             "pages": int(item["pages"] or 0),
@@ -890,16 +930,14 @@ def _create_task_sync(form: FormData) -> dict:
     saved, src_folder, file_meta = _scan_entries(
         src_folder, recursive, _parse_snapshot(snapshot), opts.get("page_policy", "legacy"))
     if opts.get("page_policy") == "volume_lazy":
-        from ..core.sheet import issue_text
+        from ..core.sheet import validation_problems
         from ..pipeline import plan_split
         try:
             planned = plan_split(saved, opts, Path(opts.get("output_dir") or "."), 0, Path(src_folder))
             if not planned["resolved"]["ok"]:
-                problems = [issue_text(x) for x in planned["resolved"]["blocking_issues"]]
-                raise ValueError(
-                    "分件表校验未通过，本次没有创建任务："
-                    + "；".join(problems)
-                    + "。请在分件表里修正这些行后重新提交。")
+                problems = validation_problems(planned["resolved"], opts.get("rows") or [])
+                details = "、".join(p["message"] for p in problems[:3])
+                raise ValueError(f"分件表校验未通过，本次没有创建任务。{details} 请修正后重新提交。")
             opts["_declared_plan"] = planned["declared"]
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -997,13 +1035,16 @@ def sheet_validate(payload: dict):
     if volumes is not None and not isinstance(volumes, list):
         raise HTTPException(400, "案卷列表（volumes）必须是数组（[{name, pages}]），本次没有校验分件表。请重新扫描目录后重试。")
     from ..core.declared import enabled, derive_declared_volumes
+    rows = _sheet_rows_of(body)
     declared = None
     if enabled() and body.get("declared") is not None:
-        declared = derive_declared_volumes(_sheet_rows_of(body), volumes or [], "volume")
-    return sheetmod.resolve_rows(
-        _sheet_rows_of(body), _sheet_total_of(body), volumes=volumes,
+        declared = derive_declared_volumes(rows, volumes or [], "volume")
+    result = sheetmod.resolve_rows(
+        rows, _sheet_total_of(body), volumes=volumes,
         declared=declared, page_basis=body.get("page_basis", "measured")
     )
+    result["problems"] = sheetmod.validation_problems(result, rows)
+    return result
 
 
 @router.post("/sheet/parse")
@@ -1012,24 +1053,46 @@ async def sheet_parse(file: UploadFile = File(...)):
     return await run_in_threadpool(_sheet_parse_sync, file)
 
 
-def _sheet_parse_sync(file: UploadFile) -> dict:
-    """上传文件可能已落盘；读取、写入、解析和清理均在线程池完成。"""
+def _sheet_parse_sync(file: UploadFile) -> dict | Response:
+    """保留旧客户端读取的 detail 字符串，另附可供界面定位的字段。"""
+    from fastapi.responses import JSONResponse
     from ..core import sheet as sheetmod
 
-    tmp = _tmp_path(f"{uuid.uuid4().hex}_{file.filename or '分件表.xlsx'}")
+    filename = Path((file.filename or "分件表.xlsx").replace("\\", "/")).name
+
+    def error(code: str, message: str, hint: str) -> JSONResponse:
+        return JSONResponse(status_code=400, content={
+            "detail": f"分件表解析失败（{filename}）。{message}本次没有导入任何行。{hint}",
+            "code": code, "message": message, "hint": hint, "file": filename,
+        })
+
+    if Path(filename).suffix.lower() != ".xlsx":
+        return error("unsupported_extension", "当前只支持 .xlsx 格式。",
+                     "请在 Excel 中另存为 .xlsx 工作簿后重新导入。")
+    tmp = _tmp_path(f"{uuid.uuid4().hex}.xlsx")
+    diagnostics = {}
     try:
         with tmp.open("wb") as dest:
             while chunk := file.file.read(1 << 20):
                 dest.write(chunk)
-        rows = sheetmod.read_sheet_xlsx(tmp)
-    except Exception as e:  # noqa: BLE001 - 损坏/加密/非 xlsx 一律给中文原因
-        logger.warning("分件表解析失败", exc_info=True)
-        raise HTTPException(
-            400, "分件表解析失败：文件无法读取或不是有效的 xlsx；本次没有导入任何行；"
-            "请确认文件可访问，并用 Excel 打开另存为 .xlsx 后重试。") from e
+        rows = sheetmod.read_sheet_xlsx(tmp, diagnostics=diagnostics)
+    except sheetmod.AmbiguousColumnsError as exc:
+        return error("ambiguous_columns", str(exc), "请按分件表模板填写表头，保留“页号”列。")
+    except PermissionError:
+        return error("permission_denied", "没有权限读写导入文件。", "请检查文件和临时目录的访问权限。")
+    except Exception:  # 读取器对损坏的 ZIP、XML 和加密工作簿抛出不同类型的异常
+        logger.warning("分件表解析失败：%s", filename, exc_info=True)
+        return error("xlsx_unreadable", "无法读取工作簿内容。",
+                     "请用 Excel 打开文件，若有密码请先解除保护，再另存为新的 .xlsx 文件。")
     finally:
         tmp.unlink(missing_ok=True)
-    return {"rows": rows}
+    if not rows:
+        return error("empty_sheet", "第一个工作表没有可导入的数据行。",
+                     "请将分件数据放在第一个工作表的表头下方。")
+    if not any(row.get("page_spec") or row.get("file_no") for row in rows):
+        return error("no_usable_rows", "没有找到包含页号或文件级档号的数据行。",
+                     "请核对首个工作表是否使用了分件表模板。")
+    return {"rows": rows, **diagnostics}
 
 
 @router.post("/sheet/export")
@@ -1106,7 +1169,7 @@ def sheet_template():
         {"volume_no": "001-002-0001", "file_no": "001-002-0001-002",
          "page_spec": "4-10", "title": "示例：××工作报告", "extra": ""},
         {"volume_no": "001-002-0002", "file_no": "001-002-0002-001",
-         "page_spec": "1", "title": "示例：××会议纪要", "extra": ""},
+         "page_spec": "1-1", "title": "示例：××会议纪要", "extra": ""},
     ]
     out = _tmp_path("分件表模板.xlsx")
     sheetmod.write_sheet_xlsx(rows, out, total_pages=0, columns="sheet")

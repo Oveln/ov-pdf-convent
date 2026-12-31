@@ -189,7 +189,7 @@ def test_c4(app: L.App) -> None:
     page = app.page
     tpl = L.ART / 'c-split' / '分件表模板.xlsx'
     L.check(tpl.exists(), '模板文件缺失，C3 未成功')
-    page.set_input_files('input[accept=".xlsx,.xls"]', str(tpl))
+    page.set_input_files('input[accept=".xlsx"]', str(tpl))
     L.toast(page, '已导入 3 行分件表', kind='success')
     page.wait_for_timeout(600)
 

@@ -201,3 +201,22 @@ def test_sheet_template_has_three_example_rows(api, live, tmp_path):
     assert len(grid) == 4                     # 表头 + 3 行示例
     assert grid[1][2] == "1" and grid[2][2] == "4-10"
     assert all(row[3].startswith("示例") for row in grid[1:])
+
+
+def test_flat_scan_duplicate_names_avoid_existing_suffix_name(tmp_path, monkeypatch):
+    from app.api import routes
+    source = tmp_path / "flat"
+    source.mkdir()
+    paths = [source / name for name in ("a.png", "b/a.png", "c/a_2.png")]
+    payload = []
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+        payload.append({"name": path.name, "path": str(path), "pages": 1,
+                        "page_basis": "measured", "size": 1, "rel": path.parent.name if path.parent != source else ""})
+    monkeypatch.setattr(routes.fsmod if hasattr(routes, "fsmod") else __import__("app.core.fs", fromlist=["scan_folder"]),
+                        "scan_folder", lambda *a, **k: {"folder": str(source), "files": payload, "complete": True})
+    entries, _root, meta = routes._scan_entries(str(source), True, page_policy="volume_lazy")
+    names = [name for name, _path in entries]
+    assert names == ["a.png", "a_3.png", "a_2.png"]
+    assert len(meta) == len(entries) == 3

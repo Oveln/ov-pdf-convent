@@ -23,12 +23,12 @@ import json
 import shutil
 import sys
 import time
-import zipfile
 from pathlib import Path
 
 BACKEND = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND))
 
+from app.core.ocr.engine_pack.packbuild import extract_from_wheel  # noqa: E402
 from app.core.ocr.engine_pack.manifest import load_manifest, make_manifest_files  # noqa: E402
 
 RUNTIMES = BACKEND / "runtimes"
@@ -52,30 +52,6 @@ def copy_ort_from_site_packages(sp: Path, dest: Path) -> list[str]:
             shutil.copy2(candidate, dest / "DirectML.dll")
             moved.append("DirectML.dll")
             break
-    return moved
-
-
-def extract_from_wheel(whl: Path, dest: Path) -> list[str]:
-    dest.mkdir(parents=True, exist_ok=True)
-    moved: list[str] = []
-    with zipfile.ZipFile(whl) as zf:
-        for info in zf.infolist():
-            name = info.filename
-            if not name.startswith("onnxruntime/"):
-                continue
-            if "__pycache__" in name or name.endswith((".pyc", ".pdb", ".lib", ".exp")):
-                continue
-            if info.is_dir():
-                continue
-            target = dest / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info) as fh, open(target, "wb") as out:
-                shutil.copyfileobj(fh, out)
-            moved.append(name)
-    capi = dest / "onnxruntime" / "capi" / "DirectML.dll"
-    if capi.is_file():  # 提到顶层，方便 dll_dirs 直接命中
-        shutil.copy2(capi, dest / "DirectML.dll")
-        moved.append("DirectML.dll")
     return moved
 
 

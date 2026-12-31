@@ -48,18 +48,30 @@ def extract_from_wheel(whl: Path, dest: Path) -> list[str]:
     dest.mkdir(parents=True, exist_ok=True)
     moved: list[str] = []
     with zipfile.ZipFile(whl) as zf:
+        root = dest.resolve()
+        planned = []
         for info in zf.infolist():
             name = info.filename
             if info.is_dir() or not name.startswith("onnxruntime/") or not _keep(name):
                 continue
-            target = dest / name
+            parts = name.split("/")
+            if any(not part or part.endswith((".", " ")) or "\\" in part or ":" in part for part in parts):
+                raise ValueError("\u5F15\u64CE\u5305\u8DEF\u5F84\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u4E0B\u8F7D\u5B98\u65B9\u8FD0\u884C\u5E93\u3002")
+            target = root.joinpath(*parts)
+            if not target.resolve().is_relative_to(root):
+                raise ValueError("\u5F15\u64CE\u5305\u8DEF\u5F84\u8D85\u51FA\u5B89\u88C5\u76EE\u5F55\uFF0C\u5DF2\u505C\u6B62\u5B89\u88C5\u3002")
+            planned.append((info, target))
+        for info, target in planned:
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info) as fh, open(target, "wb") as out:
                 shutil.copyfileobj(fh, out)
-            moved.append(name)
+            moved.append(info.filename)
     capi = dest / "onnxruntime" / "capi" / "DirectML.dll"
     if capi.is_file():  # 提到顶层，便于 manifest 的 dll_dirs 直接命中
-        shutil.copy2(capi, dest / "DirectML.dll")
+        dll = dest / "DirectML.dll"
+        if not dll.resolve().is_relative_to(root) or not capi.resolve().is_relative_to(root):
+            raise ValueError("运行库路径超出安装目录，已停止安装。")
+        shutil.copy2(capi, dll)
         moved.append("DirectML.dll")
     return moved
 

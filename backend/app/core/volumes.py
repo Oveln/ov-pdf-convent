@@ -149,20 +149,22 @@ def bind_volumes(
     ``volume_groups``：``[(案卷级档号, 表引用最大页, 行数)]``，按表内连续分组顺序。
     绑定规则：
 
-    1. 目录名与档号归一化后完全相同 → 直接绑定（``matched_by="name"``）；
-    2. 否则按目录自然顺序取下一个未使用目录（``matched_by="order"``），并记 warning；
+    1. 目录名与档号归一化后必须唯一且完全相同 → 直接绑定（``matched_by="name"``）；
+    2. 缺少同名目录或同名目录重复 → error（fail-closed），绝不按目录顺序代绑，
+       避免来源目录顺序变化后静默错切；
     3. 没有目录可绑 → error（fail-closed）。
 
     对账：目录实际页数 < 表引用最大页 → error（该卷的件切不出来）；
     目录多出的页（卷尾未纳入分件表的页）只记 info，不阻塞。
     """
-    by_name = {_norm(s.name): s for s in streams}
+    by_name: dict[str, list[VolumeStream]] = {}
+    for stream in streams:
+        by_name.setdefault(_norm(stream.name), []).append(stream)
     used: set[str] = set()
     bindings: dict[str, VolumeBinding] = {}
     rows_out: list[dict] = []
     errors: list[str] = []
     warnings: list[str] = []
-    order_cursor = 0
 
     for volume_no, required, row_count in volume_groups:
         key = _norm(volume_no)
@@ -179,18 +181,31 @@ def bind_volumes(
                 "rows": row_count, "used": False, "dir": "", "matched_by": "",
             })
             continue
-        if key in by_name and by_name[key].name not in used:
-            stream = by_name[key]
+        candidates = by_name.get(key, [])
+        if len(candidates) == 1 and candidates[0].name not in used:
+            stream = candidates[0]
+        elif len(candidates) > 1:
+            labels = "、".join(item.name for item in candidates)
+            errors.append(f"案卷 {volume_no} 匹配到多个同名目录（{labels}），无法确定来源，请先整理目录。")
+            rows_out.append({"name": volume_no, "actual_pages": 0, "required_pages": required,
+                "sheet_pages": required, "ok": False, "extra_pages": 0, "rows": row_count,
+                "used": False, "dir": labels, "matched_by": ""})
+            continue
+        elif candidates:
+            errors.append(f"案卷 {volume_no} 的目录 {candidates[0].name} 已被其它案卷绑定，无法重复使用；请核对档号。")
+            rows_out.append({"name": volume_no, "actual_pages": 0, "required_pages": required,
+                "sheet_pages": required, "ok": False, "extra_pages": 0,
+                "rows": row_count, "used": False, "dir": candidates[0].name, "matched_by": "name"})
+            continue
         else:
-            while order_cursor < len(streams) and streams[order_cursor].name in used:
-                order_cursor += 1
-            if order_cursor < len(streams):
-                stream = streams[order_cursor]
-                matched_by = "order"
-                warnings.append(
-                    f"案卷 {volume_no} 没有同名目录，已按目录顺序对应到 {stream.name}；"
-                    f"请确认这个对应关系是否正确。"
-                )
+            errors.append(
+                f"案卷 {volume_no} 找不到唯一同名目录；不会按目录顺序代绑，避免切到错误案卷。"
+                f"请将目录名改为与案卷级档号一致后重新扫描。"
+            )
+            rows_out.append({"name": volume_no, "actual_pages": 0, "required_pages": required,
+                "sheet_pages": required, "ok": False, "extra_pages": 0,
+                "rows": row_count, "used": False, "dir": "", "matched_by": ""})
+            continue
         if stream is None:
             errors.append(
                 f"案卷 {volume_no} 找不到对应的目录（根目录下共 {len(streams)} 个目录），"

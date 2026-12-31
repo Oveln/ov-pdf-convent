@@ -55,7 +55,14 @@ def serve(conn, ctx: dict[str, Any] | None = None) -> None:
 
                 w, h = msg["size"]
                 frame = Image.frombytes(msg.get("mode", "RGB"), (w, h), msg["buf"])
-                lines = engine.run(frame, use_cls=bool(msg.get("use_cls", True)))
+                try:
+                    lines = engine.run(frame, use_cls=bool(msg.get("use_cls", True)))
+                except Exception as exc:  # noqa: BLE001 - tag only actual OCR runtime failures
+                    conn.send(("error", {
+                        "stage": "ocr_io" if isinstance(exc, OSError) else "ocr",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }))
+                    continue
                 conn.send(("lines", {
                     "ms": (time.perf_counter() - t0) * 1000.0,
                     "lines": [line_to_dict(x) for x in lines],
@@ -70,11 +77,18 @@ def serve(conn, ctx: dict[str, Any] | None = None) -> None:
                 ]
                 use_cls = bool(msg.get("use_cls", True))
                 fn = getattr(engine, "run_many", None)
-                pages = (
-                    fn(frames, use_cls=use_cls)
-                    if callable(fn)
-                    else [engine.run(fr, use_cls=use_cls) for fr in frames]
-                )
+                try:
+                    pages = (
+                        fn(frames, use_cls=use_cls)
+                        if callable(fn)
+                        else [engine.run(fr, use_cls=use_cls) for fr in frames]
+                    )
+                except Exception as exc:  # noqa: BLE001 - tag only actual OCR runtime failures
+                    conn.send(("error", {
+                        "stage": "ocr_io" if isinstance(exc, OSError) else "ocr",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }))
+                    continue
                 conn.send(("lines_many", {
                     "ms": (time.perf_counter() - t0) * 1000.0,
                     "pages": [[line_to_dict(x) for x in page] for page in pages],

@@ -99,6 +99,10 @@ MODE_VOLUME = "volume"
 MODE_AUTO = "auto"
 
 
+class AmbiguousColumnsError(ValueError):
+    """表头无法可靠映射到分件表字段。"""
+
+
 # ---------------------------------------------------------------- 数据模型（§1.1）
 
 
@@ -264,12 +268,14 @@ def parse_page_spec(text: Any) -> tuple[int | None, int | None]:
 
 
 def format_page_span(start: int, end: int, fallback: str = "") -> str:
-    """把回填后的区间写回 ``页号`` 文本：单页 ``4``，多页 ``4-10``。
+    """把回填后的区间写回 ``页号`` 文本，始终输出闭区间（单页如 ``4-4``）。
 
+    声明模式需要知道尾件页数；输出 ``4`` 会被旧式单值语义解释为待推导页数，
+    因而无法闭合。输入端仍兼容用户已有单值页号。
     区间不合法时回退为 ``fallback``（通常是原始页号文本）。
     """
     if start >= 1 and end >= start:
-        return str(start) if end == start else f"{start}-{end}"
+        return f"{start}-{end}"
     return fallback
 
 
@@ -597,18 +603,28 @@ def resolve_rows(
     from .declared import enabled
     if enabled() and declared is not None:
         declared_volumes = declared.get("volumes", [])
-        spans = [{"name": v["name"], "pages": v.get("declared_pages") or 0}
-                 for v in declared_volumes]
-        result = resolve_rows(raw_rows, sum(v["pages"] for v in spans),
-                              mode="volume", volumes=spans)
+        # 声明模式没有扫描到实测页数。不能把 ``declared_pages=None`` 变成 0
+        # 传入按目录校验，否则未知尾页会被当成零页并触发越界/实测不足误报。
+        # 以最小结构范围解析确定性问题（重复档号、显式重叠/空洞、无效页号），
+        # 实测页数与目录绑定结论由 declared plan / 执行阶段负责。
+        result = resolve_rows(raw_rows, 0, mode="volume", page_basis="pending")
+        known_pages = [v.get("declared_pages") for v in declared_volumes]
         result["page_basis"] = "declared"
-        result["declared_pages"] = sum(v["pages"] for v in spans)
+        result["declared_pages"] = (
+            sum(int(p) for p in known_pages) if known_pages and all(p is not None for p in known_pages) else None
+        )
         result["declared_total_pages"] = result["declared_pages"]
         result["total_pages"] = None
         result["volumes"] = list(declared_volumes)
         result["blocked"] = list(declared.get("blocked", []))
         result["warnings"].extend(result["blocked"])
-        result["ok"] = result["ok"] and bool(declared.get("ok"))
+        result["ok"] = (
+            bool(result["rows"])
+            and not result["blocking_issues"]
+            and not result["uncovered"]
+            and not result["overlaps"]
+            and bool(declared.get("ok"))
+        )
         result.update(provisional=True, verified=False, validation_basis="declared",
                       can_submit=result["ok"], advisory="待实测")
         for row in result["rows"]:
@@ -628,6 +644,10 @@ def resolve_rows(
         raise ValueError(f"分页模式只能是 auto（自动）/global（全库）/volume（按卷），收到：{mode!r}")
     resolved_mode = _detect_mode(starts) if want == MODE_AUTO else want
 
+    # 待实测时没有可靠的目录偏移和实际页数，只核对表内结构。
+    if pending_basis:
+        total = 0
+        volumes = None
     volume_spans = _normalize_volume_spans(volumes)
     overflow: list[bool] = [False] * len(rows)
     vol_out: list[bool] = [False] * len(rows)
@@ -638,6 +658,15 @@ def resolve_rows(
         )
     else:
         _resolve_global(rows, starts, total)
+
+    # 待实测只跳过未知页数的上界；页号解析、重叠与明确页段空洞仍要校验。
+    open_tails = set()
+    if pending_basis and rows:
+        groups = _consecutive_groups(rows) if resolved_mode == MODE_VOLUME else [(0, len(rows) - 1)]
+        for _, last in groups:
+            if parsed[last][0] is not None and parsed[last][1] is None:
+                open_tails.add(last)
+                rows[last].end = rows[last].g_end = rows[last].pages = 0
 
     # ---- 问题码
     dup: dict[str, int] = {}
@@ -657,7 +686,7 @@ def resolve_rows(
             elif not pending_basis and (overflow[i] or (total >= 1 and row.g_start > total)):
                 # 该卷页数被压缩到最小需求，或整行落到页流之外
                 issues.append(ISSUE_START_GT_TOTAL)
-            if (given_end is not None and given_end < start) or row.end < row.start:
+            if (given_end is not None and given_end < start) or (i not in open_tails and row.end < row.start):
                 issues.append(ISSUE_END_LT_START)
             if not pending_basis and total >= 1:
                 # 终止页超出页流：global 看卷内 end，volume 看换算后的全局 g_end
@@ -774,7 +803,7 @@ def resolve_rows(
         and all(v.get("ok", True) for v in volumes_out if v.get("used"))
     )
     warnings: list[str] = []
-    if rows and total <= 0:
+    if rows and total <= 0 and not pending_basis:
         warnings.append("未加载页流（总页数为 0），无法校验页号是否对齐；请先扫描目录再校验。")
     for v in volumes_out:
         if v.get("missing"):
@@ -793,7 +822,7 @@ def resolve_rows(
         "page_basis": page_basis if enabled() else "measured",
         "declared_pages": None,
         "advisory": "待实测" if pending_basis else "",
-        "total_pages": total,
+        "total_pages": None if pending_basis else total,
         "mode": resolved_mode,
         "covered_pages": covered_pages,
         "uncovered": uncovered,
@@ -806,6 +835,61 @@ def resolve_rows(
         "blocking_issues": blocking_issues,
         "advisories": advisories,
     }
+
+
+def validation_problems(result: dict, source_rows: Sequence[Mapping[str, Any]]) -> list[dict]:
+    """从已算出的校验结果生成定位信息，不再独立判断是否放行。"""
+    declared = result.get("validation_basis") == "declared"
+    if result["ok"]:
+        return []
+    problems = []
+
+    def add(code, message, hint="", idx=None, volume="", source_number=None):
+        raw = source_rows[idx] if idx is not None and idx < len(source_rows) else {}
+        number = (raw.get("source_row") if isinstance(raw, Mapping) else None) or source_number
+        volume = volume or (raw.get("volume_no") if isinstance(raw, Mapping) else "")
+        place = []
+        if volume:
+            place.append(f"案卷 {volume}")
+        if isinstance(number, int) and number > 0:
+            place.append(f"Excel 第 {number} 行")
+        elif idx is not None:
+            place.append(f"分件表第 {idx + 1} 行")
+        problems.append({"code": code, "severity": "error", "volume_no": volume,
+                         "source_row": number, "idx": idx, "hint": hint,
+                         "message": " · ".join([*place, message])})
+    for vol in result.get("volumes", []):
+        if vol.get("ok"):
+            continue
+        name = vol["name"]
+        if vol.get("reason"):
+            add(vol.get("problem_code", "volume_binding"), vol["reason"],
+                idx=vol.get("problem_idx"), volume=name, source_number=vol.get("source_row"))
+        elif vol.get("missing"):
+            add("volume_missing", "未找到同名目录。", "请核对来源目录层级和案卷级档号。", volume=name)
+        elif vol.get("used") and vol.get("actual_pages") is not None:
+            actual, required = vol["actual_pages"], vol["required_pages"]
+            add("volume_page_out", f"需要 {required} 页，实测 {actual} 页，缺少 {required - actual} 页。",
+                "请补扫缺页或修正分件表页号。", volume=name)
+    for idx, row in enumerate(result["rows"]):
+        for code in row["issues"]:
+            if code not in BLOCKING_CODES or code in (ISSUE_OVERLAP, ISSUE_VOLUME_PAGE_OUT):
+                continue
+            if code == ISSUE_DUP_FILE_NO:
+                add(code, f"文件级档号重复（{row['file_no']}）。", "请为不同分件填写唯一档号。", idx)
+            else:
+                add(code, f"{issue_text(code)}（{row['page_spec'] or '空白'}）。",
+                    "请核对起止页，单页可写成 4-4。", idx)
+    if not declared:
+        for code, label in (("uncovered", "没有分件覆盖"), ("overlaps", "被多个分件重复覆盖")):
+            for start, end in result[code]:
+                span = str(start) if start == end else f"{start}-{end}"
+                add("overlap" if code == "overlaps" else code, f"全局第 {span} 页{label}。",
+                    "请核对相邻件的起止页。")
+    if not problems:
+        for message in result.get("warnings", []):
+            add("sheet_unverified", message)
+    return problems
 
 
 # ---------------------------------------------------------------- xlsx 读取（§1.4）
@@ -868,7 +952,11 @@ def _detect_header(grid: Sequence[Sequence[str]]) -> tuple[int, dict[str, int]]:
     - 首行数据里恰好出现「题名」「备注」字样时被当成表头 → 真表头必须能定位到
       页号/档号类字段（只有题名+备注的一行是数据，不是表头）。
     """
+    positional = {fld: i for i, fld in enumerate(POSITIONAL_FIELDS)}
     for i, row in enumerate(grid[:12]):
+        # 已遇到有页号的 A–E 数据行，后续关键词不能吞掉已读数据。
+        if len(row) >= 3 and parse_page_spec(row[2])[0] is not None and (row[0] or row[1]):
+            return -1, positional
         mapping: dict[str, int] = {}
         for col, cell in enumerate(row):
             fld = _match_field(cell)
@@ -876,7 +964,7 @@ def _detect_header(grid: Sequence[Sequence[str]]) -> tuple[int, dict[str, int]]:
                 mapping[fld] = col
         if len(mapping) >= 2 and any(k in mapping for k in _HEADER_KEY_FIELDS):
             return i, mapping
-    return -1, {fld: i for i, fld in enumerate(POSITIONAL_FIELDS)}
+    return -1, positional
 
 
 def _normalize_columns(columns: Mapping[str, Any] | None) -> dict[str, int]:
@@ -927,6 +1015,7 @@ def _looks_like_header(grid: Sequence[Sequence[str]], mapping: Mapping[str, int]
 def _grid_to_rows(
     grid: Sequence[Sequence[str]],
     columns: Mapping[str, Any] | None = None,
+    *, diagnostics: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """二维文本网格 → 分件表行（未解析页号，数字字段为 0）。
 
@@ -935,11 +1024,25 @@ def _grid_to_rows(
     """
     header_at, mapping = _detect_header(grid)
     mapping = dict(mapping)
-    mapping.update(_normalize_columns(columns))
-    if header_at < 0 and columns and _looks_like_header(grid, mapping):
+    explicit_columns = _normalize_columns(columns)
+    mapping.update(explicit_columns)
+    if header_at < 0 and explicit_columns and _looks_like_header(grid, mapping):
         header_at = 0
-    out: list[SheetRow] = []
-    for raw in grid[header_at + 1 :]:
+    if header_at < 0 and not explicit_columns and grid:
+        first_nonempty = next((row for row in grid if any(cell.strip() for cell in row)), [])
+        generic_header = len(first_nonempty) >= 2 and all(
+            not cell.strip() or re.fullmatch(r"(?:列|字段|column)\s*\d+", cell.strip(), re.IGNORECASE)
+            for cell in first_nonempty
+        ) and sum(bool(cell.strip()) for cell in first_nonempty) >= 2
+        if generic_header:
+            raise AmbiguousColumnsError("表头使用了通用列名，无法确定页号列。")
+    if diagnostics is not None:
+        if header_at >= 0 and "page_spec" not in mapping:
+            raise AmbiguousColumnsError(f"第 {header_at + 1} 行表头未识别到页号列。")
+        diagnostics.update(header_row=header_at + 1 if header_at >= 0 else None,
+                           column_map={k: get_column_letter(v + 1) for k, v in mapping.items()})
+    out: list[dict[str, Any]] = []
+    for source_row, raw in enumerate(grid[header_at + 1 :], header_at + 2):
         rec = {fld: (raw[col] if col < len(raw) else "") for fld, col in mapping.items()}
         if not any(str(v).strip() for v in rec.values()):
             continue  # 跳过全空行
@@ -951,21 +1054,24 @@ def _grid_to_rows(
                 page_spec=rec.get("page_spec", ""),
                 title=rec.get("title", ""),
                 extra=rec.get("extra", ""),
-            )
+            ).to_dict()
         )
-    return [row.to_dict() for row in out]
+        if diagnostics is not None:
+            out[-1]["source_row"] = source_row
+    return out
 
 
 def read_sheet_xlsx(
     path: str | Path,
     columns: Mapping[str, Any] | None = None,
+    *, diagnostics: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """读第一个工作表 → 分件表行列表（未回填区间，交由 :func:`resolve_rows` 处理）。
 
     - 表头按关键字识别：案卷 → volume_no，「文件级」/「件号」→ file_no，
       「页号」（含「页」）→ page_spec，「题名」→ title，「自定义」/「备注」→ extra；
       「页数」列忽略。
-    - 前 5 行内识别不到 ≥2 个字段时，退化为 A–E 位置映射，首行即数据。
+    - 前 12 行内识别不到 ≥2 个字段时，退化为 A–E 位置映射，首行即数据。
     - ``columns={"volume_no": 1, ...}``（1 基列号）覆盖识别结果；缺省完全保持原行为。
     - 跳过全空行；数字单元格转文本时去掉 ``.0``。
     """
@@ -980,7 +1086,7 @@ def read_sheet_xlsx(
         grid = [[_cell_text(v) for v in row] for row in ws.iter_rows(values_only=True)]
     finally:
         wb.close()
-    return _grid_to_rows(grid, columns)
+    return _grid_to_rows(grid, columns, diagnostics=diagnostics)
 
 
 # ---------------------------------------------------------------- xlsx 写出（§1.4 / §1.6）
@@ -1053,7 +1159,7 @@ def write_sheet_xlsx(
 
     - ``columns="sheet"``   → 案卷级档号 / 文件级档号 / 页号 / 题名 / 自定义 / 页数
     - ``columns="catalog"`` → 序号 / 案卷级档号 / 文件级档号 / 题名 / 页号 / 页数 / 备注
-    - ``页号`` 回写为卷内区间文本（单页写 ``4``，多页写 ``4-10``）。
+    - ``页号`` 回写为卷内区间文本（单页写 ``4-4``，多页写 ``4-10``）。
     - 传 ``total_pages`` 时先按契约回填区间再写出（因此也接受未解析的原始行）。
     """
     out_mode = str(columns or "catalog").strip().lower()

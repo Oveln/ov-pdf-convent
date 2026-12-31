@@ -52,7 +52,7 @@ def test_system_responds_during_slow_submission(http_server, monkeypatch, tmp_pa
     def slow(*args, **kwargs):
         entered.set()
         time.sleep(1.5)
-        return ([], str(tmp_path), {}) if endpoint == "tasks" else []
+        return ([], str(tmp_path), {}) if endpoint == "tasks" else [{"page_spec": "1-1"}]
 
     if endpoint == "tasks":
         monkeypatch.setattr(routes, "_scan_entries", slow)
@@ -78,6 +78,32 @@ def test_system_responds_during_slow_submission(http_server, monkeypatch, tmp_pa
         pending.result()
         print(f"{endpoint}: /api/system={elapsed:.1f} ms")
         assert elapsed < 300, f"{endpoint}: /api/system blocked for {elapsed:.1f} ms (limit 300 ms)"
+
+
+def test_sheet_upload_diagnostics_and_original_rows(http_server, sheet_file):
+    import requests
+
+    def upload(name, content):
+        return requests.post(http_server + "/api/sheet/parse", files={"file": (name, content)}, timeout=5)
+
+    header = ["案卷级档号", "文件级档号", "页号", "题名"]
+    for name, content, code in [
+        ("旧表.xls", b"xls", "unsupported_extension"),
+        ("坏表.xlsx", b"broken", "xlsx_unreadable"),
+        ("空表.xlsx", sheet_file([header]).read_bytes(), "empty_sheet"),
+        ("错列.xlsx", sheet_file([["列1", "列2", "列3"]]).read_bytes(), "ambiguous_columns"),
+        ("无数据.xlsx", sheet_file([header, ["卷01"]]).read_bytes(), "no_usable_rows"),
+    ]:
+        response = upload(name, content)
+        assert response.status_code == 400
+        body = response.json()
+        assert body["code"] == code and body["file"] == name
+        assert body["message"] and body["hint"] and "分件表解析失败" in body["detail"]
+    response = upload("导入.XLSX", sheet_file([["说明"], header, [], ["卷01", "F1", "1-1"]]).read_bytes())
+    assert response.status_code == 200
+    body = response.json()
+    assert body["header_row"] == 2 and body["column_map"]["page_spec"] == "C"
+    assert body["rows"][0]["source_row"] == 4
 
 
 def test_twenty_concurrent_submissions_create_one_task(monkeypatch, tmp_path):

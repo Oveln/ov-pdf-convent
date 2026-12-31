@@ -9,7 +9,7 @@ on:
       release_tag:
         description: Existing tag to build
         required: true
-        default: v1.9.0
+        default: v1.9.1
 
 permissions:
   contents: write
@@ -72,11 +72,19 @@ jobs:
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          for pattern in ('*.AppImage', '*.snap', '*.dmg', '*.zip', '*Setup*.exe',
-                          '*portable*.exe', '*.exe.blockmap', 'latest.yml', 'latest-mac.yml', 'latest-linux.yml'):
+          required = {
+              '*.AppImage': 1, '*.snap': 1, '*.dmg': 1,
+              '*Setup*.exe': 1, '*portable*.exe': 1,
+              '*.blockmap': 3, 'latest.yml': 1,
+              'latest-mac.yml': 1, 'latest-linux.yml': 1,
+          }
+          for pattern, expected in required.items():
               matches = list(Path('.').glob(pattern))
-              if len(matches) != 1 or not matches[0].stat().st_size:
-                  raise SystemExit(f'Expected one nonempty {pattern}, got {matches}')
+              if len(matches) != expected or any(not p.stat().st_size for p in matches):
+                  raise SystemExit(f'Expected {expected} nonempty {pattern}, got {matches}')
+          archives = list(Path('.').glob('*.zip'))
+          if len(archives) < 1 or any(not p.stat().st_size for p in archives):
+              raise SystemExit(f'Expected a nonempty macOS zip asset, got {archives}')
           PY
       - uses: softprops/action-gh-release@v2
         with:
